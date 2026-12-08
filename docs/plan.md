@@ -391,7 +391,11 @@ Completed on 2026-11-07 — Go 1.27 toolchain move:
   `ctrl.Result{Requeue: true}` became `RequeueAfter: 5ms` (forgets rate-limit
   backoff; both sites are one-shot follow-ups).
 
-Next: validate the refresh PR in CI, then prepare the 0.4.0 release.
+Maintenance on 2026-12-08: Go 1.27.4 fixes GO-2026-6859 (CVE-2026-97054).
+`go.mod` and the multi-architecture Docker builder are bumped together so both
+the source gates and rebuilt operator images use the patched toolchain.
+
+Next: validate the Go patch in CI, then publish 0.4.1 through the release gates.
 Test a patched upstream cloudflared release when available. A Cloudflare SDK
 major migration is separate work.
 
