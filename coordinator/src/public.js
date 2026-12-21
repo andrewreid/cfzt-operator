@@ -1,0 +1,455 @@
+import { api, list } from "./api.js";
+import { Fault } from "./fault.js";
+import { policies } from "./policies.js";
+import { requireTunnel } from "./tunnels.js";
+import { authorizesHostname, canonicalHostname, isID, isObject } from "./validation.js";
+
+const managedTag = "managed-by=cfzt-operator";
+const sourceUID = "source-uid=";
+const dnsType = "CNAME";
+
+function requireID(id) {
+  if (!isID(id)) throw new Fault("Invalid");
+  return id;
+}
+
+function ownedScope(scope, site) {
+  const hostname = canonicalHostname(scope.Hostname);
+  return scope.Group
+    ? { hostname, group: scope.Group }
+    : { hostname, site: site.id, uid: scope.UID };
+}
+
+function sameOwner(left, right) {
+  return left.hostname === right.hostname && left.group === right.group
+    && left.site === right.site && left.uid === right.uid;
+}
+
+function ownerUID(owner) {
+  return owner.group || owner.uid;
+}
+
+function lookupHostname(value) {
+  return typeof value === "string" ? value.toLowerCase().replace(/\.$/, "") : "";
+}
+
+function hostnameWithin(hostname, zone) {
+  return hostname === zone || hostname.endsWith(`.${zone}`);
+}
+
+async function accountZones(env) {
+  const query = new URLSearchParams({ "account.id": env.ACCOUNT_ID });
+  const zones = await list(env, `/zones?${query}`);
+  return zones.filter((zone) => zone?.account?.id === env.ACCOUNT_ID
+    && isID(zone.id) && typeof zone.name === "string" && zone.name.length > 0);
+}
+
+async function resolveZone(env, hostname) {
+  const zones = await accountZones(env);
+  return zones.filter((zone) => hostnameWithin(hostname, lookupHostname(zone.name)))
+    .sort((left, right) => lookupHostname(right.name).length - lookupHostname(left.name).length)[0];
+}
+
+function zoneResult(zone) {
+  return { ID: zone.id, Name: zone.name };
+}
+
+function resourceKey(kind, id) {
+  return `public-resource:${kind}:${id}`;
+}
+
+function hostPrefix(hostname) {
+  return `public-host:${hostname}:`;
+}
+
+function hostKey(hostname, kind, id) {
+  return `${hostPrefix(hostname)}${kind}:${id}`;
+}
+
+async function knownOwnerMatches(storage, owner, kind, id) {
+  const known = await storage.get(resourceKey(kind, id));
+  return !known || sameOwner(known.owner, owner);
+}
+
+async function rememberResource(storage, owner, kind, id, zoneID) {
+  const binding = { owner, kind, id, zoneID };
+  await storage.put({ [resourceKey(kind, id)]: binding, [hostKey(owner.hostname, kind, id)]: binding });
+}
+
+async function forgetResource(storage, owner, kind, id) {
+  const known = await storage.get(resourceKey(kind, id));
+  if (known && sameOwner(known.owner, owner)) {
+    await storage.delete([resourceKey(kind, id), hostKey(owner.hostname, kind, id)]);
+  }
+}
+
+function ownershipComment(owner) {
+  return `${managedTag} ${sourceUID}${ownerUID(owner)}`;
+}
+
+function ownsDNS(record, owner) {
+  if (record.type !== dnsType || lookupHostname(record.name) !== owner.hostname || typeof record.comment !== "string") {
+    return false;
+  }
+  const fields = record.comment.split(" | ", 1)[0].split(/\s+/);
+  const markers = fields.filter((field) => field.startsWith(sourceUID));
+  return (fields.includes(managedTag) || fields.includes("managed-by=cfzt"))
+    && markers.length === 1 && markers[0] === `${sourceUID}${ownerUID(owner)}`;
+}
+
+function dnsResult(record, zoneID, owned = true) {
+  return {
+    ID: record.id, ZoneID: zoneID, Name: record.name, Type: record.type,
+    Content: owned ? record.content ?? "" : "",
+    Proxied: owned && record.proxied === true,
+    Comment: owned ? record.comment ?? "" : "",
+  };
+}
+
+function dnsPath(zoneID) {
+  return `/zones/${zoneID}/dns_records`;
+}
+
+async function recordsAt(env, zoneID, hostname) {
+  const query = new URLSearchParams({ "name.exact": hostname, type: dnsType });
+  const records = await list(env, `${dnsPath(zoneID)}?${query}`);
+  return records.filter((record) => isID(record?.id) && record.type === dnsType
+    && lookupHostname(record.name) === hostname);
+}
+
+async function readOrMissing(env, path) {
+  try {
+    const result = await api(env, path);
+    if (!isObject(result)) throw new Fault("Unavailable");
+    return result;
+  } catch (err) {
+    if (err instanceof Fault && err.code === "NotFound") return null;
+    throw err;
+  }
+}
+
+async function dns(storage, env, req, site, beforeWrite) {
+  const owner = ownedScope(req.Scope, site);
+  const isList = req.Op === "DNSRecords.List";
+  const isDelete = req.Op === "DNSRecords.Delete";
+  const isCreate = req.Op === "DNSRecords.Create";
+  const input = isList || isDelete ? req : req.Input;
+  if (!isObject(input)) throw new Fault("Invalid");
+  const zoneID = requireID(input.ZoneID);
+  const id = isList || isCreate ? undefined : requireID(req.ID);
+  if (!isDelete && (canonicalHostname(input.Name) !== owner.hostname || input.Type !== dnsType)) {
+    throw new Fault("Invalid");
+  }
+  const content = isList || isDelete ? "" : `${requireID(req.Scope.TunnelID)}.cfargotunnel.com`;
+  if (!isList && !isDelete && (input.Proxied !== true || input.Content !== content || input.Comment !== ownershipComment(owner))) {
+    throw new Fault("Invalid");
+  }
+  const zone = await resolveZone(env, owner.hostname);
+  if (!zone) throw new Fault("NotFound");
+  if (zone.id !== zoneID) throw new Fault("Forbidden");
+  const records = await recordsAt(env, zoneID, owner.hostname);
+  const ownsRecord = async (record) => ownsDNS(record, owner) && knownOwnerMatches(storage, owner, "dns", record.id);
+  if (isList) {
+    return Promise.all(records.map(async (record) => dnsResult(record, zoneID, await ownsRecord(record))));
+  }
+  if (!isDelete && (records.length > 1 || records.length === 1 && !await ownsRecord(records[0]))) {
+    throw new Fault("Conflict");
+  }
+  const path = dnsPath(zoneID);
+  if (!isCreate) {
+    if (!records.some((record) => record.id === id)) throw new Fault("NotFound");
+    const live = await api(env, `${path}/${id}`);
+    if (live?.id !== id || !await ownsRecord(live)) throw new Fault("Conflict");
+    if (isDelete) {
+      await beforeWrite();
+      await rememberResource(storage, owner, "dns", id, zoneID);
+      await api(env, `${path}/${id}`, "DELETE");
+      await forgetResource(storage, owner, "dns", id);
+      return null;
+    }
+  }
+  await requireTunnel(storage, env, req.Scope.TunnelID, site);
+  const body = { name: owner.hostname, type: dnsType, ttl: 1, content, proxied: true, comment: input.Comment };
+  if (isCreate && records.length === 1) {
+    const record = records[0];
+    if (record.content !== content || record.proxied !== true || record.comment !== input.Comment) throw new Fault("Conflict");
+    await beforeWrite();
+    await rememberResource(storage, owner, "dns", record.id, zoneID);
+    return dnsResult(record, zoneID);
+  }
+  await beforeWrite();
+  if (id) await rememberResource(storage, owner, "dns", id, zoneID);
+  const result = await api(env, isCreate ? path : `${path}/${id}`, isCreate ? "POST" : "PUT", body);
+  if (!isID(result?.id) || id && result.id !== id) throw new Fault("Unavailable");
+  await rememberResource(storage, owner, "dns", result.id, zoneID);
+  if (!ownsDNS(result, owner) || result.content !== content || result.proxied !== true) throw new Fault("Unavailable");
+  return dnsResult(result, zoneID);
+}
+
+function expectedTags(owner) {
+  // Kubernetes UID and failover group values are ASCII. Cloudflare allows 35 bytes per tag.
+  let remaining = ownerUID(owner);
+  if (!isID(remaining)) throw new Fault("Invalid");
+  const tags = [managedTag];
+  for (let index = 0; remaining.length; index++) {
+    const prefix = `source-uid-${index}=`;
+    const length = 35 - prefix.length;
+    tags.push(prefix + remaining.slice(0, length));
+    remaining = remaining.slice(length);
+  }
+  return tags;
+}
+
+function ownsTags(tags, owner) {
+  const expected = expectedTags(owner);
+  if (!Array.isArray(tags) || !expected.every((tag) => tags.includes(tag))) return false;
+  const chunks = tags.filter((tag) => typeof tag === "string" && tag.startsWith("source-uid-"));
+  return chunks.length === expected.length - 1;
+}
+
+function appPath(env) {
+  return `/accounts/${env.ACCOUNT_ID}/access/apps`;
+}
+
+function tagPath(env) {
+  return `/accounts/${env.ACCOUNT_ID}/access/tags`;
+}
+
+function tagsFrom(app) {
+  return Array.isArray(app.tags) ? app.tags.filter((tag) => typeof tag === "string") : [];
+}
+
+function domainsFrom(app) {
+  const publicURIs = Array.isArray(app.destinations)
+    ? app.destinations.filter((dest) => dest?.type === "public" && typeof dest.uri === "string" && dest.uri).map((dest) => dest.uri)
+    : [];
+  if (publicURIs.length) return publicURIs;
+  const legacy = Array.isArray(app.self_hosted_domains) ? app.self_hosted_domains.filter((domain) => typeof domain === "string" && domain) : [];
+  return legacy.length ? legacy : typeof app.domain === "string" && app.domain ? [app.domain] : [];
+}
+
+function domainAt(hostname, domain) {
+  if (typeof domain !== "string" || /[\s\\?#:\u0000-\u001f\u007f]/.test(domain)) return false;
+  const host = domain.split("/", 1)[0];
+  return lookupHostname(host) === hostname;
+}
+
+function allDomains(app) {
+  const domains = domainsFrom(app);
+  return app.domain ? [...new Set([app.domain, ...domains])] : domains;
+}
+
+function appAt(app, hostname) {
+  return allDomains(app).some((domain) => domainAt(hostname, domain));
+}
+
+function wildcardCovers(wildcard, hostname) {
+  if (!wildcard.startsWith("*.") || hostname.startsWith("*.")) return false;
+  return hostname.slice(hostname.indexOf(".") + 1) === wildcard.slice(2);
+}
+
+async function checkWildcardOverlap(env, hostname) {
+  if (hostname.startsWith("*.")) {
+    const apps = await list(env, appPath(env));
+    if (apps.some((app) => app && allDomains(app).some((domain) => typeof domain === "string"
+      && wildcardCovers(hostname, lookupHostname(domain.split("/", 1)[0]))))) throw new Fault("Conflict");
+    return;
+  }
+  const wildcard = `*.${hostname.slice(hostname.indexOf(".") + 1)}`;
+  if (!wildcard.slice(2).includes(".")) return;
+  if ((await appsAt(env, wildcard)).length) throw new Fault("Conflict");
+}
+
+function ownsApp(app, owner) {
+  const domains = allDomains(app);
+  const destinations = app.destinations;
+  return app.type === "self_hosted" && domains.length > 0 && domains.every((domain) => domainAt(owner.hostname, domain))
+    && (!Array.isArray(destinations) || destinations.every((dest) => dest?.type === "public" && domainAt(owner.hostname, dest.uri)))
+    && ownsTags(app.tags, owner);
+}
+
+function appResult(app, hostname, owned = true) {
+  const domains = domainsFrom(app).filter((domain) => domainAt(hostname, domain));
+  const domain = domainAt(hostname, app.domain) ? app.domain : domains[0] || "";
+  const policies = owned && Array.isArray(app.policies)
+    ? [...app.policies].sort((left, right) => (left?.precedence ?? 0) - (right?.precedence ?? 0)).flatMap((policy) => isID(policy?.id) ? [policy.id] : [])
+    : [];
+  return { ID: app.id, Name: owned ? app.name ?? "" : "", Domain: domain, Domains: domains, PolicyUUIDs: policies, Tags: owned ? tagsFrom(app) : [] };
+}
+
+async function appsAt(env, hostname) {
+  const query = new URLSearchParams({ domain: hostname });
+  const apps = await list(env, `${appPath(env)}?${query}`);
+  return apps.filter((app) => isID(app?.id) && appAt(app, hostname));
+}
+
+async function ensureTag(storage, env, name, owner, beforeWrite) {
+  const path = tagPath(env);
+  const current = await readOrMissing(env, `${path}/${encodeURIComponent(name)}`);
+  if (current) return;
+  let tag;
+  await beforeWrite();
+  try {
+    tag = await api(env, path, "POST", { name });
+  } catch (err) {
+    if (!(err instanceof Fault) || err.code !== "Conflict" || !await readOrMissing(env, `${path}/${encodeURIComponent(name)}`)) throw err;
+    return;
+  }
+  if (tag?.name !== name) throw new Fault("Unavailable");
+  if (name !== managedTag && typeof tag.created_at === "string" && tag.created_at) {
+    await storage.put(`access-tag:${name}`, { owner, createdAt: tag.created_at });
+  }
+}
+
+async function accessTags(storage, env, req, site, beforeWrite) {
+  const owner = ownedScope(req.Scope, site);
+  if (!expectedTags(owner).includes(req.Name)) throw new Fault("Forbidden");
+  if (req.Op === "AccessTags.Ensure") {
+    await ensureTag(storage, env, req.Name, owner, beforeWrite);
+    return null;
+  }
+  if (req.Name === managedTag) throw new Fault("Forbidden");
+  const key = `access-tag:${req.Name}`;
+  const binding = await storage.get(key);
+  if (!binding || !sameOwner(binding.owner, owner)) return null;
+  const path = `${tagPath(env)}/${encodeURIComponent(req.Name)}`;
+  const tag = await readOrMissing(env, path);
+  if (tag && tag.name === req.Name && tag.created_at === binding.createdAt) {
+    if (!Number.isSafeInteger(tag.app_count) || tag.app_count < 0) throw new Fault("Unavailable");
+    if (tag.app_count > 0) return null;
+    await beforeWrite();
+    await api(env, path, "DELETE");
+  }
+  await storage.delete(key);
+  return null;
+}
+
+function applicationBody(input, owner) {
+  if (!input || typeof input.Name !== "string" || !input.Name.endsWith("-cfzt") || input.Name.length > 350
+    || !Array.isArray(input.Domains) || input.Domains.length === 0 || input.Domains.length > 3
+    || !Array.isArray(input.PolicyUUIDs) || input.PolicyUUIDs.length === 0 || input.PolicyUUIDs.length > 3
+    || !input.PolicyUUIDs.every(isID) || !ownsTags(input.Tags, owner)) throw new Fault("Invalid");
+  const tags = expectedTags(owner);
+  if (input.Tags.length !== tags.length) throw new Fault("Invalid");
+  if (!input.Domains.every((domain) => domainAt(owner.hostname, domain))) throw new Fault("Forbidden");
+  if (new Set(input.Domains.map((domain) => coverage(domain, owner.hostname))).size !== input.Domains.length) throw new Fault("Invalid");
+  return {
+    name: input.Name, domain: input.Domains[0], type: "self_hosted", tags,
+    destinations: input.Domains.map((uri) => ({ type: "public", uri })),
+    policies: input.PolicyUUIDs.map((id, precedence) => ({ id, precedence })),
+  };
+}
+
+function coverage(domain, hostname) {
+  const slash = domain.indexOf("/");
+  const path = slash < 0 ? "" : domain.slice(slash);
+  return path === "/*" ? hostname : hostname + path;
+}
+
+function sameArray(left, right) {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+async function accessApplications(storage, env, req, site, beforeWrite) {
+  const owner = ownedScope(req.Scope, site);
+  const isList = req.Op === "AccessApplications.List";
+  const isCreate = req.Op === "AccessApplications.Create";
+  const isDelete = req.Op === "AccessApplications.Delete";
+  if (isList && canonicalHostname(req.Hostname) !== owner.hostname) throw new Fault("Forbidden");
+  const id = isList || isCreate ? undefined : requireID(req.ID);
+  const body = isList || isDelete ? null : applicationBody(req.Input, owner);
+  const apps = await appsAt(env, owner.hostname);
+  const owns = async (app) => ownsApp(app, owner) && knownOwnerMatches(storage, owner, "app", app.id);
+  if (isList) return Promise.all(apps.map(async (app) => appResult(app, owner.hostname, await owns(app))));
+  const path = appPath(env);
+  if (!isCreate) {
+    if (!apps.some((app) => app.id === id)) throw new Fault("NotFound");
+    const live = await api(env, `${path}/${id}`);
+    if (live?.id !== id || !await owns(live)) throw new Fault("Conflict");
+    if (isDelete) {
+      await beforeWrite();
+      await rememberResource(storage, owner, "app", id);
+      await api(env, `${path}/${id}`, "DELETE");
+      await forgetResource(storage, owner, "app", id);
+      return null;
+    }
+  }
+  const wantedDomains = body.destinations.map((dest) => dest.uri);
+  const wantedCoverage = new Set(wantedDomains.map((domain) => coverage(domain, owner.hostname)));
+  const overlaps = apps.filter((app) => app.id !== id && allDomains(app).some((domain) => domainAt(owner.hostname, domain)
+    && wantedCoverage.has(coverage(domain, owner.hostname))));
+  if (overlaps.length) {
+    const [app] = overlaps;
+    const result = appResult(app, owner.hostname);
+    if (!isCreate || overlaps.length !== 1 || !await owns(app) || result.Name !== body.name
+      || !sameArray(result.Domains, wantedDomains) || !sameArray(result.PolicyUUIDs, req.Input.PolicyUUIDs)) throw new Fault("Conflict");
+    await beforeWrite();
+    await rememberResource(storage, owner, "app", app.id);
+    return result;
+  }
+  await checkWildcardOverlap(env, owner.hostname);
+  for (const tag of body.tags) await ensureTag(storage, env, tag, owner, beforeWrite);
+  await beforeWrite();
+  if (id) await rememberResource(storage, owner, "app", id);
+  const result = await api(env, isCreate ? path : `${path}/${id}`, isCreate ? "POST" : "PUT", body);
+  if (!isID(result?.id) || id && result.id !== id) throw new Fault("Unavailable");
+  await rememberResource(storage, owner, "app", result.id);
+  if (!ownsApp(result, owner)) throw new Fault("Unavailable");
+  return appResult(result, owner.hostname);
+}
+
+export async function assertPublicReleased(storage, env, req, site, { dns = true, access = true } = {}) {
+  if (!dns && !access) return;
+  const owner = ownedScope(req.Scope, site);
+  if (dns) {
+    const zone = await resolveZone(env, owner.hostname);
+    if (zone && (await recordsAt(env, zone.id, owner.hostname)).some((record) => ownsDNS(record, owner))) {
+      throw new Fault("Conflict");
+    }
+  }
+  if (access && (await appsAt(env, owner.hostname)).some((app) => ownsTags(app.tags, owner))) throw new Fault("Conflict");
+  for (const binding of (await storage.list({ prefix: hostPrefix(owner.hostname) })).values()) {
+    if (!sameOwner(binding.owner, owner)) continue;
+    if (binding.kind === "dns" ? !dns : !access) continue;
+    const path = binding.kind === "dns" ? dnsPath(binding.zoneID) : appPath(env);
+    if (await readOrMissing(env, `${path}/${binding.id}`)) throw new Fault("Conflict");
+    await forgetResource(storage, owner, binding.kind, binding.id);
+  }
+}
+
+export async function publish(storage, env, req, site, beforeWrite = async () => {}) {
+  switch (req.Op) {
+    case "Zones.List":
+      return (await accountZones(env)).filter((zone) => authorizesHostname(site, lookupHostname(zone.name))).map(zoneResult);
+    case "Zones.Resolve": {
+      const hostname = canonicalHostname(req.Hostname);
+      if (hostname !== canonicalHostname(req.Scope.Hostname)) throw new Fault("Forbidden");
+      const zone = await resolveZone(env, hostname);
+      if (!zone) throw new Fault("NotFound");
+      return zoneResult(zone);
+    }
+    case "DNSRecords.List":
+    case "DNSRecords.Create":
+    case "DNSRecords.Update":
+    case "DNSRecords.Delete":
+      return dns(storage, env, req, site, beforeWrite);
+    case "AccessApplications.List":
+    case "AccessApplications.Create":
+    case "AccessApplications.Update":
+    case "AccessApplications.Delete":
+      return accessApplications(storage, env, req, site, beforeWrite);
+    case "AccessTags.Ensure":
+    case "AccessTags.Delete":
+      return accessTags(storage, env, req, site, beforeWrite);
+    case "AccessPolicies.List":
+    case "AccessPolicies.Get":
+    case "AccessPolicies.GetMetadata":
+    case "AccessPolicies.Create":
+    case "AccessPolicies.Update":
+    case "AccessPolicies.Delete":
+    case "AccessPolicies.CleanupPending":
+      return policies(storage, env, req, site);
+    default:
+      throw new Fault("Invalid");
+  }
+}

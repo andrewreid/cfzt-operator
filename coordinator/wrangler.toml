@@ -1,0 +1,14 @@
+name = "cfzt-coordinator"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+compatibility_flags = ["fetch_redirect_error"]
+workers_dev = true
+preview_urls = false
+
+[[durable_objects.bindings]]
+name = "COORDINATOR"
+class_name = "AccountCoordinator"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AccountCoordinator"]
