@@ -63,8 +63,21 @@ case "${1:-}" in
       "${report_dir}/operator-image.json" 1 'Operator image advisories'
     ;;
   connector)
-    image="$(awk -F '"' '/DefaultCloudflaredImage =/ {print $2}' internal/workload/daemonset.go)"
-    if [[ -z "${image}" ]]; then
+    # Count declarations before accepting a quoted pin so ambiguous input fails.
+    if ! image="$(awk -F '"' '
+      BEGIN { name = "^[[:space:]]*(const[[:space:]]+)?DefaultCloudflaredImage" }
+      $0 ~ name "([[:space:]=]|$)" {
+        declarations++
+        sub(name, "")
+        if ($0 ~ /^[[:space:]]*=[[:space:]]*"[[:alnum:]][[:alnum:]_.:\/@-]*"[[:space:]]*(\/\/.*)?$/) {
+          image = $2
+        }
+      }
+      END {
+        if (declarations != 1 || image == "") exit 1
+        print image
+      }
+    ' internal/workload/daemonset.go)"; then
       echo 'Cannot determine the default cloudflared image' >&2
       exit 1
     fi

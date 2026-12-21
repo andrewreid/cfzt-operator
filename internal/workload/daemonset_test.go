@@ -1,7 +1,11 @@
 package workload
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -12,6 +16,37 @@ import (
 	"github.com/andrewreid/cfzt-operator/internal/health"
 	"github.com/andrewreid/cfzt-operator/internal/naming"
 )
+
+func TestConnectorAdvisoryUsesDefaultImage(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("Bash is required for the connector advisory script")
+	}
+	dir := t.TempDir()
+	trivy := filepath.Join(dir, "trivy")
+	const stub = `#!/usr/bin/env bash
+case "$1" in
+  --version) printf 'Version: %s\n' "$TRIVY_VERSION" ;;
+  image) printf '%s\n' "${@: -1}" ;;
+  convert) [[ " $* " == *' --exit-code 0 '* ]] ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(trivy, []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), bash, "hack/security.sh", "connector")
+	cmd.Dir = filepath.Join("..", "..")
+	cmd.Env = append(cmd.Environ(), "TRIVY="+trivy, "TRIVY_VERSION=0.75.0",
+		"SECURITY_REPORT_DIR="+dir, "GITHUB_STEP_SUMMARY=")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("connector advisory script: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != DefaultCloudflaredImage {
+		t.Fatalf("scanned image = %q, want %q", got, DefaultCloudflaredImage)
+	}
+}
 
 func TestDaemonSetSpecMatchesSpec(t *testing.T) {
 	tunnel := testTunnel()

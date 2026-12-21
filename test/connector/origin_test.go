@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,7 +145,7 @@ func remoteProxy(t *testing.T, serviceURL, sni, caPool string, http2, skipVerify
 	if err := config.Ingress.StartOrigins(&log, shutdown); err != nil {
 		t.Fatalf("start cloudflared origins: %v", err)
 	}
-	rule, _ := config.Ingress.FindMatchingRule(publicName, "/")
+	rule, _ := config.Ingress.FindMatchingRule(publicName, &url.URL{Path: "/"})
 	if rule.Config.ConnectTimeout.Duration != 5*time.Second || rule.Config.TLSTimeout.Duration != 7*time.Second {
 		t.Fatalf("unexpected decoded timeout values %+v", rule.Config)
 	}
