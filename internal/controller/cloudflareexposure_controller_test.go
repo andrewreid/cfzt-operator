@@ -782,6 +782,38 @@ var _ = Describe("CloudflareExposure Controller", func() {
 		}).Should(Succeed())
 	})
 
+	It("retries a released standalone Exposure finalizer without public API calls", func() {
+		tunnel := readyTunnel(ctx, tunnelReconciler, "delete-retry", "delete-retry")
+		exposure := createExposure(ctx, "delete-retry", tunnel.Name, "delete-retry.example.com", true)
+		exposureReconciler.SiteID = "home"
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		reconcileTunnel(ctx, tunnelReconciler, tunnel.Name)
+		reconcileExposure(ctx, exposureReconciler, exposure)
+
+		current := fetchExposure(ctx, exposure.Name)
+		Expect(current.Status.Cloudflare.DnsRecordId).NotTo(BeEmpty())
+		Expect(current.Status.Cloudflare.AccessApplications).To(HaveLen(1))
+		Expect(k8sClient.Delete(ctx, current)).To(Succeed())
+		updateErr := errors.New("finalizer update failed")
+		exposureReconciler.Client = exposureUpdateErrorClient{Client: indexedClient, err: updateErr}
+		_, err := exposureReconciler.Reconcile(ctx, reconcile.Request{Namespace: current.Namespace, Name: current.Name})
+		Expect(err).To(MatchError(updateErr))
+		pending := fetchExposure(ctx, exposure.Name)
+		Expect(pending.Finalizers).To(ContainElement(naming.Finalizer))
+
+		scope := cloudflare.WithScope(ctx, exposureScope(pending, tunnel.Status.TunnelId))
+		peerState, err := fakeCF.Failover().Inspect(scope, cloudflare.FailoverInput{SiteID: "another-site"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(peerState.Action).To(Equal(cloudflare.FailoverWait))
+
+		exposureReconciler.Client = indexedClient
+		exposureReconciler.NewCloudflareClient = func(context.Context, CredentialsRef) (cloudflare.Client, error) {
+			return exposureClientWithoutPublicAPIs{Client: fakeCF}, nil
+		}
+		reconcileExposure(ctx, exposureReconciler, pending)
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pending), &cfztv1alpha1.CloudflareExposure{})).To(Satisfy(apierrors.IsNotFound))
+	})
+
 	It("checks coordinator ownership before finalizing with empty Cloudflare status", func() {
 		tunnel := readyTunnel(ctx, tunnelReconciler, "delete-fast-path", "delete-fast-path")
 		tunnel.Spec.Dns.Manage = false
@@ -1520,6 +1552,15 @@ func (exposureClientWithoutPublicAPIs) Zones() cloudflare.Zones {
 
 func (exposureClientWithoutPublicAPIs) AccessApplications() cloudflare.AccessApplications {
 	panic("Access API called for an exposure that did not publish Access")
+}
+
+type exposureUpdateErrorClient struct {
+	client.Client
+	err error
+}
+
+func (c exposureUpdateErrorClient) Update(context.Context, client.Object, ...client.UpdateOption) error {
+	return c.err
 }
 
 type dnsCreateErrorClient struct {

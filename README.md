@@ -461,7 +461,7 @@ Coordinator downtime suspends management and promotions. Published traffic flows
 
 ### Prerequisites
 
-- Distinct authorized site IDs using the same coordinator, account, group and hostname.
+- Distinct authorized site IDs using the same coordinator, account, group and hostname. Each participating site must list the group or have wildcard group access. [Configure failover group access](coordinator/README.md#failover-group-access)
 - The referenced `CloudflareTunnel` must have `dns.manage: true` (the default). Otherwise `Ready=False, Reason=FailoverRequiresManagedDNS`.
 - The same `spec.failover.group` must **not** be reused by another Exposure in the same cluster (`Reason=FailoverGroupConflict`). Across clusters, sharing the group is exactly how the two sides find each other.
 

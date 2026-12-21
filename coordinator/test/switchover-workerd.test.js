@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-test("workerd hands over managed DNS and persists the verified receipt across a restart", async (t) => {
+test("workerd hands over managed DNS to a site with wildcard group access and persists the receipt across a restart", async (t) => {
   const require = createRequire(import.meta.url);
   const { Miniflare, convertV4MiniflareOptions } = createRequire(require.resolve("wrangler"))("miniflare");
   const src = fileURLToPath(new URL("../src/", import.meta.url));
@@ -31,9 +31,11 @@ test("workerd hands over managed DNS and persists the verified receipt across a 
   const access = { clientId: "runtime-test.access", clientSecret: "mock-access-secret" };
   const token = (site) => `cfzt_switchover_workerd_test_token_for_site_${site}`;
   const sites = ["home", "backup"].map((id) => ({
-    id, groups: [group], suffixes: ["example.com"],
+    id,
     tokenSHA256: createHash("sha256").update(token(id)).digest("hex"),
-    ...(id === "home" ? { force: true, switchover: true } : {}),
+    ...(id === "home"
+      ? { groups: [group], suffixes: ["example.com"], force: true, switchover: true }
+      : { groups: ["*"], suffixes: [hostname] }),
   }));
 
   const tunnelPath = `/client/v4/accounts/${account}/cfd_tunnel`;
@@ -127,6 +129,8 @@ test("workerd hands over managed DNS and persists the verified receipt across a 
   }
   const home = await create("home");
   const backup = await create("backup");
+  assert.equal(await execute("backup", "Failover.Inspect", { ...backup, Group: "*" }, {}, 400), "Invalid");
+  assert.equal(await execute("backup", "Failover.Inspect", { ...backup, Hostname: "other.example.com" }, {}, 403), "Forbidden");
   const decide = (site, scope, input = {}) => execute(site, "Failover.DecideV3", scope, { Input: {
     Policy: "HealthAware", LeaseSeconds: 60, RequireMatch: true, ConfigurationFingerprint: fingerprint,
     HealthState: "Healthy", HealthExpiresAtMillis: Date.now() + 60_000, EvidenceExpiresAtMillis: Date.now() + 60_000,

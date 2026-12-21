@@ -940,6 +940,10 @@ func (r *CloudflareExposureReconciler) reconcileDelete(ctx context.Context, expo
 	if state == nil {
 		return ctrl.Result{}, errors.New("coordinator returned no exposure state before cleanup")
 	}
+	if exposure.Spec.Failover == nil && state.Action == cloudflare.FailoverReleased {
+		controllerutil.RemoveFinalizer(exposure, naming.Finalizer)
+		return ctrl.Result{}, r.Update(ctx, exposure)
+	}
 	if exposure.Spec.Failover != nil {
 		if state.Action != cloudflare.FailoverHold {
 			controllerutil.RemoveFinalizer(exposure, naming.Finalizer)
