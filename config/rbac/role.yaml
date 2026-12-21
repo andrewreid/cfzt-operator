@@ -17,6 +17,12 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - namespaces
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
   - pods
   - services
   verbs:
@@ -113,7 +119,10 @@ rules:
 - apiGroups:
   - gateway.networking.k8s.io
   resources:
+  - gatewayclasses
+  - gateways
   - httproutes
+  - tlsroutes
   verbs:
   - get
   - list

@@ -462,6 +462,13 @@ spec:
                     - http
                     - https
                     type: string
+                  routingMode:
+                    description: RoutingMode selects how to resolve a Gateway API
+                      origin.
+                    enum:
+                    - Gateway
+                    - Backend
+                    type: string
                   timeouts:
                     description: |-
                       OriginTimeouts configures connection and TLS handshake limits. A supplied
@@ -508,6 +515,12 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-validations:
+                - message: origin.protocol is required with origin.routingMode
+                  rule: '!has(self.routingMode) || has(self.protocol)'
+                - message: origin.routingMode Backend requires both origin.host and
+                    origin.port when overriding the backend
+                  rule: '!has(self.routingMode) || self.routingMode != ''Backend''
+                    || has(self.host) == has(self.port)'
                 - message: origin.tls, origin.http.http2, and origin.timeouts.tlsHandshake
                     require HTTPS
                   rule: (has(self.protocol) && self.protocol == 'https') || (!has(self.tls)
@@ -534,18 +547,26 @@ spec:
                     < d.getSeconds())'
               sourceRef:
                 description: SourceRef identifies a same-namespace source object used
-                  for defaulting.
+                  for origin resolution.
                 properties:
                   apiVersion:
                     type: string
                   kind:
                     enum:
                     - Service
+                    - Gateway
                     - HTTPRoute
+                    - TLSRoute
                     minLength: 1
                     type: string
                   name:
                     minLength: 1
+                    type: string
+                  sectionName:
+                    description: SectionName selects a Gateway listener when using
+                      a routing mode.
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                     type: string
                 required:
                 - kind
@@ -553,10 +574,9 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: sourceRef.apiVersion must be v1 for Service and gateway.networking.k8s.io/v1
-                    for HTTPRoute
-                  rule: (self.kind == 'Service' && has(self.apiVersion) && self.apiVersion
-                    == 'v1') || (self.kind == 'HTTPRoute' && has(self.apiVersion)
-                    && self.apiVersion == 'gateway.networking.k8s.io/v1')
+                    for Gateway, HTTPRoute, and TLSRoute
+                  rule: 'has(self.apiVersion) && (self.kind == ''Service'' ? self.apiVersion
+                    == ''v1'' : self.apiVersion == ''gateway.networking.k8s.io/v1'')'
               tunnelRef:
                 description: TunnelRef identifies the CloudflareTunnel that publishes
                   this exposure.
@@ -572,13 +592,35 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: origin protocol, host, and port are required unless sourceRef.kind
-                is Service
+                is Service or origin.routingMode is set
               rule: (has(self.sourceRef) && self.sourceRef.kind == 'Service') || (has(self.origin)
-                && has(self.origin.protocol) && has(self.origin.host) && has(self.origin.port))
-            - message: hostname is required unless sourceRef.kind is HTTPRoute and
-                access is disabled
+                && (has(self.origin.routingMode) || (has(self.origin.protocol) &&
+                has(self.origin.host) && has(self.origin.port))))
+            - message: origin.routingMode requires a Gateway, HTTPRoute, or TLSRoute
+                sourceRef
+              rule: '!has(self.origin) || !has(self.origin.routingMode) || (has(self.sourceRef)
+                && self.sourceRef.kind in [''Gateway'', ''HTTPRoute'', ''TLSRoute''])'
+            - message: Gateway and TLSRoute sources and sourceRef.sectionName require
+                origin.routingMode
+              rule: '!has(self.sourceRef) || (!(self.sourceRef.kind in [''Gateway'',
+                ''TLSRoute'']) && !has(self.sourceRef.sectionName)) || (has(self.origin)
+                && has(self.origin.routingMode))'
+            - message: origin.routingMode Backend requires an HTTPRoute or TLSRoute
+                sourceRef
+              rule: '!has(self.origin) || !has(self.origin.routingMode) || self.origin.routingMode
+                != ''Backend'' || (has(self.sourceRef) && self.sourceRef.kind in [''HTTPRoute'',
+                ''TLSRoute''])'
+            - message: TLSRoute sources require origin.protocol https
+              rule: '!has(self.sourceRef) || self.sourceRef.kind != ''TLSRoute'' ||
+                (has(self.origin) && has(self.origin.protocol) && self.origin.protocol
+                == ''https'')'
+            - message: hostname is required unless sourceRef references a Gateway
+                API resource and access is disabled
               rule: has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind
-                == 'HTTPRoute' && (!has(self.access) || !self.access.enabled))
+                in ['Gateway', 'HTTPRoute', 'TLSRoute'] && (!has(self.access) || !self.access.enabled))
+            - message: origin.routingMode requires a concrete hostname
+              rule: '!has(self.origin) || !has(self.origin.routingMode) || !has(self.hostname)
+                || !self.hostname.startsWith(''*.'')'
             - message: access.enabled=true requires spec.hostname and access.applications[]
               rule: '!has(self.access) || !self.access.enabled || (has(self.hostname)
                 && size(self.hostname) > 0 && has(self.access.applications) && size(self.access.applications)
@@ -590,11 +632,11 @@ spec:
               rule: '!has(self.access) || !self.access.enabled || self.access.applications.all(app,
                 app.domains.all(domain, domain == self.hostname || domain.startsWith(self.hostname
                 + ''/'')))'
-            - message: hostname is immutable except when initially derived from an
-                HTTPRoute sourceRef
+            - message: hostname is immutable except when initially derived from a
+                Gateway API sourceRef
               rule: 'has(oldSelf.hostname) ? (has(self.hostname) && self.hostname
                 == oldSelf.hostname) : (!has(self.hostname) || (has(self.sourceRef)
-                && self.sourceRef.kind == ''HTTPRoute''))'
+                && self.sourceRef.kind in [''Gateway'', ''HTTPRoute'', ''TLSRoute'']))'
             - message: tunnelRef.name is immutable
               rule: self.tunnelRef.name == oldSelf.tunnelRef.name
             - message: sourceRef is immutable

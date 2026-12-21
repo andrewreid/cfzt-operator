@@ -7,6 +7,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
+	"github.com/andrewreid/cfzt-operator/internal/origin"
 )
 
 const (
@@ -15,6 +16,7 @@ const (
 	exposureIndexPolicyRefName = "spec.access.applications.policies.policyRef.name"
 	exposureIndexFailoverGroup = "spec.failover.group"
 	exposureIndexCABundleRef   = "spec.origin.tls.caBundleRef.name"
+	exposureIndexGatewaySource = "gatewayAPISource"
 	tunnelRouteIndexTunnelRef  = "spec.tunnelRef.name"
 )
 
@@ -54,6 +56,9 @@ func indexCloudflareExposureFields(ctx context.Context, mgr ctrl.Manager) error 
 	}); err != nil {
 		return err
 	}
+	if err := indexer.IndexField(ctx, &cfztv1alpha1.CloudflareExposure{}, exposureIndexGatewaySource, gatewaySourceIndexValues); err != nil {
+		return err
+	}
 	return indexer.IndexField(ctx, &cfztv1alpha1.CloudflareExposure{}, exposureIndexFailoverGroup, func(obj client.Object) []string {
 		exposure := obj.(*cfztv1alpha1.CloudflareExposure)
 		if exposure.Spec.Failover == nil || exposure.Spec.Failover.Group == "" {
@@ -61,6 +66,15 @@ func indexCloudflareExposureFields(ctx context.Context, mgr ctrl.Manager) error 
 		}
 		return []string{exposure.Spec.Failover.Group}
 	})
+}
+
+func gatewaySourceIndexValues(obj client.Object) []string {
+	exposure := obj.(*cfztv1alpha1.CloudflareExposure)
+	ref, upstream := exposure.Spec.SourceRef, exposure.Spec.Origin
+	if ref == nil || ref.ApiVersion != origin.HTTPRouteAPIVersion || upstream == nil || upstream.RoutingMode == "" {
+		return nil
+	}
+	return []string{gatewayWatchKey{kind: ref.Kind, namespace: exposure.Namespace, name: ref.Name}.indexValue()}
 }
 
 func indexCloudflareTunnelRouteFields(ctx context.Context, mgr ctrl.Manager) error {

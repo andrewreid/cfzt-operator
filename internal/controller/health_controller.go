@@ -42,10 +42,11 @@ type healthObservation struct {
 
 // HealthReconciler observes opted-in origins through their connector pods.
 type HealthReconciler struct {
-	Client    client.Client
-	APIReader client.Reader
-	Query     func(context.Context, string, map[string][]byte, health.Request) (health.Result, error)
-	clock     func() time.Time
+	Client     client.Client
+	APIReader  client.Reader
+	GatewayAPI GatewayAPIAvailability
+	Query      func(context.Context, string, map[string][]byte, health.Request) (health.Result, error)
+	clock      func() time.Time
 }
 
 func (r *HealthReconciler) reader() client.Reader {

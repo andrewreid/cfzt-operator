@@ -30,8 +30,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
@@ -59,6 +57,7 @@ type CloudflareExposureReconciler struct {
 	Base
 	APIReader              client.Reader
 	HTTPRouteSourceEnabled bool
+	GatewayAPI             GatewayAPIAvailability
 	GateEvaluator          *readiness.Evaluator
 	// SiteID is this operator process's stable identity at the coordinator.
 	SiteID   string
@@ -72,15 +71,16 @@ type CloudflareExposureReconciler struct {
 // +kubebuilder:rbac:groups=cfzt.reid.ee,resources=cloudflareaccesspolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gatewayclasses;gateways;httproutes;tlsroutes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 func (r *CloudflareExposureReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var exposure cfztv1alpha1.CloudflareExposure
-	if err := r.Get(ctx, req.NamespacedName, &exposure); err != nil {
+	if err := r.exposureReader().Get(ctx, req.NamespacedName, &exposure); err != nil {
 		if apierrors.IsNotFound(err) {
 			deletePromotionMetrics(req.Namespace, req.Name)
 		}
@@ -92,8 +92,12 @@ func (r *CloudflareExposureReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return r.reconcileDelete(ctx, &exposure)
 	}
 
-	defaulted, err := r.defaultFromSourceRef(ctx, &exposure)
+	native := nativeGatewaySource(&exposure)
+	effectiveOrigin, sourceHash, defaulted, err := r.defaultFromSourceRef(ctx, &exposure)
 	if err != nil {
+		if native && errors.Is(err, origin.ErrInvalidOrigin) {
+			return r.rejectGatewaySource(ctx, &exposure, err)
+		}
 		return r.rejectOrigin(ctx, &exposure, err)
 	}
 	if defaulted {
@@ -103,11 +107,17 @@ func (r *CloudflareExposureReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if exposure.Spec.Hostname == "" {
 		return r.rejectOrigin(ctx, &exposure, errors.New("hostname is required"))
 	}
-	caHash, _, err := origin.ResolveCA(ctx, r.Client, &exposure)
+	reader := client.Reader(r.Client)
+	if native {
+		reader = r.exposureReader()
+	}
+	resolved := exposure
+	resolved.Spec.Origin = effectiveOrigin
+	caHash, _, err := origin.ResolveCA(ctx, reader, &resolved)
 	if err != nil {
 		return r.rejectOrigin(ctx, &exposure, err)
 	}
-	rule, err := tunnelconfig.Rule(exposure.Spec.Hostname, exposure.Spec.Origin, caHash)
+	rule, err := tunnelconfig.Rule(exposure.Spec.Hostname, effectiveOrigin, caHash)
 	if err != nil {
 		return r.rejectOrigin(ctx, &exposure, err)
 	}
@@ -139,33 +149,47 @@ func (r *CloudflareExposureReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return r.setExposureStatusAndRequeue(ctx, &exposure, exposure.Status.Cloudflare, ReasonFailoverGroupConflict, "spec.failover.group is shared by more than one CloudflareExposure in this cluster")
 	}
 
+	desiredRoute := acceptedExposureRouteHash(tunnelconfig.HashRule(rule), sourceHash)
+	requiresConfirmation := effectiveOrigin.Protocol == "https" || rule.OriginRequest != nil
+	return r.reconcileExposureRoute(ctx, &exposure, reader, desiredRoute, requiresConfirmation)
+}
+
+func (r *CloudflareExposureReconciler) reconcileExposureRoute(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, reader client.Reader, desiredRoute string, requiresConfirmation bool) (ctrl.Result, error) {
+	native := nativeGatewaySource(exposure)
 	var tunnel cfztv1alpha1.CloudflareTunnel
-	if err := r.Get(ctx, types.NamespacedName{Name: exposure.Spec.TunnelRef.Name}, &tunnel); err != nil {
-		return ctrl.Result{}, r.setExposureStatus(ctx, &exposure, exposure.Status.Cloudflare, false, ReasonOriginInvalid, fmt.Sprintf("referenced CloudflareTunnel not found: %v", err))
+	if err := reader.Get(ctx, types.NamespacedName{Name: exposure.Spec.TunnelRef.Name}, &tunnel); err != nil {
+		return ctrl.Result{}, r.setExposureStatus(ctx, exposure, exposure.Status.Cloudflare, false, ReasonOriginInvalid, fmt.Sprintf("referenced CloudflareTunnel not found: %v", err))
 	}
 	cfClient, err := r.CloudflareClient(ctx, credentialsRefFromTunnel(&tunnel))
 	if err != nil {
-		return r.setExposureStatusAndRequeue(ctx, &exposure, exposure.Status.Cloudflare, ReasonCredentialsMissing, err.Error())
+		return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonCredentialsMissing, err.Error())
 	}
-	if controllerutil.AddFinalizer(&exposure, naming.Finalizer) {
-		if err := r.Update(ctx, &exposure); err != nil {
+	if controllerutil.AddFinalizer(exposure, naming.Finalizer) {
+		if err := r.Update(ctx, exposure); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 
 	previousRoute := exposure.Status.Cloudflare.PublicHostnameRouteHash
-	publishedRoute := routeHashForExposure(&tunnel, &exposure)
+	publishedRoute := routeHashForExposure(&tunnel, exposure)
 	if tunnel.Status.PendingIngressDocHash != "" {
-		return r.waitForIngress(ctx, &exposure, &tunnel, cfClient, publishedRoute, "waiting for the tunnel to confirm the ingress configuration")
+		return r.waitForIngress(ctx, exposure, &tunnel, cfClient, publishedRoute, "waiting for the tunnel to confirm the ingress configuration")
 	}
-	routeReady := publishedRoute == tunnelconfig.HashRule(rule)
+	routeReady := publishedRoute == desiredRoute
+	if native && (tunnel.Status.IngressDocHash == "" || !tunnel.DeletionTimestamp.IsZero()) {
+		routeReady = false
+	}
 	// Keep the initial plain HTTP publication flow. Advanced origin behavior
 	// and changes to an existing route require confirmation before DNS changes.
-	if !routeReady && (requiresReadyPromotionRoute(&exposure) || exposure.Spec.Origin.Protocol == "https" || rule.OriginRequest != nil || publishedRoute != "" || previousRoute != "") {
-		return r.waitForIngress(ctx, &exposure, &tunnel, cfClient, publishedRoute, waitingForIngressRoute)
+	if !routeReady && (native || requiresReadyPromotionRoute(exposure) || requiresConfirmation || publishedRoute != "" || previousRoute != "") {
+		return r.waitForIngress(ctx, exposure, &tunnel, cfClient, publishedRoute, waitingForIngressRoute)
 	}
 	exposure.Status.Cloudflare.PublicHostnameRouteHash = publishedRoute
-	return r.reconcilePublications(ctx, &exposure, &tunnel, cfClient, routeReady, previousRoute)
+	result, err := r.reconcilePublications(ctx, exposure, &tunnel, cfClient, routeReady, previousRoute)
+	if native && err == nil {
+		result = refreshGatewaySource(result)
+	}
+	return result, err
 }
 
 const waitingForIngressRoute = "waiting for the tunnel to publish the desired ingress route"
@@ -179,6 +203,19 @@ func (r *CloudflareExposureReconciler) rejectOrigin(ctx context.Context, exposur
 		}
 	}
 	return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonOriginInvalid, err.Error())
+}
+
+func (r *CloudflareExposureReconciler) rejectGatewaySource(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, err error) (ctrl.Result, error) {
+	r.Recorder.Eventf(exposure, corev1.EventTypeWarning, EventOriginInvalid, "%v", err)
+	statusErr := r.updateExposurePublication(ctx, exposure, false, ReasonOriginInvalid, err.Error(), func(latest *cfztv1alpha1.CloudflareExposure) {
+		latest.Status.Cloudflare.PublicHostnameRouteHash = ""
+		latest.Status.Promotion = nil
+		if latest.Spec.Failover != nil {
+			latest.Status.Failover.Role = roleUnknown
+			latest.Status.Failover.HealthDecision = ""
+		}
+	})
+	return ctrl.Result{RequeueAfter: 30 * time.Second}, statusErr
 }
 
 func (r *CloudflareExposureReconciler) reconcilePublications(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, routeReady bool, previousRoute string) (ctrl.Result, error) {
@@ -223,6 +260,19 @@ func (r *CloudflareExposureReconciler) reconcilePublications(ctx context.Context
 			return ctrl.Result{}, fmt.Errorf("inspect exposure publications: %w", err)
 		}
 		remote = state
+	}
+	if nativeGatewaySource(exposure) {
+		if err := r.verifyGatewayPublicationRoute(ctx, exposure, tunnel); err != nil {
+			if errors.Is(err, origin.ErrInvalidOrigin) {
+				return r.rejectGatewaySource(ctx, exposure, err)
+			}
+			requeue := ctrl.Result{RequeueAfter: immediateRequeueDelay}
+			statusErr := r.setExposureStatus(ctx, exposure, exposure.Status.Cloudflare, false, ReasonTunnelNotReady, waitingForIngressRoute)
+			if errors.Is(err, errPromotionInputsChanged) {
+				return requeue, statusErr
+			}
+			return ctrl.Result{}, errors.Join(err, statusErr)
+		}
 	}
 	return r.applyExposurePublications(ctx, exposure, tunnel, cfClient, routeReady, remote, promotion, leaseRequeue)
 }
@@ -742,106 +792,6 @@ func (r *CloudflareExposureReconciler) hasFailoverGroupConflict(ctx context.Cont
 	return false, nil
 }
 
-func (r *CloudflareExposureReconciler) defaultFromSourceRef(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure) (bool, error) {
-	if exposure.Spec.SourceRef == nil {
-		return false, nil
-	}
-	if exposure.Spec.SourceRef.Kind == origin.HTTPRouteKind && !r.HTTPRouteSourceEnabled {
-		return false, errors.New("HTTPRoute CRD not found, controller disabled")
-	}
-	before := exposure.DeepCopy()
-	if err := resolveExposureSource(ctx, r.Client, exposure); err != nil {
-		return false, err
-	}
-	if equality.Semantic.DeepEqual(before.Spec, exposure.Spec) && equality.Semantic.DeepEqual(before.OwnerReferences, exposure.OwnerReferences) {
-		return false, nil
-	}
-	return true, r.Update(ctx, exposure)
-}
-
-// errInvalidExposureSource identifies an invalid reference or an invalid
-// source. Other errors may indicate a temporary inability to read the source.
-var errInvalidExposureSource = errors.New("invalid exposure source")
-
-// resolveExposureSource validates the sourceRef and fills fields on the given
-// exposure. The caller decides whether to persist its changes.
-func resolveExposureSource(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure) error {
-	ref := exposure.Spec.SourceRef
-	if ref == nil {
-		return nil
-	}
-	key := types.NamespacedName{Namespace: exposure.Namespace, Name: ref.Name}
-	switch ref.Kind {
-	case origin.ServiceKind:
-		if ref.ApiVersion != "v1" {
-			return fmt.Errorf("%w: sourceRef.apiVersion must be v1 for Service", errInvalidExposureSource)
-		}
-		svc := &corev1.Service{}
-		if err := readExposureSource(ctx, reader, key, ref.Kind, svc); err != nil {
-			return err
-		}
-		resolved, err := origin.FromService(exposure, svc)
-		if err != nil {
-			return fmt.Errorf("%w: %w", errInvalidExposureSource, err)
-		}
-		exposure.Spec.Origin = resolved
-		ensureOwnerReference(exposure, "v1", origin.ServiceKind, svc.Name, svc.UID)
-	case origin.HTTPRouteKind:
-		if ref.ApiVersion != origin.HTTPRouteAPIVersion {
-			return fmt.Errorf("%w: sourceRef.apiVersion must be %s for HTTPRoute", errInvalidExposureSource, origin.HTTPRouteAPIVersion)
-		}
-		route := &unstructured.Unstructured{}
-		route.SetGroupVersionKind(schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1", Kind: origin.HTTPRouteKind})
-		if err := readExposureSource(ctx, reader, key, ref.Kind, route); err != nil {
-			return err
-		}
-		if exposure.Spec.Hostname == "" {
-			hostname, err := origin.HostnameFromHTTPRoute(route)
-			if err != nil {
-				return fmt.Errorf("%w: %w", errInvalidExposureSource, err)
-			}
-			exposure.Spec.Hostname = hostname
-		}
-		ensureOwnerReference(exposure, origin.HTTPRouteAPIVersion, origin.HTTPRouteKind, route.GetName(), route.GetUID())
-	default:
-		return fmt.Errorf("%w: unsupported sourceRef kind %q", errInvalidExposureSource, ref.Kind)
-	}
-	return nil
-}
-
-func readExposureSource(ctx context.Context, reader client.Reader, key types.NamespacedName, kind string, source client.Object) error {
-	if err := reader.Get(ctx, key, source); err != nil {
-		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
-			return fmt.Errorf("%w: sourceRef %s %s not readable: %w", errInvalidExposureSource, kind, key, err)
-		}
-		return fmt.Errorf("sourceRef %s %s not readable: %w", kind, key, err)
-	}
-	if !source.GetDeletionTimestamp().IsZero() {
-		return fmt.Errorf("%w: sourceRef %s %s is being deleted", errInvalidExposureSource, kind, key)
-	}
-	return nil
-}
-
-func ensureOwnerReference(exposure *cfztv1alpha1.CloudflareExposure, apiVersion, kind, name string, uid types.UID) {
-	blockOwnerDeletion := false
-	ref := metav1.OwnerReference{
-		APIVersion:         apiVersion,
-		Kind:               kind,
-		Name:               name,
-		UID:                uid,
-		BlockOwnerDeletion: &blockOwnerDeletion,
-	}
-	refs := exposure.OwnerReferences
-	for i := range refs {
-		if refs[i].UID == uid {
-			refs[i] = ref
-			exposure.OwnerReferences = refs
-			return
-		}
-	}
-	exposure.OwnerReferences = append(refs, ref)
-}
-
 func (r *CloudflareExposureReconciler) reconcileDNS(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client) (*cloudflare.DNSRecord, dnsReconcileAction, error) {
 	zone, err := cfClient.Zones().Resolve(ctx, exposure.Spec.Hostname)
 	if err != nil {
@@ -1107,7 +1057,7 @@ func (r *CloudflareExposureReconciler) setExposureStatusAndRequeue(ctx context.C
 func routeHashForExposure(tunnel *cfztv1alpha1.CloudflareTunnel, exposure *cfztv1alpha1.CloudflareExposure) string {
 	for _, route := range tunnel.Status.Routes {
 		if route.ExposureUid == exposure.UID && route.Namespace == exposure.Namespace && route.Name == exposure.Name && route.Hostname == exposure.Spec.Hostname {
-			return route.Hash
+			return acceptedExposureRouteHash(route.Hash, route.SourceHash)
 		}
 	}
 	return ""
@@ -1189,7 +1139,10 @@ func (r *CloudflareExposureReconciler) SetupWithManager(mgr ctrl.Manager) error 
 	if err := indexCloudflareExposureFields(context.Background(), mgr); err != nil {
 		return err
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	if err := indexGatewayAPIDependencies(context.Background(), mgr.GetFieldIndexer(), r.GatewayAPI); err != nil {
+		return err
+	}
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&cfztv1alpha1.CloudflareExposure{}, builder.WithPredicates(predicate.Or(
 			predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.Funcs{
 				UpdateFunc: func(e event.UpdateEvent) bool {
@@ -1225,8 +1178,10 @@ func (r *CloudflareExposureReconciler) SetupWithManager(mgr ctrl.Manager) error 
 			MaxConcurrentReconciles: 1,
 			// Keep retries shorter than half the shortest supported failover lease.
 			RateLimiter: workqueue.NewTypedItemExponentialFailureRateLimiter[ctrl.Request](5*time.Millisecond, 5*time.Second),
-		}).
-		Complete(r)
+		})
+	return watchGatewayAPIDependencies(b, mgr.GetCache(), r.GatewayAPI, func(exposure *cfztv1alpha1.CloudflareExposure) types.NamespacedName {
+		return client.ObjectKeyFromObject(exposure)
+	}).Complete(r)
 }
 
 func (r *CloudflareExposureReconciler) exposuresForTunnel(ctx context.Context, tunnelName string) ([]cfztv1alpha1.CloudflareExposure, error) {

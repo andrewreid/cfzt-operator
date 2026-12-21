@@ -213,9 +213,11 @@ Field notes:
 
 | Field | Purpose |
 |---|---|
-| `spec.hostname` | Public hostname. Required unless derived from `sourceRef.kind: HTTPRoute` **with Access disabled** — an Access-enabled HTTPRoute exposure still requires an explicit `spec.hostname` (admission fails otherwise). Accepts a single-leading-label wildcard such as `*.example.com` (see [Wildcard hostnames](#wildcard-hostnames)). |
+| `spec.hostname` | Public hostname. A [Gateway API source](docs/gateway-api.md) may supply one unambiguous hostname when Access is disabled. Access always requires an explicit hostname. Native routing modes require a concrete name. Other origins support [wildcards](#wildcard-hostnames). |
 | `spec.tunnelRef.name` | Referenced `CloudflareTunnel`. Immutable. |
-| `spec.origin.protocol`, `host`, `port` | Origin target; host and port can be derived only from `sourceRef.kind: Service`. |
+| `spec.origin.protocol`, `host`, `port` | Use an explicit destination or derive it from a Service or [Gateway API source](docs/gateway-api.md). |
+| `spec.origin.routingMode` | `Gateway` routes through the selected listener. `Backend` connects directly to a route backend. |
+| `spec.sourceRef.sectionName` | Optional Gateway listener name when a routing mode is set. |
 | `spec.origin.tls` | HTTPS server name, certificate verification and optional CA bundle. |
 | `spec.origin.http` | Host header override and HTTP/2 to an HTTPS origin. |
 | `spec.origin.timeouts` | TCP connect and TLS handshake limits, each in whole seconds from 1 to 3600. |
@@ -334,7 +336,7 @@ spec:
     protocol: http
 ```
 
-For an `HTTPRoute`, `hostname` can be derived from the route's single `spec.hostnames` entry, but `origin` remains explicit:
+For an `HTTPRoute` without `routingMode`, the operator can derive `hostname` from a single `spec.hostnames` entry. This compatibility mode keeps the explicit destination and skips attachment checks.
 
 ```yaml
 spec:
@@ -350,7 +352,25 @@ spec:
     port: 8096
 ```
 
-HTTPRoute support is enabled only when the Gateway API CRD is present at operator startup.
+### Gateway listeners and route backends
+
+For an accepted TLSRoute, this fragment sends HTTPS through the Gateway listener named `identity`. Cloudflared opens a new TLS connection to the Gateway Service. A single public hostname can supply the SNI and HTTP Host header.
+
+```yaml
+spec:
+  tunnelRef:
+    name: homelab
+  sourceRef:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: TLSRoute
+    name: kanidm
+    sectionName: identity
+  origin:
+    routingMode: Gateway
+    protocol: https
+```
+
+Use `routingMode: Backend` to reach a Service directly, bypassing Gateway processing. Read the [Gateway API guide](docs/gateway-api.md) for status requirements, hostname selection, explicit overrides and failure handling. The operator discovers optional v1 CRDs at startup. Apply the updated operator CRDs and RBAC, then restart the operator after adding Gateway API resources to cluster discovery.
 
 ### CloudflareAccessPolicy
 

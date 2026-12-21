@@ -15,6 +15,7 @@ import (
 const (
 	testAppHostname   = "app.example.com"
 	testNewOriginHost = "new.svc"
+	testWildcardHost  = "*.example.com"
 )
 
 func TestTunnelConfigBuilderDeterministic(t *testing.T) {
@@ -229,7 +230,10 @@ func TestPlanKeepsAcceptedRouteDuringInvalidEditsAndCollisions(t *testing.T) {
 	sibling := exposure("sibling", "sibling.example.com", "old.svc", "uid-sibling")
 	oldCA := strings.Repeat("a", 64)
 	oldHashes := map[types.UID]string{owner.UID: oldCA}
-	first, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, sibling}, nil, oldHashes, nil)
+	oldSourceHash := strings.Repeat("c", 64)
+	first, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, sibling}, nil, PlanOptions{
+		CAHashes: oldHashes, SourceHashes: map[types.UID]string{owner.UID: oldSourceHash},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,11 +241,12 @@ func TestPlanKeepsAcceptedRouteDuringInvalidEditsAndCollisions(t *testing.T) {
 	owner.Spec.Origin.Host = testNewOriginHost
 	sibling.Spec.Origin.Host = testNewOriginHost
 
-	invalidEdit, err := Plan([]cfztv1alpha1.CloudflareExposure{sibling, owner}, previous, nil, nil)
+	invalidEdit, err := Plan([]cfztv1alpha1.CloudflareExposure{sibling, owner}, previous, PlanOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if invalidEdit.Routes[0].CAHash != oldCA || invalidEdit.Routes[0].Hash != previous[0].Hash ||
+		invalidEdit.Routes[0].SourceHash != oldSourceHash ||
 		invalidEdit.Routes[1].Hash == previous[1].Hash || invalidEdit.Routes[1].LastAppliedOrigin.Host != testNewOriginHost {
 		t.Fatalf("plan did not preserve accepted HTTPS route and change healthy sibling: %+v", invalidEdit.Routes)
 	}
@@ -251,7 +256,7 @@ func TestPlanKeepsAcceptedRouteDuringInvalidEditsAndCollisions(t *testing.T) {
 	pending := exposure("pending", "pending.example.com", testNewOriginHost, "uid-pending")
 	pending.Spec.Origin = httpsOrigin()
 	oldHashes[owner.UID] = strings.Repeat("b", 64)
-	collision, err := Plan([]cfztv1alpha1.CloudflareExposure{duplicate, newcomer, pending, owner, sibling}, previous, oldHashes, map[types.UID]bool{newcomer.UID: true})
+	collision, err := Plan([]cfztv1alpha1.CloudflareExposure{duplicate, newcomer, pending, owner, sibling}, previous, PlanOptions{CAHashes: oldHashes, Invalid: map[types.UID]bool{newcomer.UID: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +269,7 @@ func TestPlanKeepsAcceptedRouteDuringInvalidEditsAndCollisions(t *testing.T) {
 		t.Fatalf("accepted origin host = %q", got)
 	}
 
-	repaired, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, sibling}, previous, oldHashes, nil)
+	repaired, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, sibling}, previous, PlanOptions{CAHashes: oldHashes})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +280,7 @@ func TestPlanKeepsAcceptedRouteDuringInvalidEditsAndCollisions(t *testing.T) {
 
 func TestPlanFallbackRequiresExactActiveIdentity(t *testing.T) {
 	owner := exposure("owner", testAppHostname, "old.svc", "uid-owner")
-	first, err := Plan([]cfztv1alpha1.CloudflareExposure{owner}, nil, nil, nil)
+	first, err := Plan([]cfztv1alpha1.CloudflareExposure{owner}, nil, PlanOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,14 +300,14 @@ func TestPlanFallbackRequiresExactActiveIdentity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			current := *owner.DeepCopy()
 			tc.change(&current)
-			result, err := Plan([]cfztv1alpha1.CloudflareExposure{current}, previous, nil, map[types.UID]bool{current.UID: true})
+			result, err := Plan([]cfztv1alpha1.CloudflareExposure{current}, previous, PlanOptions{Invalid: map[types.UID]bool{current.UID: true}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			assertHostOrder(t, ingressHostnames(result), []string{""})
 		})
 	}
-	deleted, err := Plan(nil, previous, nil, nil)
+	deleted, err := Plan(nil, previous, PlanOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,15 +315,15 @@ func TestPlanFallbackRequiresExactActiveIdentity(t *testing.T) {
 }
 
 func TestPlanGuardsBlockedHostsCoveredByAcceptedWildcards(t *testing.T) {
-	broad := exposure("broad", "*.example.com", "broad.svc", "uid-broad")
+	broad := exposure("broad", testWildcardHost, "broad.svc", "uid-broad")
 	narrow := exposure("narrow", "*.team.example.com", "narrow.svc", "uid-narrow")
 	deep := exposure("deep", "app.team.example.com", "app.svc", "uid-app")
 	cold := exposure("cold", "cold.example.com", "cold.svc", "uid-cold")
 	duplicate := exposure("duplicate", cold.Spec.Hostname, "other.svc", "uid-duplicate")
 	uncovered := exposure("uncovered", "app.other.net", "uncovered.svc", "uid-uncovered")
 	result, err := Plan(
-		[]cfztv1alpha1.CloudflareExposure{duplicate, cold, uncovered, deep, narrow, broad}, nil, nil,
-		map[types.UID]bool{narrow.UID: true, uncovered.UID: true},
+		[]cfztv1alpha1.CloudflareExposure{duplicate, cold, uncovered, deep, narrow, broad}, nil,
+		PlanOptions{Invalid: map[types.UID]bool{narrow.UID: true, uncovered.UID: true}},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -335,17 +340,48 @@ func TestPlanGuardsBlockedHostsCoveredByAcceptedWildcards(t *testing.T) {
 	}
 }
 
+func TestPlanWithdrawsDeletingRouteAndKeepsWildcardGuard(t *testing.T) {
+	owner := exposure("owner", testAppHostname, "app.svc", "uid-app")
+	wildcard := exposure("wildcard", testWildcardHost, "wildcard.svc", "uid-wildcard")
+	initial, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, wildcard}, nil, PlanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := []cfztv1alpha1.RouteStatus{record(initial.Routes[0]), record(initial.Routes[1])}
+	owner.DeletionTimestamp = new(metav1.Now())
+	wildcard.Spec.Origin.Host = testNewOriginHost
+
+	fallback, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, wildcard}, previous, PlanOptions{
+		Invalid:   map[types.UID]bool{wildcard.UID: true},
+		Withdrawn: map[types.UID]bool{owner.UID: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertHostOrder(t, ingressHostnames(fallback), []string{owner.Spec.Hostname, wildcard.Spec.Hostname, ""})
+	if fallback.Config.Ingress[0].Service != cloudflare.UnavailableService || len(fallback.Routes) != 1 ||
+		fallback.Routes[0].Hash != previous[1].Hash || fallback.Routes[0].ExposureUID != wildcard.UID {
+		t.Fatalf("withdrawal did not guard the hostname and retain the prior wildcard: %+v", fallback)
+	}
+
+	cleaned, err := Plan([]cfztv1alpha1.CloudflareExposure{wildcard}, []cfztv1alpha1.RouteStatus{record(fallback.Routes[0])}, PlanOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertHostOrder(t, ingressHostnames(cleaned), []string{wildcard.Spec.Hostname, ""})
+}
+
 func TestPlanReconstructsLegacyRouteFromMatchingRule(t *testing.T) {
 	owner := exposure("owner", testAppHostname, "old.svc", "uid-owner")
 	duplicate := exposure("duplicate", owner.Spec.Hostname, "other.svc", "uid-duplicate")
 	sibling := exposure("sibling", "sibling.example.com", testNewOriginHost, "uid-sibling")
-	first, err := Plan([]cfztv1alpha1.CloudflareExposure{owner}, nil, nil, nil)
+	first, err := Plan([]cfztv1alpha1.CloudflareExposure{owner}, nil, PlanOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	legacy := record(first.Routes[0])
 	legacy.LastAppliedOrigin = nil
-	result, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, duplicate, sibling}, []cfztv1alpha1.RouteStatus{legacy}, nil, nil)
+	result, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, duplicate, sibling}, []cfztv1alpha1.RouteStatus{legacy}, PlanOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +394,7 @@ func TestPlanReconstructsLegacyRouteFromMatchingRule(t *testing.T) {
 func TestPlanBlocksReplacementWithoutVerifiedSnapshot(t *testing.T) {
 	owner := exposure("owner", testAppHostname, "old.svc", "uid-owner")
 	sibling := exposure("sibling", "sibling.example.com", testNewOriginHost, "uid-sibling")
-	first, err := Plan([]cfztv1alpha1.CloudflareExposure{owner}, nil, nil, nil)
+	first, err := Plan([]cfztv1alpha1.CloudflareExposure{owner}, nil, PlanOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +407,7 @@ func TestPlanBlocksReplacementWithoutVerifiedSnapshot(t *testing.T) {
 			} else {
 				status.LastAppliedOrigin.Host = "different.svc"
 			}
-			result, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, sibling}, []cfztv1alpha1.RouteStatus{status}, nil, map[types.UID]bool{owner.UID: true})
+			result, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, sibling}, []cfztv1alpha1.RouteStatus{status}, PlanOptions{Invalid: map[types.UID]bool{owner.UID: true}})
 			if err == nil || result != nil {
 				t.Fatalf("unverified previous origin returned result %+v with error %v", result, err)
 			}
@@ -411,6 +447,7 @@ func record(route Route) cfztv1alpha1.RouteStatus {
 		Name:              route.Name,
 		Hostname:          route.Hostname,
 		Hash:              route.Hash,
+		SourceHash:        route.SourceHash,
 		LastAppliedOrigin: route.LastAppliedOrigin.DeepCopy(),
 		CAHash:            route.CAHash,
 	}

@@ -74,7 +74,7 @@ kubectl -n kanidm get cloudflareexposure kanidm -o json |
 
 Compare `status.healthCheck.readyConnectors`, `respondingConnectors` and `healthyConnectors`. All Ready connectors must agree for a round to count. A missing report or conflicting results make health unknown and clear the streaks. For example, if two connectors return 200 and 503 respectively, investigate the difference before assuming the site is down. A unanimous series of failures changes a previously healthy state only at the failure threshold. Recovery uses the separate success threshold.
 
-Check `lastProbeTime`, `observedGeneration` and `routeHash` before consuming status outside the operator. A new generation, changed route or a gap exceeding twice the interval plus the timeout invalidates earlier evidence. During an operator outage Kubernetes retains its last status indefinitely. Treat expired results as unknown. A private CA rotation can temporarily suspend checks until the new route and trust files agree.
+Check `lastProbeTime`, `observedGeneration` and `routeHash` before consuming status outside the operator. A new generation, changed route or a gap exceeding twice the interval plus the timeout invalidates earlier evidence. For [native Gateway API sources](gateway-api.md), `routeHash` also accounts for changes to the selected Kubernetes resources. A backend change on an HTTPRoute can therefore reset health without changing the Cloudflare ingress document. During an operator outage Kubernetes retains its last status indefinitely. Treat expired results as unknown. A private CA rotation can temporarily suspend checks until the new route and trust files agree.
 
 ## Metrics
 

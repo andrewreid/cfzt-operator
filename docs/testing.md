@@ -53,6 +53,18 @@ make test-e2e
 
 These tests are mostly deployment smoke coverage. They do not exercise real Cloudflare reconciliation.
 
+## Gateway API
+
+The normal controller suite runs with and without Gateway API CRDs. It uses small local schemas and writes Gateway controller status to exercise attachment checks, dependency watches and withdrawal. To repeat those scenarios against upstream standard CRDs, use an installed envtest toolchain and run the following from the repository root.
+
+```sh
+gateway_dir="$(go mod download -json sigs.k8s.io/gateway-api@v1.5.1 | jq -r .Dir)"
+CFZT_GATEWAY_API_CRD_DIR="$gateway_dir/config/crd/standard" \
+  go test ./internal/controller -count=1 -ginkgo.focus='Gateway API sources'
+```
+
+For a data plane check, install the target Gateway implementation and use the [TLSRoute example](gateway-api.md) with a real application. Confirm the selected Service, listener port, certificate name and HTTP Host in Cloudflare's remote ingress. Verify an application-specific response through the tunnel. Revoke the Route attachment and confirm withdrawal, then restore it and wait for fresh probes. Neither envtest nor a remote configuration readback exercises packets through the Gateway.
+
 ## Application health
 
 Run `make test` for admission, controller status, connector selection, publication isolation and the sidecar lifecycle. To exercise the HTTP engine and the authenticated transport with the Go race detector, run `go test -race -count=1 ./internal/health`. The local transport test uses TCP 2001 and a non-loopback interface. The isolated network tests check certificate, SNI, HTTP Host and HTTP/2 behavior with temporary trust files. No Cloudflare account is required.

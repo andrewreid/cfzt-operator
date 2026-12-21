@@ -120,6 +120,12 @@ type RouteStatus struct {
 	Hash          string      `json:"hash"`
 	LastWrittenAt metav1.Time `json:"lastWrittenAt"`
 
+	// SourceHash is the lowercase SHA-256 hex digest of the Gateway API
+	// dependencies used to bind health evidence independently of the ingress rule hash.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
+	// +optional
+	SourceHash string `json:"sourceHash,omitempty"`
+
 	// LastAppliedOrigin records the resolved origin used by the last successful ingress write.
 	// +optional
 	LastAppliedOrigin *OriginSpec `json:"lastAppliedOrigin,omitempty"`

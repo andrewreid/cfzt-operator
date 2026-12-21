@@ -15,6 +15,7 @@ import (
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
+	"github.com/andrewreid/cfzt-operator/internal/origin"
 	"github.com/andrewreid/cfzt-operator/internal/tunnelconfig"
 	"github.com/andrewreid/cfzt-operator/internal/workload"
 )
@@ -147,6 +148,66 @@ var _ = Describe("Tunnel ingress publication", func() {
 		Expect(fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)).To(Equal(calls))
 		reconcileTunnel(ctx, reconciler, tunnel.Name)
 		Expect(fetchTunnel(ctx, tunnel.Name).ResourceVersion).To(Equal(current.ResourceVersion))
+	})
+
+	It("withdraws a Gateway API route while a sibling CA rollout is pending", func() {
+		const name = "publication-withdrawal"
+		tunnel := readyTunnel(ctx, reconciler, name, name)
+		wildcard := createExposure(ctx, name+"-wildcard", tunnel.Name, testWildcardHostname, false)
+		waitForIndexedTunnelExposures(ctx, reconciler, tunnel.Name, wildcard)
+		reconcileTunnel(ctx, reconciler, tunnel.Name)
+
+		native := &cfztv1alpha1.CloudflareExposure{Name: name, Namespace: wildcard.Namespace}
+		native.Spec.TunnelRef.Name = tunnel.Name
+		native.Spec.Hostname = name + ".example.com"
+		native.Spec.SourceRef = &cfztv1alpha1.SourceRef{ApiVersion: origin.HTTPRouteAPIVersion, Kind: origin.GatewayKind, Name: name}
+		native.Spec.Origin = &cfztv1alpha1.OriginSpec{RoutingMode: cfztv1alpha1.RoutingModeGateway, Protocol: testProtocolHTTP}
+		Expect(k8sClient.Create(ctx, native)).To(Succeed())
+
+		// Seed the accepted ingress and snapshot from before Gateway API
+		// became unavailable. This fixture runs without those optional CRDs.
+		current := fetchTunnel(ctx, tunnel.Name)
+		Expect(current.Status.Routes).To(HaveLen(1))
+		previousWildcard := current.Status.Routes[0]
+		destination := &cfztv1alpha1.OriginSpec{Protocol: testProtocolHTTP, Host: "gateway.svc", Port: 80}
+		nativeRule, err := tunnelconfig.Rule(native.Spec.Hostname, destination, "")
+		Expect(err).NotTo(HaveOccurred())
+		current.Status.Routes = append(current.Status.Routes, cfztv1alpha1.RouteStatus{
+			ExposureUid: native.UID, Namespace: native.Namespace, Name: native.Name, Hostname: native.Spec.Hostname,
+			Hash: tunnelconfig.HashRule(nativeRule), LastWrittenAt: metav1.Now(), LastAppliedOrigin: destination,
+		})
+		previousDocument, err := fakeCF.Configuration(tunnel.Status.TunnelId)
+		Expect(err).NotTo(HaveOccurred())
+		previousDocument.Ingress = append([]cloudflare.IngressRule{nativeRule}, previousDocument.Ingress...)
+		Expect(fakeCF.Configurations().Update(ctx, tunnel.Status.TunnelId, *previousDocument)).To(Succeed())
+		current.Status.IngressDocHash, err = tunnelConfigurationHash(*previousDocument)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Status().Update(ctx, current)).To(Succeed())
+		calls := fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)
+
+		digest, bundle := testTunnelCABundle()
+		const caKey = "trust.pem"
+		ca := &corev1.ConfigMap{Name: name, Namespace: wildcard.Namespace, BinaryData: map[string][]byte{caKey: bundle}}
+		Expect(k8sClient.Create(ctx, ca)).To(Succeed())
+		wildcard.Spec.Origin.Protocol = testHTTPSProtocol
+		wildcard.Spec.Origin.TLS = &cfztv1alpha1.OriginTLS{CABundleRef: &cfztv1alpha1.CABundleRef{Name: ca.Name, Key: caKey}}
+		Expect(k8sClient.Update(ctx, wildcard)).To(Succeed())
+		waitForIndexedTunnelExposures(ctx, reconciler, tunnel.Name, wildcard, native)
+		reconcileTunnel(ctx, reconciler, tunnel.Name)
+
+		current = fetchTunnel(ctx, tunnel.Name)
+		Expect(projectedTunnelCAs(fetchCATestDaemonSet(ctx, reconciler, tunnel), tunnel)).To(ConsistOf(digest))
+		Expect(meta.FindStatusCondition(current.Status.Conditions, ConditionReady).Reason).To(Equal(ReasonWorkloadNotReady))
+		Expect(current.Status.PendingIngressDocHash).To(BeEmpty())
+		Expect(current.Status.Routes).To(Equal([]cfztv1alpha1.RouteStatus{previousWildcard}))
+		Expect(fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)).To(Equal(calls + 1))
+		doc, err := fakeCF.Configuration(tunnel.Status.TunnelId)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(doc.Ingress).To(Equal([]cloudflare.IngressRule{
+			{Hostname: native.Spec.Hostname, Service: cloudflare.UnavailableService},
+			previousDocument.Ingress[1],
+			{Service: tunnelconfig.CatchAllService},
+		}))
 	})
 
 	It("replays the accepted document after a successful PUT and a status conflict", func() {

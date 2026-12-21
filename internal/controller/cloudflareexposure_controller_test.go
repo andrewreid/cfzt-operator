@@ -1190,10 +1190,11 @@ var _ = Describe("CloudflareExposure Controller", func() {
 		localClient := fakeclient.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(exposure, route).Build()
 		localReconciler := &CloudflareExposureReconciler{Client: localClient, Scheme: k8sClient.Scheme(), HTTPRouteSourceEnabled: true}
 
-		defaulted, err := localReconciler.defaultFromSourceRef(ctx, exposure)
+		_, sourceHash, defaulted, err := localReconciler.defaultFromSourceRef(ctx, exposure)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(defaulted).To(BeTrue())
+		Expect(sourceHash).To(BeEmpty())
 		current := &cfztv1alpha1.CloudflareExposure{}
 		Expect(localClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: exposure.Name}, current)).To(Succeed())
 		Expect(current.Spec.Hostname).To(Equal("route.example.com"))

@@ -27,6 +27,7 @@ type Route struct {
 	Name              string
 	Hostname          string
 	Hash              string
+	SourceHash        string
 	LastAppliedOrigin *cfztv1alpha1.OriginSpec
 	CAHash            string
 }
@@ -34,6 +35,13 @@ type Route struct {
 type Result struct {
 	Config cloudflare.TunnelConfiguration
 	Routes []Route
+}
+
+type PlanOptions struct {
+	CAHashes     map[types.UID]string
+	SourceHashes map[types.UID]string
+	Invalid      map[types.UID]bool
+	Withdrawn    map[types.UID]bool
 }
 
 type HostnameConflictError struct {
@@ -65,7 +73,7 @@ func Build(exposures []cfztv1alpha1.CloudflareExposure) (*Result, error) {
 		if err != nil {
 			return nil, fmt.Errorf("exposure %s/%s: %w", exposure.Namespace, exposure.Name, err)
 		}
-		result.add(exposure, rule, exposure.Spec.Origin, "")
+		result.add(exposure, rule, exposure.Spec.Origin, "", "")
 	}
 	result.Config.Ingress = append(result.Config.Ingress, cloudflare.IngressRule{Service: CatchAllService})
 	return result, nil
@@ -73,8 +81,9 @@ func Build(exposures []cfztv1alpha1.CloudflareExposure) (*Result, error) {
 
 // Plan keeps serving previously accepted routes when a current exposure cannot
 // be published, while allowing unrelated routes to change. A previous route
-// can only be replayed for the same exposure and public hostname.
-func Plan(exposures []cfztv1alpha1.CloudflareExposure, previous []cfztv1alpha1.RouteStatus, hashes map[types.UID]string, invalid map[types.UID]bool) (*Result, error) {
+// can only be replayed for the same exposure and public hostname. Withdrawn
+// exposures cannot replay an accepted route and retain wildcard protection.
+func Plan(exposures []cfztv1alpha1.CloudflareExposure, previous []cfztv1alpha1.RouteStatus, options PlanOptions) (*Result, error) {
 	type identity struct {
 		uid                       types.UID
 		namespace, name, hostname string
@@ -92,12 +101,20 @@ func Plan(exposures []cfztv1alpha1.CloudflareExposure, previous []cfztv1alpha1.R
 	replayed := make(map[string]identity)
 	blocked := make(map[string]struct{})
 	result := &Result{}
+	for _, exposure := range exposures {
+		if options.Withdrawn[exposure.UID] && exposure.Spec.Hostname != "" {
+			blocked[exposure.Spec.Hostname] = struct{}{}
+		}
+	}
 	for _, exposure := range ordered {
+		if options.Withdrawn[exposure.UID] {
+			continue
+		}
 		hostname := exposure.Spec.Hostname
-		caHash := hashes[exposure.UID]
+		caHash := options.CAHashes[exposure.UID]
 		rule, err := Rule(hostname, exposure.Spec.Origin, caHash)
-		if err == nil && counts[hostname] == 1 && !invalid[exposure.UID] {
-			result.add(exposure, rule, exposure.Spec.Origin, caHash)
+		if err == nil && counts[hostname] == 1 && !options.Invalid[exposure.UID] {
+			result.add(exposure, rule, exposure.Spec.Origin, caHash, options.SourceHashes[exposure.UID])
 			continue
 		}
 
@@ -131,14 +148,14 @@ func Plan(exposures []cfztv1alpha1.CloudflareExposure, previous []cfztv1alpha1.R
 			return nil, fmt.Errorf("cannot reconstruct the accepted route for %s/%s at %q", exposure.Namespace, exposure.Name, hostname)
 		}
 		replayed[hostname] = key
-		result.add(exposure, rule, acceptedOrigin, old.CAHash)
+		result.add(exposure, rule, acceptedOrigin, old.CAHash, old.SourceHash)
 	}
 	result.guardBlockedHostnames(blocked)
 	result.Config.Ingress = append(result.Config.Ingress, cloudflare.IngressRule{Service: CatchAllService})
 	return result, nil
 }
 
-func (r *Result) add(exposure cfztv1alpha1.CloudflareExposure, rule cloudflare.IngressRule, acceptedOrigin *cfztv1alpha1.OriginSpec, caHash string) {
+func (r *Result) add(exposure cfztv1alpha1.CloudflareExposure, rule cloudflare.IngressRule, acceptedOrigin *cfztv1alpha1.OriginSpec, caHash, sourceHash string) {
 	r.Config.Ingress = append(r.Config.Ingress, rule)
 	r.Routes = append(r.Routes, Route{
 		ExposureUID:       exposure.UID,
@@ -146,6 +163,7 @@ func (r *Result) add(exposure cfztv1alpha1.CloudflareExposure, rule cloudflare.I
 		Name:              exposure.Name,
 		Hostname:          rule.Hostname,
 		Hash:              HashRule(rule),
+		SourceHash:        sourceHash,
 		LastAppliedOrigin: acceptedOrigin.DeepCopy(),
 		CAHash:            caHash,
 	})

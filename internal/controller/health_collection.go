@@ -109,7 +109,7 @@ func (r *HealthReconciler) readHealthInputs(ctx context.Context, exposure *cfztv
 
 	inputs.tunnelUID = tunnel.UID
 	obs.DNSManaged = tunnel.Spec.Dns.Manage
-	inputs.request, obs.RouteHash, inputs.sourceOwners, obs.UnknownReason = healthRequestForRoute(ctx, reader, exposure, &tunnel, check)
+	inputs.request, obs.RouteHash, inputs.sourceOwners, obs.UnknownReason = healthRequestForRoute(ctx, reader, r.GatewayAPI, exposure, &tunnel, check)
 	geographic := geographicHealthEnabled(exposure)
 	inputs.readConnectorTargets(ctx, connectorReader, &tunnel, geographic)
 	if obs.UnknownReason != "" {
@@ -134,9 +134,9 @@ func (r *HealthReconciler) readHealthInputs(ctx context.Context, exposure *cfztv
 	return inputs
 }
 
-func healthRequestForRoute(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, check cfztv1alpha1.HealthCheckSpec) (health.Request, string, []metav1.OwnerReference, string) {
-	resolved := exposure.DeepCopy()
-	if err := resolveExposureSource(ctx, reader, resolved); err != nil || !equality.Semantic.DeepEqual(exposure.Spec, resolved.Spec) {
+func healthRequestForRoute(ctx context.Context, reader client.Reader, available GatewayAPIAvailability, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, check cfztv1alpha1.HealthCheckSpec) (health.Request, string, []metav1.OwnerReference, string) {
+	resolved, sourceHash, err := currentExposureOrigin(ctx, reader, available, exposure)
+	if err != nil {
 		return health.Request{}, "", nil, healthOriginUnavailable
 	}
 	caHash, _, err := origin.ResolveCA(ctx, reader, resolved)
@@ -147,7 +147,7 @@ func healthRequestForRoute(ctx context.Context, reader client.Reader, exposure *
 	if err != nil {
 		return health.Request{}, "", nil, healthOriginUnavailable
 	}
-	hash := tunnelconfig.HashRule(rule)
+	hash := acceptedExposureRouteHash(tunnelconfig.HashRule(rule), sourceHash)
 	if tunnel.Status.TunnelId == "" || tunnel.Status.IngressDocHash == "" || tunnel.Status.PendingIngressDocHash != "" || routeHashForExposure(tunnel, exposure) != hash {
 		return health.Request{}, "", nil, healthWaitingForRoute
 	}

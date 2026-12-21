@@ -47,6 +47,7 @@ type CloudflareTunnelReconciler struct {
 	Base
 	APIReader  client.Reader
 	ProbeImage string
+	GatewayAPI GatewayAPIAvailability
 }
 
 func (r *CloudflareTunnelReconciler) tunnelReader() client.Reader {
@@ -384,7 +385,7 @@ func (r *CloudflareTunnelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// D19: MaxConcurrentReconciles=1 — Tunnel controller is the single writer of
 	// the tunnel-config doc per D11. Combined with leader election (D12) this
 	// guarantees one writer per tunnel-config doc per cluster.
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&cfztv1alpha1.CloudflareTunnel{}).
 		Owns(&corev1.Secret{}).
 		Owns(&corev1.ConfigMap{}).
@@ -403,6 +404,8 @@ func (r *CloudflareTunnelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			return []types.NamespacedName{{Name: route.Spec.TunnelRef.Name}}
 		}))).
 		Named("cloudflaretunnel").
-		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
-		Complete(r)
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1})
+	return watchGatewayAPIDependencies(b, mgr.GetCache(), r.GatewayAPI, func(exposure *cfztv1alpha1.CloudflareExposure) types.NamespacedName {
+		return types.NamespacedName{Name: exposure.Spec.TunnelRef.Name}
+	}).Complete(r)
 }

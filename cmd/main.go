@@ -167,23 +167,23 @@ func main() {
 			},
 		}
 	}
+	gatewayAPI, err := controller.DiscoverGatewayAPI(context.Background(), mgr.GetAPIReader())
+	if err != nil {
+		setupLog.Error(err, "Failed to discover Gateway API")
+		os.Exit(1)
+	}
+	setupLog.Info("Discovered Gateway API v1 resources", "gateway", gatewayAPI.Gateway,
+		"gatewayClass", gatewayAPI.GatewayClass, "httpRoute", gatewayAPI.HTTPRoute, "tlsRoute", gatewayAPI.TLSRoute)
+
 	if err := (&controller.CloudflareTunnelReconciler{
 		Base:       newBase("cloudflaretunnel-controller"),
 		APIReader:  mgr.GetAPIReader(),
 		ProbeImage: probeImage,
+		GatewayAPI: gatewayAPI,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "cloudflaretunnel")
 		os.Exit(1)
 	}
-	httpRouteSourceEnabled, err := controller.HTTPRouteCRDPresent(context.Background(), mgr.GetAPIReader())
-	if err != nil {
-		setupLog.Error(err, "Failed to discover HTTPRoute CRD")
-		os.Exit(1)
-	}
-	if !httpRouteSourceEnabled {
-		setupLog.Info("HTTPRoute CRD not found, controller disabled")
-	}
-
 	gateEvaluator, err := readiness.NewEvaluatorForConfig(mgr.GetConfig(), gateResources)
 	if err != nil {
 		setupLog.Error(err, "Failed to configure readiness gate evaluator")
@@ -192,7 +192,8 @@ func main() {
 	if err := (&controller.CloudflareExposureReconciler{
 		Base:                   newBase("cloudflareexposure-controller"),
 		APIReader:              mgr.GetAPIReader(),
-		HTTPRouteSourceEnabled: httpRouteSourceEnabled,
+		HTTPRouteSourceEnabled: gatewayAPI.HTTPRoute,
+		GatewayAPI:             gatewayAPI,
 		SiteID:                 siteID,
 		GateEvaluator:          gateEvaluator,
 	}).SetupWithManager(mgr); err != nil {
@@ -201,9 +202,10 @@ func main() {
 	}
 
 	if err := (&controller.CloudflareFailoverRequestReconciler{
-		Base:      newBase("cloudflarefailoverrequest-controller"),
-		APIReader: mgr.GetAPIReader(),
-		SiteID:    siteID,
+		Base:       newBase("cloudflarefailoverrequest-controller"),
+		APIReader:  mgr.GetAPIReader(),
+		GatewayAPI: gatewayAPI,
+		SiteID:     siteID,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "cloudflarefailoverrequest")
 		os.Exit(1)
@@ -215,8 +217,9 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.HealthReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
+		Client:     mgr.GetClient(),
+		APIReader:  mgr.GetAPIReader(),
+		GatewayAPI: gatewayAPI,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "cloudflareexposure-health")
 		os.Exit(1)

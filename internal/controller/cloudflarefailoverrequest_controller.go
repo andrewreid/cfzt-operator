@@ -19,6 +19,7 @@ import (
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
+	"github.com/andrewreid/cfzt-operator/internal/origin"
 )
 
 const (
@@ -32,9 +33,10 @@ const (
 // CloudflareFailoverRequestReconciler initiates and tracks planned switchovers.
 type CloudflareFailoverRequestReconciler struct {
 	Base
-	APIReader client.Reader
-	SiteID    string
-	clock     func() time.Time
+	APIReader  client.Reader
+	GatewayAPI GatewayAPIAvailability
+	SiteID     string
+	clock      func() time.Time
 }
 
 // +kubebuilder:rbac:groups=cfzt.reid.ee,resources=cloudflarefailoverrequests,verbs=get;list;watch;update;patch
@@ -81,7 +83,11 @@ func (r *CloudflareFailoverRequestReconciler) bindSwitchover(ctx context.Context
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if !r.sourceServing(exposure, tunnel) {
+	serving, err := r.sourceServing(ctx, exposure, tunnel)
+	if err != nil {
+		return r.retrySwitchoverInspection(ctx, request, exposure, deadline)
+	}
+	if !serving {
 		return r.reportSwitchover(ctx, request, deadline, cfztv1alpha1.FailoverRequestFailed, reasonSourceNotServing, nil)
 	}
 	return r.bindSwitchoverLease(ctx, request, exposure, tunnel, deadline)
@@ -229,7 +235,11 @@ func (r *CloudflareFailoverRequestReconciler) switchoverAction(ctx context.Conte
 		promotion.ConfigurationFingerprint != status.ConfigurationFingerprint {
 		return cloudflare.SwitchoverCancel, nil
 	}
-	if r.sourceServing(exposure, tunnel) {
+	serving, err := r.sourceServing(ctx, exposure, tunnel)
+	if err != nil {
+		return "", err
+	}
+	if serving {
 		return cloudflare.SwitchoverStart, nil
 	}
 	// An earlier Start may have reached the coordinator and moved the lease.
@@ -237,18 +247,28 @@ func (r *CloudflareFailoverRequestReconciler) switchoverAction(ctx context.Conte
 	return cloudflare.SwitchoverPoll, nil
 }
 
-func (r *CloudflareFailoverRequestReconciler) sourceServing(exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel) bool {
+func (r *CloudflareFailoverRequestReconciler) sourceServing(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel) (bool, error) {
 	if tunnel == nil || !tunnel.DeletionTimestamp.IsZero() || !tunnel.Spec.Dns.Manage || tunnel.Status.TunnelId == "" ||
 		!healthAware(exposure) || exposure.Spec.HealthCheck == nil || exposure.Spec.Hostname == "" || strings.Contains(exposure.Spec.Hostname, "*") {
-		return false
+		return false, nil
 	}
 	status := exposure.Status.Failover
 	promotion := exposure.Status.Promotion
-	return status.Role == rolePrimary && status.SiteID == r.SiteID && status.LeaseOwner == r.SiteID &&
+	serving := status.Role == rolePrimary && status.SiteID == r.SiteID && status.LeaseOwner == r.SiteID &&
 		status.ObservedPrimaryTunnelID == tunnel.Status.TunnelId && status.HealthDecision == cloudflare.HealthDecisionServing &&
 		promotion != nil && promotion.ObservedGeneration == exposure.Generation && promotion.ConfigurationFingerprint != "" &&
 		generationConditionStatus(exposure, ConditionConfigurationMatch) == metav1.ConditionTrue &&
 		generationConditionStatus(exposure, ConditionPublicationReady) == metav1.ConditionTrue
+	if !serving || !nativeGatewaySource(exposure) {
+		return serving, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, switchoverPollInterval)
+	defer cancel()
+	err := verifyExpectedPromotionRoute(ctx, r.reader(), r.GatewayAPI, exposure, tunnel, exposure.Status.Cloudflare.PublicHostnameRouteHash)
+	if errors.Is(err, origin.ErrInvalidOrigin) || errors.Is(err, errPromotionInputsChanged) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (r *CloudflareFailoverRequestReconciler) sourceExposure(ctx context.Context, request *cfztv1alpha1.CloudflareFailoverRequest) (*cfztv1alpha1.CloudflareExposure, error) {

@@ -30,25 +30,43 @@ type TunnelRef struct {
 	Name string `json:"name"`
 }
 
-// SourceRef identifies a same-namespace source object used for defaulting.
+// SourceRef identifies a same-namespace source object used for origin resolution.
 //
-// +kubebuilder:validation:XValidation:rule="(self.kind == 'Service' && has(self.apiVersion) && self.apiVersion == 'v1') || (self.kind == 'HTTPRoute' && has(self.apiVersion) && self.apiVersion == 'gateway.networking.k8s.io/v1')",message="sourceRef.apiVersion must be v1 for Service and gateway.networking.k8s.io/v1 for HTTPRoute"
+// +kubebuilder:validation:XValidation:rule="has(self.apiVersion) && (self.kind == 'Service' ? self.apiVersion == 'v1' : self.apiVersion == 'gateway.networking.k8s.io/v1')",message="sourceRef.apiVersion must be v1 for Service and gateway.networking.k8s.io/v1 for Gateway, HTTPRoute, and TLSRoute"
 type SourceRef struct {
 	// +kubebuilder:validation:Optional
 	ApiVersion string `json:"apiVersion,omitempty"`
 
 	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:Enum=Service;HTTPRoute
+	// +kubebuilder:validation:Enum=Service;Gateway;HTTPRoute;TLSRoute
 	// +kubebuilder:validation:MinLength=1
 	Kind string `json:"kind"`
 
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
+
+	// SectionName selects a Gateway listener when using a routing mode.
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	// +optional
+	SectionName string `json:"sectionName,omitempty"`
 }
+
+const (
+	// RoutingModeGateway sends requests through the selected Gateway listener.
+	RoutingModeGateway = "Gateway"
+	// RoutingModeBackend sends requests directly to a route backend.
+	RoutingModeBackend = "Backend"
+)
 
 // OriginSpec describes the origin cloudflared should proxy to.
 type OriginSpec struct {
+	// RoutingMode selects how to resolve a Gateway API origin.
+	// +kubebuilder:validation:Enum=Gateway;Backend
+	// +optional
+	RoutingMode string `json:"routingMode,omitempty"`
+
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:Enum=http;https
 	Protocol string `json:"protocol,omitempty"`
@@ -426,12 +444,17 @@ type ReadinessGate struct {
 
 // CloudflareExposureSpec defines the desired state of CloudflareExposure.
 //
-// +kubebuilder:validation:XValidation:rule="(has(self.sourceRef) && self.sourceRef.kind == 'Service') || (has(self.origin) && has(self.origin.protocol) && has(self.origin.host) && has(self.origin.port))",message="origin protocol, host, and port are required unless sourceRef.kind is Service"
-// +kubebuilder:validation:XValidation:rule="has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind == 'HTTPRoute' && (!has(self.access) || !self.access.enabled))",message="hostname is required unless sourceRef.kind is HTTPRoute and access is disabled"
+// +kubebuilder:validation:XValidation:rule="(has(self.sourceRef) && self.sourceRef.kind == 'Service') || (has(self.origin) && (has(self.origin.routingMode) || (has(self.origin.protocol) && has(self.origin.host) && has(self.origin.port))))",message="origin protocol, host, and port are required unless sourceRef.kind is Service or origin.routingMode is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.origin) || !has(self.origin.routingMode) || (has(self.sourceRef) && self.sourceRef.kind in ['Gateway', 'HTTPRoute', 'TLSRoute'])",message="origin.routingMode requires a Gateway, HTTPRoute, or TLSRoute sourceRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.sourceRef) || (!(self.sourceRef.kind in ['Gateway', 'TLSRoute']) && !has(self.sourceRef.sectionName)) || (has(self.origin) && has(self.origin.routingMode))",message="Gateway and TLSRoute sources and sourceRef.sectionName require origin.routingMode"
+// +kubebuilder:validation:XValidation:rule="!has(self.origin) || !has(self.origin.routingMode) || self.origin.routingMode != 'Backend' || (has(self.sourceRef) && self.sourceRef.kind in ['HTTPRoute', 'TLSRoute'])",message="origin.routingMode Backend requires an HTTPRoute or TLSRoute sourceRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.sourceRef) || self.sourceRef.kind != 'TLSRoute' || (has(self.origin) && has(self.origin.protocol) && self.origin.protocol == 'https')",message="TLSRoute sources require origin.protocol https"
+// +kubebuilder:validation:XValidation:rule="has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind in ['Gateway', 'HTTPRoute', 'TLSRoute'] && (!has(self.access) || !self.access.enabled))",message="hostname is required unless sourceRef references a Gateway API resource and access is disabled"
+// +kubebuilder:validation:XValidation:rule="!has(self.origin) || !has(self.origin.routingMode) || !has(self.hostname) || !self.hostname.startsWith('*.')",message="origin.routingMode requires a concrete hostname"
 // +kubebuilder:validation:XValidation:rule="!has(self.access) || !self.access.enabled || (has(self.hostname) && size(self.hostname) > 0 && has(self.access.applications) && size(self.access.applications) > 0)",message="access.enabled=true requires spec.hostname and access.applications[]"
 // +kubebuilder:validation:XValidation:rule="!has(self.access) || !has(self.access.policyRef)",message="access.policyRef was removed in v1alpha1; use access.applications[]"
 // +kubebuilder:validation:XValidation:rule="!has(self.access) || !self.access.enabled || self.access.applications.all(app, app.domains.all(domain, domain == self.hostname || domain.startsWith(self.hostname + '/')))",message="access.applications[].domains must equal spec.hostname or start with spec.hostname + \"/\""
-// +kubebuilder:validation:XValidation:rule="has(oldSelf.hostname) ? (has(self.hostname) && self.hostname == oldSelf.hostname) : (!has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind == 'HTTPRoute'))",message="hostname is immutable except when initially derived from an HTTPRoute sourceRef"
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.hostname) ? (has(self.hostname) && self.hostname == oldSelf.hostname) : (!has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind in ['Gateway', 'HTTPRoute', 'TLSRoute']))",message="hostname is immutable except when initially derived from a Gateway API sourceRef"
 // +kubebuilder:validation:XValidation:rule="self.tunnelRef.name == oldSelf.tunnelRef.name",message="tunnelRef.name is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.sourceRef) == has(oldSelf.sourceRef) && (!has(self.sourceRef) || self.sourceRef == oldSelf.sourceRef)",message="sourceRef is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.failover) == has(oldSelf.failover) && (!has(self.failover) || self.failover.group == oldSelf.failover.group)",message="failover membership is immutable"
@@ -460,6 +483,8 @@ type CloudflareExposureSpec struct {
 	SourceRef *SourceRef `json:"sourceRef,omitempty"`
 
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:XValidation:rule="!has(self.routingMode) || has(self.protocol)",message="origin.protocol is required with origin.routingMode"
+	// +kubebuilder:validation:XValidation:rule="!has(self.routingMode) || self.routingMode != 'Backend' || has(self.host) == has(self.port)",message="origin.routingMode Backend requires both origin.host and origin.port when overriding the backend"
 	// +kubebuilder:validation:XValidation:rule="(has(self.protocol) && self.protocol == 'https') || (!has(self.tls) && (!has(self.http) || !has(self.http.http2) || !self.http.http2) && (!has(self.timeouts) || !has(self.timeouts.tlsHandshake)))",message="origin.tls, origin.http.http2, and origin.timeouts.tlsHandshake require HTTPS"
 	// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.verify) || self.tls.verify",message="origin.tls.caBundleRef requires TLS verification"
 	// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.serverName) || self.tls.serverName.matches('[a-zA-Z]')",message="origin.tls.serverName must be a DNS hostname"

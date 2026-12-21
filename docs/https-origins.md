@@ -6,8 +6,8 @@ Use the [Exposure example](../README.md#verified-https-origins) for a private Se
 
 | Field under `spec.origin` | Purpose |
 |---|---|
-| `protocol`, `host`, `port` | Set `https` explicitly. Supply a DNS name or bare IP address and a port, or derive the missing host and port from a same-namespace Service. |
-| `tls.serverName` | Names the certificate to verify and sets TLS SNI. Omit it when the certificate covers the dial host. |
+| `protocol`, `host`, `port` | Set `https` explicitly. Supply a DNS name or bare IP address and a port, or derive the missing host and port from a same-namespace Service or a [Gateway API source](gateway-api.md). |
+| `tls.serverName` | Names the certificate to verify and sets TLS SNI. Defaults to the public hostname in native Gateway API modes and the dial host otherwise. Gateway mode requires the public hostname. |
 | `tls.verify` | Defaults to true. Setting false permits an unauthenticated origin and excludes a CA reference. |
 | `tls.caBundleRef` | Selects a ConfigMap by `name` in the Exposure namespace. The optional `key` defaults to `ca.crt`. |
 | `http.hostHeader` | Overrides the HTTP authority sent to the application. An optional port is allowed. |
@@ -40,4 +40,4 @@ The tunnel's accepted hash records a successful Cloudflare API write. It cannot 
 
 The controller isolates deterministic invalid origins. Transient Kubernetes read errors, a failed connector rollout, an unauthorized hostname or a rejected Cloudflare write can delay updates to the entire tunnel. The last confirmed ingress document remains the recovery point. The operator does not periodically read the remote document to detect dashboard edits.
 
-For HTTPS, advanced HTTP options and changes to established routes, public DNS and Access changes wait for an accepted matching rule. An unconfirmed write also blocks new failover acquisition. A valid active primary can renew its existing lease during a rollout. An invalid origin can prevent renewal. Initial plain HTTP keeps its existing publication sequence.
+For HTTPS, advanced HTTP options and changes to established routes, public DNS and Access changes wait for an accepted matching rule. An unconfirmed write also blocks new failover acquisition. A valid active primary can renew its existing lease during a rollout. An invalid origin can prevent renewal. Both native Gateway API modes require an accepted matching rule even for initial HTTP. A rejected or invalid Gateway API attachment withdraws its rule to avoid forwarding traffic through a revoked listener or backend. See [Gateway API failure handling](gateway-api.md#failure-handling).

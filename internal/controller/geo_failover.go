@@ -15,6 +15,7 @@ import (
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
 	"github.com/andrewreid/cfzt-operator/internal/naming"
+	"github.com/andrewreid/cfzt-operator/internal/origin"
 )
 
 const (
@@ -75,9 +76,10 @@ func (r *CloudflareExposureReconciler) prepareGeographicDecision(ctx context.Con
 	input.HealthState = cloudflare.FailoverHealthUnknown
 	route := exposure.Status.Cloudflare.PublicHostnameRouteHash
 	if promotion.routeReady {
-		err := verifyExpectedPromotionRoute(ctx, r.APIReader, current, currentTunnel, route)
+		err := verifyExpectedPromotionRoute(ctx, r.APIReader, r.GatewayAPI, current, currentTunnel, route)
 		if err != nil && !errors.Is(err, errPromotionInputsChanged) {
-			if !r.isGeographicIncumbent(current, currentTunnel) || routeHashForExposure(currentTunnel, current) != route {
+			if (nativeGatewaySource(current) && errors.Is(err, origin.ErrInvalidOrigin)) ||
+				!r.isGeographicIncumbent(current, currentTunnel) || routeHashForExposure(currentTunnel, current) != route {
 				return err
 			}
 			// The accepted route and incumbent binding are unchanged, but the
@@ -262,7 +264,7 @@ func (r *CloudflareExposureReconciler) verifyGeographicPublication(ctx context.C
 		return err
 	}
 	route := exposure.Status.Cloudflare.PublicHostnameRouteHash
-	if err := verifyExpectedPromotionRoute(ctx, r.APIReader, current, currentTunnel, route); err != nil {
+	if err := verifyExpectedPromotionRoute(ctx, r.APIReader, r.GatewayAPI, current, currentTunnel, route); err != nil {
 		return err
 	}
 	if err := r.verifyPromotionFingerprint(ctx, current, promotion.status.ConfigurationFingerprint); err != nil {
@@ -311,6 +313,10 @@ func (r *CloudflareExposureReconciler) geographicPublicationPreflight(ctx contex
 	err := r.verifyGeographicPublication(ctx, exposure, tunnel, promotion, geographicCutoverPending(state))
 	if err == nil {
 		return true, requeue, nil
+	}
+	if nativeGatewaySource(exposure) && errors.Is(err, origin.ErrInvalidOrigin) {
+		result, statusErr := r.rejectGatewaySource(ctx, exposure, err)
+		return false, result, statusErr
 	}
 	reason, message := geographicPreflightReason(err)
 	statusErr := r.updateExposurePublication(ctx, exposure, false, reason, message, promotion.apply)

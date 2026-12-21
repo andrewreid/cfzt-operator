@@ -1265,6 +1265,13 @@ spec:
                           - http
                           - https
                           type: string
+                        routingMode:
+                          description: RoutingMode selects how to resolve a Gateway
+                            API origin.
+                          enum:
+                          - Gateway
+                          - Backend
+                          type: string
                         timeouts:
                           description: |-
                             OriginTimeouts configures connection and TLS handshake limits. A supplied
@@ -1316,6 +1323,12 @@ spec:
                     name:
                       type: string
                     namespace:
+                      type: string
+                    sourceHash:
+                      description: |-
+                        SourceHash is the lowercase SHA-256 hex digest of the Gateway API
+                        dependencies used to bind health evidence independently of the ingress rule hash.
+                      pattern: ^[0-9a-f]{64}$
                       type: string
                   required:
                   - exposureUid
