@@ -66,7 +66,7 @@ kubectl -n kanidm get cloudflareexposure kanidm -o json |
 | `TunnelReady` | Local connector availability |
 | `OriginResolved` | The dial host resolved or was already an IP |
 | `OriginReachable` | TCP connection to the origin succeeded |
-| `OriginTLSValid` | Certificate and hostname verification succeeded. HTTP and explicit verification opt-out report `Unknown` with a skipped reason. |
+| `OriginTLSValid` | Certificate and hostname verification succeeded. A handshake timeout leaves this condition `Unknown` and counts as an origin health failure. HTTP and explicit verification opt-out report `Unknown` with a skipped reason. |
 | `OriginHealthy` | The application met the consecutive-round threshold |
 | `DNSReady` | The local publisher confirmed its managed DNS record. External DNS and standby ownership remain unconfirmed. |
 | `Serving` | Local evidence supports the assigned route and a healthy origin. Use an independent public request to verify end-to-end service. |

@@ -34,6 +34,7 @@ const (
 	publicName     = "app.example.test"
 	dialName       = "backend.internal.test"
 	tlsName        = "certificate.internal.test"
+	testCAName     = "private-ca"
 	hostOverride   = "virtual.internal.test:8443"
 	wildcardName   = "*.example.test"
 	testPath       = "/ready%2Fcheck/%23"
@@ -237,7 +238,7 @@ func TestProbeTLSUsesSNIHostHTTP2AndProjectedCA(t *testing.T) {
 	defer server.Close()
 
 	req := testProbeRequest("https")
-	req.Origin.TLS = &v1alpha1.OriginTLS{ServerName: tlsName, CABundleRef: &v1alpha1.CABundleRef{Name: "private-ca"}}
+	req.Origin.TLS = &v1alpha1.OriginTLS{ServerName: tlsName, CABundleRef: &v1alpha1.CABundleRef{Name: testCAName}}
 	req.Origin.HTTP = &v1alpha1.OriginHTTP{HostHeader: hostOverride, HTTP2: true}
 	req.Check.HTTPGet.ExpectedStatusCodes = []int32{http.StatusNoContent}
 	caDir := t.TempDir()
@@ -283,7 +284,7 @@ func TestProbeTLSUsesSNIHostHTTP2AndProjectedCA(t *testing.T) {
 func TestProbeMissingOrChangedCAIsUnknown(t *testing.T) {
 	bundle, _, _ := testOriginCA(t)
 	req := testProbeRequest("https")
-	req.Origin.TLS = &v1alpha1.OriginTLS{CABundleRef: &v1alpha1.CABundleRef{Name: "private-ca"}}
+	req.Origin.TLS = &v1alpha1.OriginTLS{CABundleRef: &v1alpha1.CABundleRef{Name: testCAName}}
 	digest := sha256.Sum256(bundle)
 	req.CAHash = hex.EncodeToString(digest[:])
 	caDir := t.TempDir()
@@ -317,19 +318,25 @@ func TestProbeTimeoutStages(t *testing.T) {
 			t.Errorf("connect timeout produced %+v, want %+v", result, want)
 		}
 	})
-	t.Run("TLS", func(t *testing.T) {
-		t.Parallel()
-		req := testProbeRequest("https")
-		req.Origin.Host = privateAddress
-		req.Origin.Timeouts = &v1alpha1.OriginTimeouts{TLSHandshake: &metav1.Duration{Duration: time.Second}}
-		client, server := net.Pipe()
-		t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
-		network := probeNetwork{dial: func(context.Context, string, string) (net.Conn, error) { return client, nil }}
-		want := timeoutResult(metav1.ConditionTrue, metav1.ConditionFalse)
-		if result := probe(t.Context(), req, "", network); result != want {
-			t.Errorf("TLS timeout produced %+v, want %+v", result, want)
-		}
-	})
+	for _, deadline := range []string{"handshake", "whole probe"} {
+		t.Run("TLS/"+deadline, func(t *testing.T) {
+			t.Parallel()
+			req := testProbeRequest("https")
+			req.Origin.Host = privateAddress
+			if deadline == "handshake" {
+				req.Origin.Timeouts = &v1alpha1.OriginTimeouts{TLSHandshake: &metav1.Duration{Duration: time.Second}}
+			} else {
+				req.Check.Timeout.Duration = time.Second
+			}
+			client, server := net.Pipe()
+			t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+			network := probeNetwork{dial: func(context.Context, string, string) (net.Conn, error) { return client, nil }}
+			want := timeoutResult(metav1.ConditionTrue, metav1.ConditionUnknown)
+			if result := probe(t.Context(), req, "", network); result != want {
+				t.Errorf("TLS timeout produced %+v, want %+v", result, want)
+			}
+		})
+	}
 	t.Run("response", func(t *testing.T) {
 		t.Parallel()
 		server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -343,6 +350,29 @@ func TestProbeTimeoutStages(t *testing.T) {
 		want := timeoutResult(metav1.ConditionTrue, metav1.ConditionUnknown)
 		if result := probe(t.Context(), req, "", network); result != want {
 			t.Errorf("response timeout produced %+v, want %+v", result, want)
+		}
+	})
+	t.Run("response after verified TLS", func(t *testing.T) {
+		t.Parallel()
+		bundle, certificate, expiry := testOriginCA(t)
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		server.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}
+		server.StartTLS()
+		defer server.Close()
+
+		req := testProbeRequest("https")
+		req.Origin.TLS = &v1alpha1.OriginTLS{ServerName: tlsName, CABundleRef: &v1alpha1.CABundleRef{Name: testCAName}}
+		req.Check.Timeout.Duration = time.Second
+		caDir := t.TempDir()
+		req.CAHash = writeCAProjection(t, caDir, bundle)
+		var dials atomic.Int32
+		network := localProbeNetwork(t, server.Listener.Addr().String(), &dials)
+		want := timeoutResult(metav1.ConditionTrue, metav1.ConditionTrue)
+		want.TLSExpiry = expiry
+		if result := probe(t.Context(), req, caDir, network); result != want {
+			t.Errorf("HTTPS response timeout produced %+v, want %+v", result, want)
 		}
 	})
 }

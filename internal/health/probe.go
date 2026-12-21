@@ -254,11 +254,11 @@ func checkOrigin(parent context.Context, origin v1alpha1.OriginSpec, network pro
 			return result.failed(parent, &result.Reachable, ReasonOriginConnectionFailed, err)
 		}
 		if tlsFailed {
-			var stage *metav1.ConditionStatus
-			if verifyTLS {
-				stage = &result.TLSValid
+			result = result.failed(parent, nil, ReasonOriginTLSFailed, err)
+			if verifyTLS && result.Reason == ReasonOriginTLSFailed {
+				result.TLSValid = metav1.ConditionFalse
 			}
-			return result.failed(parent, stage, ReasonOriginTLSFailed, err)
+			return result
 		}
 		return result.failed(parent, nil, ReasonOriginResponseFailed, err)
 	}

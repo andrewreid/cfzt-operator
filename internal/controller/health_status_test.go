@@ -126,6 +126,36 @@ func TestHealthStatusUndeterminedOriginAndTLS(t *testing.T) {
 	requireHealthCondition(t, exposure, ConditionOriginTLSValid, metav1.ConditionUnknown, "TLSVerificationSkipped")
 }
 
+func TestHealthStatusTLSHandshakeTimeout(t *testing.T) {
+	exposure, round := geographicHealthFixture()
+	exposure.Spec.HealthCheck.SuccessThreshold = 1
+	exposure.Spec.HealthCheck.FailureThreshold = 1
+	applyHealthObservation(exposure, round)
+	round.Now = round.Now.Add(geographicHealthTestInterval)
+	applyHealthObservation(exposure, round)
+	requireHealthCondition(t, exposure, ConditionHealthPromotionReady, metav1.ConditionTrue, reasonHealthSustained)
+
+	timeout := health.Result{
+		Resolved: metav1.ConditionTrue, Reachable: metav1.ConditionTrue, TLSValid: metav1.ConditionUnknown,
+		Healthy: metav1.ConditionFalse, Reason: health.ReasonOriginProbeTimeout,
+	}
+	round.Now = round.Now.Add(geographicHealthTestInterval)
+	round.ReadyConnectors = 2
+	round.Results = []health.Result{timeout, timeout}
+	applyHealthObservation(exposure, round)
+	requireHealthCondition(t, exposure, ConditionOriginReachable, metav1.ConditionTrue, "ProbeStagePassed")
+	requireHealthCondition(t, exposure, ConditionOriginTLSValid, metav1.ConditionUnknown, "ProbeStageInconclusive")
+	requireHealthCondition(t, exposure, ConditionOriginHealthy, metav1.ConditionFalse, health.ReasonOriginProbeTimeout)
+	requireHealthCondition(t, exposure, ConditionHealthPromotionReady, metav1.ConditionUnknown, reasonHealthWindowPending)
+	if status := exposure.Status.HealthCheck; status.TLSExpiryTime != nil || status.HealthySince != nil || status.ConsecutiveFailures != 1 {
+		t.Fatalf("handshake timeouts did not replace the prior healthy evidence: %+v", status)
+	}
+
+	round.Now = round.Now.Add(geographicHealthTestInterval)
+	applyHealthObservation(exposure, round)
+	requireHealthCondition(t, exposure, ConditionHealthPromotionReady, metav1.ConditionFalse, reasonHealthFailureSustained)
+}
+
 func TestHealthStatusStandbyAndCleanup(t *testing.T) {
 	exposure := publishedHealthExposure()
 	exposure.Spec.Failover = &cfztv1alpha1.FailoverSpec{Group: "group", PromotionPolicy: cfztv1alpha1.PromotionManual}
