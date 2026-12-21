@@ -187,6 +187,82 @@ spec:
                 required:
                 - group
                 type: object
+              healthCheck:
+                description: HealthCheck enables origin health observations from the
+                  tunnel's connectors.
+                properties:
+                  failureThreshold:
+                    default: 3
+                    description: FailureThreshold is the number of consecutive failed
+                      rounds required to report an unhealthy origin.
+                    format: int32
+                    maximum: 20
+                    minimum: 1
+                    type: integer
+                  httpGet:
+                    description: HTTPGet checks that the origin returns one of the
+                      expected status codes.
+                    properties:
+                      expectedStatusCodes:
+                        default:
+                        - 200
+                        description: ExpectedStatusCodes is the set of HTTP status
+                          codes that count as success.
+                        items:
+                          format: int32
+                          maximum: 599
+                          minimum: 100
+                          type: integer
+                        maxItems: 32
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
+                      path:
+                        default: /
+                        description: Path is an absolute URL path without an authority,
+                          query string or fragment.
+                        maxLength: 2048
+                        pattern: ^(/|/(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)$
+                        type: string
+                    type: object
+                  interval:
+                    default: 15s
+                    description: Interval is the time between probe rounds, in whole
+                      seconds from 5s to 1h.
+                    maxLength: 64
+                    type: string
+                    x-kubernetes-validations:
+                    - message: interval must be a whole number of seconds between
+                        5s and 1h
+                      rule: '[duration(self)].all(d, d >= duration(''5s'') && d <=
+                        duration(''1h'') && (d - duration(''1ns'')).getSeconds() <
+                        d.getSeconds())'
+                  successThreshold:
+                    default: 3
+                    description: SuccessThreshold is the number of consecutive successful
+                      rounds required to report a healthy origin.
+                    format: int32
+                    maximum: 20
+                    minimum: 1
+                    type: integer
+                  timeout:
+                    default: 5s
+                    description: Timeout bounds a probe round, in whole seconds from
+                      1s to 30s.
+                    maxLength: 64
+                    type: string
+                    x-kubernetes-validations:
+                    - message: timeout must be a whole number of seconds between 1s
+                        and 30s
+                      rule: '[duration(self)].all(d, d >= duration(''1s'') && d <=
+                        duration(''30s'') && (d - duration(''1ns'')).getSeconds()
+                        < d.getSeconds())'
+                required:
+                - httpGet
+                type: object
+                x-kubernetes-validations:
+                - message: timeout must not exceed interval
+                  rule: duration(self.timeout) <= duration(self.interval)
               hostname:
                 description: |-
                   Hostname is the public hostname published through the tunnel. It accepts a
@@ -515,6 +591,40 @@ spec:
                     description: |-
                       SiteID is this operator process's --site-id, recorded on every
                       status write so external operators can correlate role + identity.
+                    type: string
+                type: object
+              healthCheck:
+                description: HealthCheck records the last origin health observation,
+                  when enabled.
+                properties:
+                  consecutiveFailures:
+                    format: int32
+                    type: integer
+                  consecutiveSuccesses:
+                    format: int32
+                    type: integer
+                  durationMillis:
+                    format: int64
+                    type: integer
+                  healthyConnectors:
+                    format: int32
+                    type: integer
+                  lastProbeTime:
+                    format: date-time
+                    type: string
+                  observedGeneration:
+                    format: int64
+                    type: integer
+                  readyConnectors:
+                    format: int32
+                    type: integer
+                  respondingConnectors:
+                    format: int32
+                    type: integer
+                  routeHash:
+                    type: string
+                  tlsExpiryTime:
+                    format: date-time
                     type: string
                 type: object
             type: object

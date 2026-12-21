@@ -304,6 +304,10 @@ type CloudflareExposureSpec struct {
 	// when creating the Exposure. Lease duration and promotion policy can change.
 	// +kubebuilder:validation:Optional
 	Failover *FailoverSpec `json:"failover,omitempty"`
+
+	// HealthCheck enables origin health observations from the tunnel's connectors.
+	// +optional
+	HealthCheck *HealthCheckSpec `json:"healthCheck,omitempty"`
 }
 
 // ExposureCloudflareStatus records Cloudflare-side resources for one exposure.
@@ -377,6 +381,10 @@ type CloudflareExposureStatus struct {
 	// Failover is this site's last observation of the coordinator lease.
 	// Empty when spec.failover is unset.
 	Failover ExposureFailoverStatus `json:"failover,omitempty"`
+
+	// HealthCheck records the last origin health observation, when enabled.
+	// +optional
+	HealthCheck *HealthCheckStatus `json:"healthCheck,omitempty"`
 
 	// +listType=map
 	// +listMapKey=type
