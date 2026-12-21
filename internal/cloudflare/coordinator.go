@@ -414,9 +414,63 @@ func (p coordinatorAccessPolicies) Delete(ctx context.Context, id string) error 
 
 type coordinatorFailover struct{ client *coordinatorClient }
 
+const (
+	decideFailoverV2Op = "Failover.DecideV2"
+	confirmFailoverOp  = "Failover.Confirm"
+)
+
 func (f coordinatorFailover) Decide(ctx context.Context, in FailoverInput) (*FailoverState, error) {
-	in.CheckDNS, in.CheckAccess = false, false
-	return coordinatorValue[FailoverState](ctx, f.client, coordinatorRequest{Op: "Failover.Decide", Input: in})
+	decision := failoverDecisionInput{in.Policy, in.LeaseSeconds, in.ForceToken}
+	if !in.Evidence {
+		return coordinatorValue[FailoverState](ctx, f.client, coordinatorRequest{Op: "Failover.Decide", Input: decision})
+	}
+	input := struct {
+		failoverDecisionInput
+		ConfigurationFingerprint string
+		RequireMatch             bool
+		BlockAcquisition         bool
+		EvidenceExpiresAtMillis  int64 `json:",omitempty"`
+	}{decision, in.ConfigurationFingerprint, in.RequireMatch, in.BlockAcquisition, in.EvidenceExpiresAtMillis}
+	return f.evidence(ctx, decideFailoverV2Op, input)
+}
+
+type failoverDecisionInput struct {
+	Policy       string
+	LeaseSeconds int32
+	ForceToken   string
+}
+
+func (f coordinatorFailover) Confirm(ctx context.Context, in FailoverInput) (*FailoverState, error) {
+	input := struct{ ConfigurationFingerprint string }{in.ConfigurationFingerprint}
+	state, err := f.evidence(ctx, confirmFailoverOp, input)
+	if err != nil {
+		return nil, err
+	}
+	if state.Action != FailoverHold || state.ConfigurationResult != ConfigurationMatch {
+		return nil, ErrUnavailable
+	}
+	return state, nil
+}
+
+func (f coordinatorFailover) evidence(ctx context.Context, op string, input any) (*FailoverState, error) {
+	type evidenceState struct {
+		FailoverState
+		MatchRequired *bool
+	}
+	state, err := coordinatorValue[evidenceState](ctx, f.client, coordinatorRequest{Op: op, Input: input})
+	if err != nil {
+		return nil, err
+	}
+	if state.MatchRequired == nil {
+		return nil, ErrUnavailable
+	}
+	switch state.ConfigurationResult {
+	case ConfigurationMatch, ConfigurationMismatch, ConfigurationUnknown, ConfigurationPending, ConfigurationBootstrapRequired:
+		state.FailoverState.MatchRequired = *state.MatchRequired
+		return &state.FailoverState, nil
+	default:
+		return nil, ErrUnavailable
+	}
 }
 
 func (f coordinatorFailover) Inspect(ctx context.Context, _ FailoverInput) (*FailoverState, error) {

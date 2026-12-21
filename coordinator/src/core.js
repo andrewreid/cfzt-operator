@@ -1,4 +1,5 @@
 import { Fault } from "./fault.js";
+import { acquisitionAllowed, configurationResult, evidenceResult, hasFingerprint, parseEvidence, propose } from "./failover-evidence.js";
 import { assertPublicReleased, publish } from "./public.js";
 import { tunnels } from "./tunnels.js";
 import { authorizesHostname, canonicalHostname, isGroup, isID, isObject } from "./validation.js";
@@ -12,12 +13,14 @@ const operations = new Map([
   ["Exposure", [
     "Zones.Resolve", "Zones.List", "DNSRecords.List", "DNSRecords.Create", "DNSRecords.Update", "DNSRecords.Delete",
     "AccessApplications.List", "AccessApplications.Create", "AccessApplications.Update", "AccessApplications.Delete",
-    "AccessTags.Ensure", "AccessTags.Delete", "Failover.Decide", "Failover.Inspect", "Failover.Release", "Groups.Unreserve",
+    "AccessTags.Ensure", "AccessTags.Delete", "Failover.Decide", "Failover.DecideV2", "Failover.Confirm",
+    "Failover.Inspect", "Failover.Release", "Groups.Unreserve",
   ]],
 ]);
 
 const publicReads = new Set(["Zones.Resolve", "Zones.List", "DNSRecords.List", "AccessApplications.List"]);
 const publicDeletes = new Set(["DNSRecords.Delete", "AccessApplications.Delete", "AccessTags.Delete"]);
+const conflictingGroup = Symbol();
 
 function scopedRequest(env, req, site) {
   if (!isObject(req) || !isObject(req.Scope)) throw new Fault("Invalid");
@@ -37,6 +40,8 @@ function scopedRequest(env, req, site) {
 
   const hostname = canonicalHostname(scope.Hostname);
   if (!authorizesHostname(site, hostname)) throw new Fault("Forbidden");
+  if ((scope.ConfigurationFingerprint !== undefined && scope.ConfigurationFingerprint !== "" && !hasFingerprint(scope.ConfigurationFingerprint)) ||
+      (scope.Cleanup !== undefined && typeof scope.Cleanup !== "boolean")) throw new Fault("Invalid");
   const group = scope.Group ?? "";
   if (group !== "") {
     if (!isGroup(group)) throw new Fault("Invalid");
@@ -81,12 +86,15 @@ function matchesClaim(claim, scope, site) {
   return scope.Group ? claim.group === scope.Group : claim.site === site.id && claim.uid === scope.UID;
 }
 
-async function readGroup(storage, scope, site) {
+async function readGroup(storage, scope, site, redactConflict = false) {
   if (await storage.get(unreservedKey(scope))) throw new Fault("Conflict");
   const claim = await storage.get(hostKey(scope));
   const state = await storage.get(groupKey(scope));
-  if ((claim?.group || claim?.site) && !matchesClaim(claim, scope, site)) throw new Fault("Conflict");
-  if (state?.hostname && state.hostname !== scope.Hostname) throw new Fault("Conflict");
+  if (((claim?.group || claim?.site) && !matchesClaim(claim, scope, site)) ||
+      (state?.hostname && state.hostname !== scope.Hostname)) {
+    if (redactConflict) return conflictingGroup;
+    throw new Fault("Conflict");
+  }
   return state;
 }
 
@@ -130,6 +138,12 @@ function checkEpoch(state, scope, site, allowExpired = false) {
   }
 }
 
+function nextGeneration(state) {
+  const generation = (state?.generation ?? 0) + 1;
+  if (!Number.isSafeInteger(generation)) throw new Fault("Unavailable");
+  return generation;
+}
+
 async function forceKey(scope, site, forceToken) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(forceToken));
   const encoded = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -148,40 +162,61 @@ async function decide(storage, req, site, state) {
     throw new Fault("Invalid");
   }
   if (token && !site.force) throw new Fault("Forbidden");
+  const evidence = req.Op === "Failover.DecideV2" ? parseEvidence(input) : undefined;
   if (await storage.get(retiredKey(scope, site))) throw new Fault("Conflict");
   await requireSiteTunnel(storage, scope, site);
+  if (state === conflictingGroup) {
+    return evidenceResult(groupResult(undefined, "Blocked", Math.ceil(seconds / 2)), undefined, "Mismatch");
+  }
 
   const tokenKey = token ? await forceKey(scope, site, token) : "";
   const force = tokenKey && !(await storage.get(tokenKey));
   const writes = {};
-  const now = Math.floor(Date.now() / 1000);
+  // The caller's evidence may expire while this request waits for its slot or storage reads.
+  const nowMillis = Date.now();
+  if (evidence?.expiresAtMillis !== undefined && evidence.expiresAtMillis <= nowMillis) evidence.blockAcquisition = true;
+  const now = Math.floor(nowMillis / 1000);
   const live = isLive(state, now);
-  if (live && state.owner === site.id && !matchesOwner(state, scope, site)) throw new Fault("Conflict");
+  const own = matchesOwner(state, scope, site);
+  const wantsAcquisition = force || (!live && policy === "Automatic");
+  if (live && state.owner === site.id && !own) throw new Fault("Conflict");
 
   let next = state;
   let action;
   let retry;
-  if (live && matchesOwner(state, scope, site)) {
+  if (live && own) {
     retry = state.renewedAt + Math.ceil((state.expiresAt - state.renewedAt) / 2) - now;
     action = retry > 0 ? "Hold" : "Renew";
     if (action === "Renew") {
       next = { ...state, renewedAt: now, expiresAt: now + seconds };
       retry = Math.ceil(seconds / 2);
     }
-  } else if (force || (!live && policy === "Automatic")) {
-    const generation = (state?.generation ?? 0) + 1;
-    if (!Number.isSafeInteger(generation)) throw new Fault("Unavailable");
+    next = propose(next, evidence);
+    if (state.proposedFingerprint && state.proposedFingerprint !== next.proposedFingerprint) {
+      // Fence requests issued before a replacement, even if that fingerprint is proposed again later.
+      next.generation = nextGeneration(state);
+    }
+  } else if (wantsAcquisition) {
+    if (!acquisitionAllowed(state, evidence, live, own, force)) {
+      return evidenceResult(groupResult(state, "Blocked", Math.ceil(seconds / 2)), state, configurationResult(state, evidence));
+    }
     next = {
       hostname: scope.Hostname,
       owner: site.id,
       uid: scope.UID,
       tunnelID: scope.TunnelID,
-      generation,
+      generation: nextGeneration(state),
       renewedAt: now,
       expiresAt: now + seconds,
       dns: true,
       access: state?.access === true,
     };
+    if (evidence) {
+      if (state?.confirmedFingerprint) next.confirmedFingerprint = state.confirmedFingerprint;
+      if (state?.matchRequired) next.matchRequired = true;
+      if (state?.proposalPending) next.proposalPending = true;
+      next = propose(next, evidence);
+    }
     action = "Acquire";
     retry = Math.ceil(seconds / 2);
   } else if (live) {
@@ -192,7 +227,7 @@ async function decide(storage, req, site, state) {
     retry = Math.ceil(seconds / 2);
   }
 
-  if (!state?.hostname) {
+  if (!state?.hostname && (action === "Acquire" || acquisitionAllowed(state, evidence, live, own, force))) {
     writes[hostKey(scope)] = { group: scope.Group };
     next ??= { generation: 0 };
     next = { ...next, hostname: scope.Hostname };
@@ -204,7 +239,7 @@ async function decide(storage, req, site, state) {
   }
   if (force) writes[tokenKey] = true;
   if (Object.keys(writes).length) await storage.put(writes);
-  return groupResult(next, action, retry);
+  return evidenceResult(groupResult(next, action, retry), next, configurationResult(next, evidence));
 }
 
 async function groupOperation(storage, env, req, site) {
@@ -214,10 +249,24 @@ async function groupOperation(storage, env, req, site) {
     const unreserved = await storage.get(unreservedKey(scope));
     if (unreserved) return groupResult(unreserved, "Released");
   }
-  const state = await readGroup(storage, scope, site);
+  const state = await readGroup(storage, scope, site, req.Op === "Failover.DecideV2");
   switch (req.Op) {
     case "Failover.Decide":
+    case "Failover.DecideV2":
       return decide(storage, req, site, state);
+    case "Failover.Confirm": {
+      const input = req.Input;
+      if (!isObject(input) || !hasFingerprint(input.ConfigurationFingerprint)) throw new Fault("Invalid");
+      await requireSiteTunnel(storage, scope, site);
+      checkEpoch(state, scope, site);
+      if (state.proposedFingerprint !== input.ConfigurationFingerprint) throw new Fault("Conflict");
+      if (state.proposalPending) {
+        const confirmed = { ...state, confirmedFingerprint: state.proposedFingerprint };
+        delete confirmed.proposalPending;
+        await storage.put(groupKey(scope), confirmed);
+      }
+      return evidenceResult(groupResult(state, "Hold"), state, "Match");
+    }
     case "Failover.Inspect": {
       // A last owner can clean up an expired epoch until an acquisition replaces it.
       const action = matchesOwner(state, scope, site) ? "Hold" : state?.released ? "Released" : "Wait";
@@ -232,6 +281,8 @@ async function groupOperation(storage, env, req, site) {
       checkEpoch(state, scope, site, true);
       await assertPublicReleased(storage, env, req, site, releaseChecks(req, state));
       const released = { hostname: scope.Hostname, generation: state.generation, released: true };
+      if (state.confirmedFingerprint) released.confirmedFingerprint = state.confirmedFingerprint;
+      if (state.matchRequired) released.matchRequired = true;
       await storage.put({
         [groupKey(scope)]: released,
         [retiredKey(scope, site)]: { generation: state.generation, tunnelID: state.tunnelID },
@@ -251,12 +302,20 @@ async function groupOperation(storage, env, req, site) {
     }
   }
   if (publicReads.has(req.Op)) return publish(storage, env, req, site);
-  checkEpoch(state, scope, site, publicDeletes.has(req.Op));
+  const deletion = publicDeletes.has(req.Op);
+  const cleanup = scope.Cleanup === true;
+  if (cleanup && !deletion) throw new Fault("Conflict");
+  const allowExpired = deletion && (!state?.matchRequired || cleanup);
+  checkEpoch(state, scope, site, allowExpired);
   await requireSiteTunnel(storage, scope, site);
+  if (state.matchRequired && !cleanup) {
+    const fingerprint = state.proposedFingerprint ?? state.confirmedFingerprint;
+    if (!fingerprint || scope.ConfigurationFingerprint !== fingerprint) throw new Fault("Conflict");
+  }
   const family = touchedFamily(req.Op);
   let touched = state[family];
   return publish(storage, env, req, site, async () => {
-    checkEpoch(state, scope, site, publicDeletes.has(req.Op));
+    checkEpoch(state, scope, site, allowExpired);
     if (!touched) {
       await storage.put(groupKey(scope), { ...state, [family]: true });
       touched = true;
@@ -266,7 +325,8 @@ async function groupOperation(storage, env, req, site) {
 
 async function standaloneOperation(storage, env, req, site) {
   const scope = req.Scope;
-  if (req.Op === "Failover.Decide" || req.Op === "Groups.Unreserve") throw new Fault("Invalid");
+  if (req.Op === "Failover.Decide" || req.Op === "Failover.DecideV2" || req.Op === "Failover.Confirm" ||
+      req.Op === "Groups.Unreserve") throw new Fault("Invalid");
   const claim = await storage.get(hostKey(scope));
   const claimed = Boolean(claim?.group || claim?.site);
   const own = claimed && matchesClaim(claim, scope, site);
@@ -282,7 +342,7 @@ async function standaloneOperation(storage, env, req, site) {
     return groupResult(undefined, "Released");
   }
   if (publicReads.has(req.Op)) return publish(storage, env, req, site);
-  if (retired || (claimed && !own)) throw new Fault("Conflict");
+  if (retired || (claimed && !own) || (scope.Cleanup && !publicDeletes.has(req.Op))) throw new Fault("Conflict");
   if (scope.TunnelID || !publicDeletes.has(req.Op)) await requireSiteTunnel(storage, scope, site);
   const family = touchedFamily(req.Op);
   let touched = claim?.[family];

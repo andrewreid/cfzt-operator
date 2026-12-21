@@ -41,8 +41,8 @@ func TestFakeFailoverEpochFencesWritesAndAllowsExpiredCleanup(t *testing.T) {
 	fake := NewFake()
 	now := time.Unix(1_000, 0)
 	fake.SetFailoverClock(func() time.Time { return now })
-	home := Scope{Kind: scopeKindExposure, UID: "home-uid", Hostname: testFailoverHostname, Group: testFailoverGroup, TunnelID: "home-tunnel"}
-	peer := Scope{Kind: scopeKindExposure, UID: "peer-uid", Hostname: home.Hostname, Group: home.Group, TunnelID: "peer-tunnel"}
+	home := Scope{Kind: scopeKindExposure, UID: testHomeExposureUID, Hostname: testFailoverHostname, Group: testFailoverGroup, TunnelID: testHomeTunnelID}
+	peer := Scope{Kind: scopeKindExposure, UID: testPeerExposureUID, Hostname: home.Hostname, Group: home.Group, TunnelID: testPeerTunnelID}
 	homeInput := FailoverInput{SiteID: testSiteHome, Policy: failoverPolicyAutomatic, LeaseSeconds: 60, ForceToken: "home-promotion"}
 	peerInput := FailoverInput{SiteID: testSitePeer, Policy: failoverPolicyManual, LeaseSeconds: 60, ForceToken: "peer-promotion"}
 	homeCtx := WithScope(t.Context(), home)
@@ -126,6 +126,7 @@ func TestDirectClientFailoverFailsClosed(t *testing.T) {
 	failover := (&RealClient{}).Failover()
 	for _, call := range []func() (state *FailoverState, err error){
 		func() (*FailoverState, error) { return failover.Decide(t.Context(), FailoverInput{}) },
+		func() (*FailoverState, error) { return failover.Confirm(t.Context(), FailoverInput{}) },
 		func() (*FailoverState, error) { return failover.Inspect(t.Context(), FailoverInput{}) },
 		func() (*FailoverState, error) { return failover.Release(t.Context(), FailoverInput{}) },
 	} {

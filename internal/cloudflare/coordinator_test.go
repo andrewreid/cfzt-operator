@@ -85,6 +85,40 @@ func TestCoordinatorOriginRequestRequiresVersionedOperation(t *testing.T) {
 	}
 }
 
+func TestCoordinatorFailoverEvidenceRequiresVersionedResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"unsupported operation", http.StatusBadRequest, `{"Code":"Invalid"}`, ErrInvalid},
+		{"legacy response", http.StatusOK, `{"Result":{"Action":"Acquire"}}`, ErrUnavailable},
+		{"missing match requirement", http.StatusOK, `{"Result":{"Action":"Acquire","ConfigurationResult":"Match"}}`, ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				var request coordinatorRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Op != decideFailoverV2Op {
+					t.Errorf("expected a V2 decision request, got operation %q with decode error %v", request.Op, err)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			client := coordinatorForTest(t, server, "account", testSiteHome, wireTestCredential)
+			ctx := WithScope(t.Context(), Scope{Kind: scopeKindExposure, UID: testHomeExposureUID, Hostname: testFailoverHostname,
+				Group: testFailoverGroup, TunnelID: testWireTunnelID})
+			state, err := client.Failover().Decide(ctx, FailoverInput{Evidence: true, ConfigurationFingerprint: evidenceA})
+			if state != nil || !errors.Is(err, tc.want) || requests.Load() != 1 {
+				t.Fatalf("V2 decision = %#v, %v after %d requests, want %v after one request", state, err, requests.Load(), tc.want)
+			}
+		})
+	}
+}
+
 func TestCoordinatorWireFormat(t *testing.T) {
 	scope := Scope{Kind: scopeKindExposure, UID: "exposure-uid", Hostname: testFailoverHostname, Group: testFailoverGroup, TunnelID: testWireTunnelID, Generation: 7}
 	ctx := WithScope(t.Context(), scope)
@@ -152,10 +186,42 @@ func TestCoordinatorWireFormat(t *testing.T) {
 			requestFields:  `{"Input":{"Policy":"Manual","LeaseSeconds":90,"ForceToken":"promote"}}`,
 			responseResult: `{"Owner":"home","TunnelID":"tunnel-id","Generation":8,"RenewedAt":100,"ExpiresAt":190,"Action":"Acquire","RetryAfterSeconds":45,"DNSClaimed":true,"AccessClaimed":true}`,
 			call: func(client Client) error {
-				state, err := client.Failover().Decide(ctx, FailoverInput{Policy: failoverPolicyManual, LeaseSeconds: 90, ForceToken: "promote", SiteID: testLocalSite})
+				state, err := client.Failover().Decide(ctx, FailoverInput{
+					Policy: failoverPolicyManual, LeaseSeconds: 90, ForceToken: "promote", SiteID: testLocalSite,
+					ConfigurationFingerprint: evidenceA, RequireMatch: true, BlockAcquisition: true, CheckDNS: true,
+				})
 				want := FailoverState{Owner: testSiteHome, TunnelID: testWireTunnelID, Generation: 8, RenewedAt: 100, ExpiresAt: 190, Action: FailoverAcquire, RetryAfterSeconds: 45, DNSClaimed: true, AccessClaimed: true}
 				if err == nil && *state != want {
 					t.Errorf("decoded state %#v, want %#v", state, want)
+				}
+				return err
+			},
+		},
+		{
+			op:             decideFailoverV2Op,
+			requestFields:  `{"Input":{"Policy":"Automatic","LeaseSeconds":60,"ForceToken":"","ConfigurationFingerprint":"` + evidenceA + `","RequireMatch":false,"BlockAcquisition":false}}`,
+			responseResult: `{"Action":"Acquire","ConfigurationResult":"Pending","MatchRequired":false}`,
+			call: func(client Client) error {
+				state, err := client.Failover().Decide(ctx, FailoverInput{
+					Policy: failoverPolicyAutomatic, LeaseSeconds: 60, SiteID: testLocalSite,
+					Evidence: true, ConfigurationFingerprint: evidenceA, CheckAccess: true,
+				})
+				if err == nil && (state.Action != FailoverAcquire || state.ConfigurationResult != ConfigurationPending || state.MatchRequired) {
+					t.Errorf("decoded V2 decision %#v", state)
+				}
+				return err
+			},
+		},
+		{
+			op:             confirmFailoverOp,
+			requestFields:  `{"Input":{"ConfigurationFingerprint":"` + evidenceA + `"}}`,
+			responseResult: `{"Action":"Hold","ConfigurationResult":"Match","MatchRequired":true}`,
+			call: func(client Client) error {
+				state, err := client.Failover().Confirm(ctx, FailoverInput{
+					ConfigurationFingerprint: evidenceA, Evidence: true, RequireMatch: true, SiteID: testLocalSite,
+				})
+				if err == nil && (state.ConfigurationResult != ConfigurationMatch || !state.MatchRequired) {
+					t.Errorf("decoded confirmation %#v", state)
 				}
 				return err
 			},

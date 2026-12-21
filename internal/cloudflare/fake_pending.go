@@ -32,6 +32,7 @@ func (f *FakeClient) cleanupPending(ctx context.Context, _ string) error {
 				}
 			}
 			delete(f.tunnels, id)
+			delete(f.failoverTunnelSites, id)
 		case scopeKindTunnelRoute:
 			delete(f.tunnelRoutes, id)
 		case scopeKindAccessPolicy:

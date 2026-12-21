@@ -19,6 +19,7 @@ type fakeFailoverGroup struct {
 	retired   map[fakeExposureIdentity]string
 	forces    map[fakeForceToken]struct{}
 	resources fakePublicResources
+	evidence  fakeConfigurationEvidence
 }
 
 type fakePublicResources uint8
@@ -62,32 +63,33 @@ func (f fakeFailover) Decide(ctx context.Context, in FailoverInput) (*FailoverSt
 	f.fc.mu.Lock()
 	defer f.fc.mu.Unlock()
 	scope := scopeFromContext(ctx)
-	group, err := f.fc.failoverGroupLocked(scope, in.SiteID)
+	clock := f.fc.failoverNow()
+	seconds, err := prepareFakeFailoverDecision(scope, &in, clock)
 	if err != nil {
 		return nil, err
 	}
-	if scope.TunnelID == "" || (in.Policy != "" && in.Policy != failoverPolicyAutomatic && in.Policy != failoverPolicyManual) || len(in.ForceToken) > 1024 {
-		return nil, ErrInvalid
+	if site := f.fc.failoverTunnelSites[scope.TunnelID]; site != "" && site != in.SiteID {
+		return nil, ErrForbidden
 	}
-	seconds := int64(in.LeaseSeconds)
-	if seconds == 0 {
-		seconds = 60
-	}
-	if seconds < 30 || seconds > 600 {
-		return nil, ErrInvalid
+	group, err := f.fc.failoverGroupLocked(scope, in.SiteID)
+	if err != nil {
+		if in.Evidence && err == ErrConflict {
+			return &FailoverState{Action: FailoverBlocked, ConfigurationResult: ConfigurationMismatch, RetryAfterSeconds: (seconds + 1) / 2}, nil
+		}
+		return nil, err
 	}
 	identity := fakeExposureIdentity{site: in.SiteID, uid: scope.UID}
-	if group == nil {
+	newGroup := group == nil
+	if newGroup {
 		group = &fakeFailoverGroup{
 			hostname: canonicalFakeHostname(scope.Hostname),
 			retired:  make(map[fakeExposureIdentity]string),
 			forces:   make(map[fakeForceToken]struct{}),
 		}
-		f.fc.failoverGroups[scope.Group] = group
 	} else if _, retired := group.retired[identity]; retired {
 		return nil, ErrConflict
 	}
-	now := f.fc.failoverNow().Unix()
+	now := clock.Unix()
 	live := group.live(now)
 	owns := group.matches(scope, in.SiteID)
 	if live && group.state.Owner == in.SiteID && !owns {
@@ -96,19 +98,26 @@ func (f fakeFailover) Decide(ctx context.Context, in FailoverInput) (*FailoverSt
 	forceKey := fakeForceToken{site: in.SiteID, token: in.ForceToken}
 	_, seen := group.forces[forceKey]
 	forced := in.ForceToken != "" && !seen
-	if forced {
-		group.forces[forceKey] = struct{}{}
-	}
 	halfLife := (seconds + 1) / 2
+	var action string
+	retry := halfLife
 	switch {
 	case live && owns:
 		renew := group.state.RenewedAt + (group.state.ExpiresAt-group.state.RenewedAt+1)/2
 		if renew > now {
-			return group.result(FailoverHold, renew-now), nil
+			action, retry = FailoverHold, renew-now
+		} else {
+			action = FailoverRenew
+			group.state.RenewedAt, group.state.ExpiresAt = now, now+seconds
 		}
-		group.state.RenewedAt, group.state.ExpiresAt = now, now+seconds
-		return group.result(FailoverRenew, halfLife), nil
+		if group.evidence.propose(in) {
+			group.state.Generation++
+		}
 	case forced || (!live && in.Policy != failoverPolicyManual):
+		if !group.evidence.canAcquire(in, forced, live, owns) {
+			return group.decisionResult(in, FailoverBlocked, retry), nil
+		}
+		action = FailoverAcquire
 		group.uid = scope.UID
 		group.state = FailoverState{
 			Owner:      in.SiteID,
@@ -119,12 +128,45 @@ func (f fakeFailover) Decide(ctx context.Context, in FailoverInput) (*FailoverSt
 		}
 		group.released = false
 		group.resources |= fakeDNS
-		return group.result(FailoverAcquire, halfLife), nil
+		group.evidence.proposeOnAcquire(in)
+		f.fc.failoverTunnelSites[scope.TunnelID] = in.SiteID
 	case live:
-		return group.result(FailoverWait, min(group.state.ExpiresAt-now, halfLife)), nil
+		action, retry = FailoverWait, min(group.state.ExpiresAt-now, halfLife)
 	default:
-		return group.result(FailoverAwaitingPromotion, halfLife), nil
+		action = FailoverAwaitingPromotion
 	}
+	if forced {
+		group.forces[forceKey] = struct{}{}
+	}
+	if newGroup && (action == FailoverAcquire || group.evidence.canAcquire(in, forced, live, owns)) {
+		f.fc.failoverGroups[scope.Group] = group
+	}
+	return group.decisionResult(in, action, retry), nil
+}
+
+func prepareFakeFailoverDecision(scope Scope, in *FailoverInput, now time.Time) (int64, error) {
+	if scope.TunnelID == "" || len(in.ForceToken) > 1024 || !validConfigurationFingerprint(scope.ConfigurationFingerprint) {
+		return 0, ErrInvalid
+	}
+	switch in.Policy {
+	case "", failoverPolicyAutomatic, failoverPolicyManual:
+	default:
+		return 0, ErrInvalid
+	}
+	seconds := int64(in.LeaseSeconds)
+	if seconds == 0 {
+		seconds = 60
+	}
+	if seconds < 30 || seconds > 600 || (in.Evidence && !validConfigurationFingerprint(in.ConfigurationFingerprint)) {
+		return 0, ErrInvalid
+	}
+	if in.Evidence && (in.EvidenceExpiresAtMillis < 0 || in.EvidenceExpiresAtMillis > 1<<53-1) {
+		return 0, ErrInvalid
+	}
+	if in.Evidence && in.EvidenceExpiresAtMillis != 0 && in.EvidenceExpiresAtMillis <= now.UnixMilli() {
+		in.BlockAcquisition = true
+	}
+	return seconds, nil
 }
 
 func (f fakeFailover) Inspect(ctx context.Context, in FailoverInput) (*FailoverState, error) {
@@ -200,6 +242,8 @@ func (f fakeFailover) Release(ctx context.Context, in FailoverInput) (*FailoverS
 	group.state = FailoverState{Generation: scope.Generation}
 	group.released = true
 	group.resources = 0
+	group.evidence.proposed = ""
+	group.evidence.pending = false
 	group.retired[identity] = scope.TunnelID
 	return group.result(FailoverReleased, 0), nil
 }
@@ -225,6 +269,12 @@ func (f *FakeClient) checkExposureWriteLocked(ctx context.Context, resources fak
 	if scope.Kind != scopeKindExposure {
 		return nil
 	}
+	if !validConfigurationFingerprint(scope.ConfigurationFingerprint) {
+		return ErrInvalid
+	}
+	if scope.Cleanup && !deleting {
+		return ErrConflict
+	}
 	hostname := canonicalFakeHostname(scope.Hostname)
 	if scope.Group == "" {
 		identity := fakeStandaloneIdentity{hostname: hostname, uid: scope.UID}
@@ -244,8 +294,12 @@ func (f *FakeClient) checkExposureWriteLocked(ctx context.Context, resources fak
 		return nil
 	}
 	group := f.failoverGroups[scope.Group]
+	allowExpired := deleting && (scope.Cleanup || (group != nil && !group.evidence.required))
 	if group == nil || group.hostname != hostname || group.uid != scope.UID || group.state.TunnelID != scope.TunnelID ||
-		group.state.Owner == "" || group.state.Generation != scope.Generation || (!deleting && !group.live(f.failoverNow().Unix())) {
+		group.state.Owner == "" || group.state.Generation != scope.Generation || (!allowExpired && !group.live(f.failoverNow().Unix())) {
+		return ErrConflict
+	}
+	if group.evidence.required && !scope.Cleanup && !group.evidence.matchesPublication(scope.ConfigurationFingerprint) {
 		return ErrConflict
 	}
 	group.resources |= resources

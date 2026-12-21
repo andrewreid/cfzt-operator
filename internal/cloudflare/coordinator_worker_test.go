@@ -20,12 +20,12 @@ import (
 // upstream Cloudflare API. The test uses loopback TLS and fixture credentials.
 func TestCoordinatorWorkerFailover(t *testing.T) {
 	server := startCoordinatorWorker(t)
-	home := coordinatorForTest(t, server, "fixture-account", testSiteHome, workerFixtureToken(testSiteHome))
-	peer := coordinatorForTest(t, server, "fixture-account", testSitePeer, workerFixtureToken(testSitePeer))
+	home := coordinatorForTest(t, server, testWorkerAccountID, testSiteHome, workerFixtureToken(testSiteHome))
+	peer := coordinatorForTest(t, server, testWorkerAccountID, testSitePeer, workerFixtureToken(testSitePeer))
 
 	tunnelCtx := WithScope(t.Context(), Scope{Kind: scopeKindTunnel, UID: "home-tunnel-uid"})
-	tunnel, err := home.Tunnels().Get(tunnelCtx, "home-tunnel")
-	if err != nil || tunnel.ID != "home-tunnel" || tunnel.Name != testSiteHome {
+	tunnel, err := home.Tunnels().Get(tunnelCtx, testHomeTunnelID)
+	if err != nil || tunnel.ID != testHomeTunnelID || tunnel.Name != testSiteHome {
 		t.Fatalf("Get tunnel = %#v, %v", tunnel, err)
 	}
 	token, err := home.Tunnels().Token(tunnelCtx, tunnel.ID)
@@ -41,8 +41,8 @@ func TestCoordinatorWorkerFailover(t *testing.T) {
 		t.Fatalf("Update configuration: %v", err)
 	}
 
-	homeScope := Scope{Kind: scopeKindExposure, UID: "home-uid", TunnelID: tunnel.ID, Hostname: hostname, Group: "fixture-group"}
-	peerScope := Scope{Kind: scopeKindExposure, UID: "peer-uid", TunnelID: "peer-tunnel", Hostname: hostname, Group: homeScope.Group}
+	homeScope := Scope{Kind: scopeKindExposure, UID: testHomeExposureUID, TunnelID: tunnel.ID, Hostname: hostname, Group: testWorkerGroup}
+	peerScope := Scope{Kind: scopeKindExposure, UID: testPeerExposureUID, TunnelID: testPeerTunnelID, Hostname: hostname, Group: homeScope.Group}
 	homeCtx := WithScope(t.Context(), homeScope)
 	peerCtx := WithScope(t.Context(), peerScope)
 	decision, err := home.Failover().Decide(homeCtx, FailoverInput{Policy: failoverPolicyAutomatic, LeaseSeconds: 60, SiteID: "local-only"})
@@ -53,7 +53,7 @@ func TestCoordinatorWorkerFailover(t *testing.T) {
 	homeScope.Generation = decision.Generation
 	homeCtx = WithScope(t.Context(), homeScope)
 	zone, err := home.Zones().Resolve(homeCtx, hostname)
-	if err != nil || zone.ID != "fixture-zone" {
+	if err != nil || zone.ID != testWorkerZoneID {
 		t.Fatalf("Resolve = %#v, %v", zone, err)
 	}
 	input := DNSRecordInput{
@@ -88,7 +88,7 @@ func TestCoordinatorWorkerFailover(t *testing.T) {
 	state, err := peer.Failover().Release(peerCtx, FailoverInput{CheckDNS: true})
 	requireFailoverDecision(t, state, err, FailoverReleased, peerScope.Generation)
 
-	forged := coordinatorForTest(t, server, "fixture-account", testSitePeer, workerFixtureToken(testSiteHome))
+	forged := coordinatorForTest(t, server, testWorkerAccountID, testSitePeer, workerFixtureToken(testSiteHome))
 	if _, err := forged.Failover().Inspect(peerCtx, FailoverInput{}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("Inspect with mismatched credential and site = %v, want ErrForbidden", err)
 	}
@@ -96,7 +96,7 @@ func TestCoordinatorWorkerFailover(t *testing.T) {
 
 func TestCoordinatorWorkerOriginRequest(t *testing.T) {
 	server := startCoordinatorWorker(t)
-	home := coordinatorForTest(t, server, "fixture-account", testSiteHome, workerFixtureToken(testSiteHome))
+	home := coordinatorForTest(t, server, testWorkerAccountID, testSiteHome, workerFixtureToken(testSiteHome))
 	ctx := WithScope(t.Context(), Scope{Kind: scopeKindTunnel, UID: "home-tunnel-uid"})
 	config := TunnelConfiguration{Ingress: []IngressRule{
 		{Hostname: "verified.example.com", Service: "https://service:8443", OriginRequest: &OriginRequest{
@@ -106,7 +106,7 @@ func TestCoordinatorWorkerOriginRequest(t *testing.T) {
 		{Hostname: "insecure.example.com", Service: "https://[2001:db8::1]:443", OriginRequest: &OriginRequest{NoTLSVerify: true}},
 		{Service: catchAllService},
 	}}
-	if err := home.Configurations().Update(ctx, "home-tunnel", config); err != nil {
+	if err := home.Configurations().Update(ctx, testHomeTunnelID, config); err != nil {
 		t.Fatalf("update configuration with origin requests: %v", err)
 	}
 }

@@ -32,6 +32,7 @@ type FakeClient struct {
 	dnsWriteCalls             int
 	failoverNow               func() time.Time
 	failoverGroups            map[string]*fakeFailoverGroup
+	failoverTunnelSites       map[string]string
 	standaloneClaims          map[string]string
 	standaloneResources       map[fakeStandaloneIdentity]fakePublicResources
 	retiredStandalone         map[fakeStandaloneIdentity]struct{}
@@ -54,6 +55,7 @@ func NewFake() *FakeClient {
 		zones:                     make(map[string]*Zone),
 		failoverNow:               time.Now,
 		failoverGroups:            make(map[string]*fakeFailoverGroup),
+		failoverTunnelSites:       make(map[string]string),
 		standaloneClaims:          make(map[string]string),
 		standaloneResources:       make(map[fakeStandaloneIdentity]fakePublicResources),
 		retiredStandalone:         make(map[fakeStandaloneIdentity]struct{}),
@@ -217,6 +219,7 @@ func (t *fakeTunnels) Delete(_ context.Context, id string) error {
 		return ErrConflict
 	}
 	delete(t.fc.tunnels, id)
+	delete(t.fc.failoverTunnelSites, id)
 	return nil
 }
 

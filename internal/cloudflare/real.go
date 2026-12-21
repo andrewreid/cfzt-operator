@@ -134,6 +134,10 @@ func (unavailableFailover) Decide(context.Context, FailoverInput) (*FailoverStat
 	return nil, ErrUnavailable
 }
 
+func (unavailableFailover) Confirm(context.Context, FailoverInput) (*FailoverState, error) {
+	return nil, ErrUnavailable
+}
+
 func (unavailableFailover) Inspect(context.Context, FailoverInput) (*FailoverState, error) {
 	return nil, ErrUnavailable
 }

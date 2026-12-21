@@ -50,6 +50,353 @@ function cloud(result, status = 200) {
   return Response.json({ success: status < 400, result }, { status });
 }
 
+const baselineFingerprint = `v1:${"a".repeat(64)}`;
+const updatedFingerprint = `v1:${"b".repeat(64)}`;
+
+function evidence(ConfigurationFingerprint = baselineFingerprint, fields = {}) {
+  return { Input: { ConfigurationFingerprint, RequireMatch: true, ...fields } };
+}
+
+function confirmation(Generation, ConfigurationFingerprint = baselineFingerprint, scope = {}) {
+  return { scope: { Generation, ...scope }, Input: { ConfigurationFingerprint } };
+}
+
+test("strict bootstrap requires fresh force and ready evidence before claiming a hostname", async (t) => {
+  t.mock.method(Date, "now", () => 100_000);
+  const storage = new Storage();
+  const writes = t.mock.method(storage, "put");
+  const env = { ACCOUNT_ID: "bootstrap-test" };
+  const home = client(storage, env, primary);
+  const backup = client(storage, env, standby);
+  const decide = (options) => home("Failover.DecideV2", options);
+
+  const denied = await decide(evidence());
+  assert.equal(denied.Action, "Blocked");
+  assert.equal(denied.ConfigurationResult, "BootstrapRequired");
+  assert.equal(denied.MatchRequired, false);
+  assert.equal((await decide(evidence(baselineFingerprint, { Policy: "Manual" }))).Action, "AwaitingPromotion");
+  const force = { ForceToken: "bootstrap" };
+  assert.equal((await decide(evidence("", force))).ConfigurationResult, "Unknown");
+  assert.equal((await decide(evidence(baselineFingerprint, { ...force, BlockAcquisition: true }))).Action, "Blocked");
+  assert.equal(writes.mock.callCount(), 0);
+  assert.equal(await storage.get("group:primary-group"), undefined);
+  assert.equal(await storage.get(`host:${hostname}`), undefined);
+
+  const acquired = await decide(evidence(baselineFingerprint, force));
+  assert.equal(acquired.Action, "Acquire");
+  assert.equal(acquired.ConfigurationResult, "Pending");
+  assert.equal(acquired.MatchRequired, true);
+  assert.equal(acquired.Generation, 1);
+  assert.ok(!JSON.stringify(acquired).includes(baselineFingerprint));
+  assert.equal((await decide(evidence())).Action, "Hold");
+  assert.equal((await backup("Failover.DecideV2", evidence(updatedFingerprint))).Action, "Wait");
+  assert.equal((await backup("Failover.DecideV2", evidence(updatedFingerprint))).ConfigurationResult, "Pending");
+  assert.equal(writes.mock.callCount(), 1);
+
+  await assert.rejects(backup("Failover.Confirm", confirmation(1)), { code: "Conflict" });
+  await assert.rejects(home("Failover.Confirm", confirmation(1, updatedFingerprint)), { code: "Conflict" });
+  await assert.rejects(home("Failover.Confirm", confirmation(2)), { code: "Conflict" });
+  await assert.rejects(home("Failover.Confirm", confirmation(1, baselineFingerprint, { UID: "wrong-uid" })), { code: "Conflict" });
+  await storage.put("tunnel:alternate-tunnel", { site: primary.id, uid: "alternate-tunnel-uid" });
+  await assert.rejects(home("Failover.Confirm", confirmation(1, baselineFingerprint, { TunnelID: "alternate-tunnel" })), { code: "Conflict" });
+  await storage.delete("tunnel:home-tunnel");
+  await assert.rejects(home("Failover.Confirm", confirmation(1)), { code: "Forbidden" });
+  await storage.put("tunnel:home-tunnel", { site: primary.id, uid: "primary-tunnel" });
+
+  const beforeConfirm = writes.mock.callCount();
+  const confirmed = await home("Failover.Confirm", confirmation(1));
+  assert.equal(confirmed.Action, "Hold");
+  assert.equal(confirmed.ConfigurationResult, "Match");
+  assert.deepEqual(await home("Failover.Confirm", confirmation(1)), confirmed);
+  assert.equal(writes.mock.callCount(), beforeConfirm + 1);
+  assert.equal((await backup("Failover.DecideV2", evidence())).ConfigurationResult, "Match");
+});
+
+test("evidence expiry during a storage read blocks acquisition without consuming force", async (t) => {
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  const storage = new Storage();
+  const get = storage.get.bind(storage);
+  t.mock.method(storage, "get", async (key) => {
+    if (key.startsWith("force:")) now++;
+    return get(key);
+  });
+  const writes = t.mock.method(storage, "put");
+  const env = { ACCOUNT_ID: "expiry-test" };
+  const home = client(storage, env, primary);
+  const backup = client(storage, env, standby);
+  const force = { ForceToken: "retryable" };
+
+  const expired = await home("Failover.DecideV2", evidence(baselineFingerprint, {
+    ...force, EvidenceExpiresAtMillis: now + 1,
+  }));
+  assert.equal(expired.Action, "Blocked");
+  assert.equal(expired.ConfigurationResult, "BootstrapRequired");
+  const staleObserve = { EvidenceExpiresAtMillis: now, RequireMatch: false };
+  assert.equal((await home("Failover.DecideV2", evidence(baselineFingerprint, staleObserve))).Action, "Blocked");
+  assert.equal((await home("Failover.DecideV2", evidence(baselineFingerprint, {
+    ...staleObserve, Policy: "Manual",
+  }))).Action, "AwaitingPromotion");
+  assert.equal(writes.mock.callCount(), 0);
+  assert.equal(await storage.get(`host:${hostname}`), undefined);
+
+  const acquired = await home("Failover.DecideV2", evidence(baselineFingerprint, {
+    ...force, EvidenceExpiresAtMillis: now + 2,
+  }));
+  assert.equal(acquired.Action, "Acquire");
+  await home("Failover.Confirm", confirmation(1));
+  const expiredEvidence = { EvidenceExpiresAtMillis: now };
+  assert.equal((await home("Failover.DecideV2", evidence(baselineFingerprint, expiredEvidence))).Action, "Hold");
+  now += 30_000;
+  const renewed = await home("Failover.DecideV2", evidence(baselineFingerprint, expiredEvidence));
+  assert.equal(renewed.Action, "Renew");
+  assert.equal(renewed.Generation, 1);
+
+  now += 61_000;
+  assert.equal((await backup("Failover.DecideV2", evidence(baselineFingerprint, expiredEvidence))).Action, "Blocked");
+  const taken = await backup("Failover.DecideV2", evidence(baselineFingerprint, { EvidenceExpiresAtMillis: now + 1 }));
+  assert.equal(taken.Action, "Acquire");
+  assert.equal(taken.Generation, 2);
+});
+
+test("strict peers are fenced during publication and a reverted fingerprint remains pending", async (t) => {
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  const storage = new Storage();
+  const env = { ACCOUNT_ID: "pending-test" };
+  const home = client(storage, env, primary);
+  const backup = client(storage, env, standby);
+  const decide = (options) => home("Failover.DecideV2", options);
+  const force = { ForceToken: "take-over" };
+
+  await home("Failover.Decide");
+  await assert.rejects(home("Failover.Confirm", confirmation(1)), { code: "Conflict" });
+  assert.equal((await decide(evidence())).ConfigurationResult, "Pending");
+  await home("Failover.Confirm", confirmation(1));
+  const updated = await decide(evidence(updatedFingerprint));
+  assert.equal(updated.Action, "Hold");
+  assert.equal(updated.Generation, 2);
+  assert.equal(updated.ExpiresAt, 160);
+  assert.equal(updated.ConfigurationResult, "Pending");
+  assert.equal((await backup("Failover.DecideV2", evidence(updatedFingerprint, force))).Action, "Blocked");
+  await assert.rejects(home("Failover.Confirm", confirmation(1)), { code: "Conflict" });
+  const reverted = await decide(evidence());
+  assert.equal(reverted.Generation, 3);
+  assert.equal(reverted.ConfigurationResult, "Pending");
+  await assert.rejects(home("Failover.Confirm", confirmation(1)), { code: "Conflict" });
+  await assert.rejects(home("Failover.Confirm", confirmation(2, updatedFingerprint)), { code: "Conflict" });
+
+  now += 61_000;
+  await assert.rejects(home("Failover.Confirm", confirmation(3)), { code: "Conflict" });
+  assert.equal((await backup("Failover.DecideV2", evidence(baselineFingerprint, force))).Action, "Blocked");
+  assert.equal((await decide(evidence(updatedFingerprint))).Action, "Blocked");
+  const resumed = await decide(evidence());
+  assert.equal(resumed.Action, "Acquire");
+  assert.equal(resumed.Generation, 4);
+  assert.equal(resumed.ConfigurationResult, "Pending");
+  await assert.rejects(home("Failover.Confirm", confirmation(3)), { code: "Conflict" });
+  assert.equal((await home("Failover.Confirm", confirmation(4))).ConfigurationResult, "Match");
+  assert.equal((await decide(evidence(baselineFingerprint, { ForceToken: "already-owner" }))).Action, "Hold");
+
+  const taken = await backup("Failover.DecideV2", evidence(baselineFingerprint, force));
+  assert.equal(taken.Action, "Acquire");
+  assert.equal(taken.Generation, 5);
+  assert.equal(taken.ConfigurationResult, "Match");
+  await assert.rejects(home("Failover.Confirm", confirmation(4)), { code: "Conflict" });
+  assert.equal((await backup("Failover.Confirm", confirmation(5))).ConfigurationResult, "Match");
+  assert.equal((await decide(evidence(baselineFingerprint, { ForceToken: "already-owner" }))).Action, "Wait");
+  assert.equal((await home("Failover.DecideV2", evidence(baselineFingerprint, force))).Action, "Acquire");
+});
+
+test("mixed clients preserve a protected baseline and gate failures never take over", async (t) => {
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  const storage = new Storage();
+  const env = { ACCOUNT_ID: "mixed-client-test" };
+  const home = client(storage, env, primary);
+  const backup = client(storage, env, standby);
+  const force = { ForceToken: "emergency" };
+
+  await home("Failover.DecideV2", evidence(baselineFingerprint, force));
+  await home("Failover.Confirm", confirmation(1));
+  now += 30_000;
+  const legacyRenewal = await home("Failover.Decide", { Input: { Policy: "Manual" } });
+  assert.equal(legacyRenewal.Action, "Renew");
+  assert.equal(legacyRenewal.ConfigurationResult, undefined);
+  assert.equal(legacyRenewal.MatchRequired, undefined);
+  const observeOwner = await home("Failover.DecideV2", evidence(updatedFingerprint, { RequireMatch: false }));
+  assert.equal(observeOwner.Action, "Hold");
+  assert.equal(observeOwner.ConfigurationResult, "Mismatch");
+  assert.equal(observeOwner.MatchRequired, true);
+  await assert.rejects(home("Failover.Confirm", confirmation(1, updatedFingerprint)), { code: "Conflict" });
+
+  now += 30_000;
+  const gatedRenewal = await home("Failover.DecideV2", evidence(baselineFingerprint, { BlockAcquisition: true }));
+  assert.equal(gatedRenewal.Action, "Renew");
+  assert.equal(gatedRenewal.ConfigurationResult, "Match");
+  const mismatch = await backup("Failover.DecideV2", evidence(updatedFingerprint));
+  assert.equal(mismatch.Action, "Wait");
+  assert.equal(mismatch.ConfigurationResult, "Mismatch");
+
+  now += 61_000;
+  const awaiting = await backup("Failover.DecideV2", evidence(updatedFingerprint, { Policy: "Manual" }));
+  assert.equal(awaiting.Action, "AwaitingPromotion");
+  assert.equal(awaiting.ConfigurationResult, "Mismatch");
+  assert.equal((await backup("Failover.Decide", { Input: force })).Action, "Blocked");
+  assert.equal((await backup("Failover.DecideV2", evidence(baselineFingerprint, { ...force, RequireMatch: false }))).Action, "Blocked");
+  assert.equal((await backup("Failover.DecideV2", evidence(baselineFingerprint, { ...force, BlockAcquisition: true }))).Action, "Blocked");
+  assert.equal((await backup("Failover.DecideV2", evidence(updatedFingerprint, force))).Action, "Blocked");
+  const pendingForce = await backup("Failover.DecideV2", evidence(baselineFingerprint, { ...force, Policy: "Manual" }));
+  assert.equal(pendingForce.Action, "Acquire");
+  assert.equal(pendingForce.Generation, 2);
+  assert.equal(pendingForce.ConfigurationResult, "Match");
+  now += 61_000;
+  assert.equal((await backup("Failover.DecideV2", evidence(baselineFingerprint, { ...force, Policy: "Manual" }))).Action, "AwaitingPromotion");
+});
+
+test("V2 validates protocol input and redacts occupied hostname or group conflicts without writing", async (t) => {
+  const storage = new Storage();
+  const writes = t.mock.method(storage, "put");
+  const env = { ACCOUNT_ID: "scope-test" };
+  const home = client(storage, env, primary);
+  const backup = client(storage, env, standby);
+
+  for (const fingerprint of [null, {}, `v2:${"a".repeat(64)}`, `v1:${"A".repeat(64)}`, `${baselineFingerprint}\n`]) {
+    await assert.rejects(home("Failover.DecideV2", evidence(fingerprint)), { code: "Invalid" });
+  }
+  for (const fields of [{ RequireMatch: "true" }, { BlockAcquisition: null }]) {
+    await assert.rejects(home("Failover.DecideV2", evidence(baselineFingerprint, fields)), { code: "Invalid" });
+  }
+  for (const EvidenceExpiresAtMillis of [null, "100000", -1, 0, 100_000.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(home("Failover.DecideV2", evidence(baselineFingerprint, { EvidenceExpiresAtMillis })), { code: "Invalid" });
+  }
+  await assert.rejects(home("Failover.DecideV2", { Input: {}, scope: { Group: "" } }), { code: "Invalid" });
+  await assert.rejects(home("Failover.Confirm", confirmation(0, baselineFingerprint, { Group: "" })), { code: "Invalid" });
+  assert.equal(writes.mock.callCount(), 0);
+
+  await home("Failover.DecideV2", evidence(baselineFingerprint, { ForceToken: "bootstrap" }));
+  for (const scope of [{ Hostname: "different.example.com" }, { Group: "other-group" }]) {
+    const result = await home("Failover.DecideV2", { ...evidence(baselineFingerprint, { ForceToken: "preserve" }), scope });
+    assert.equal(result.Action, "Blocked");
+    assert.equal(result.ConfigurationResult, "Mismatch");
+    assert.equal(result.MatchRequired, false);
+    assert.equal(result.Owner, "");
+    assert.equal(result.TunnelID, "");
+    assert.equal(result.Generation, 0);
+    await assert.rejects(home("Failover.Confirm", confirmation(1, baselineFingerprint, scope)), { code: "Conflict" });
+  }
+  await assert.rejects(backup("Failover.DecideV2", { ...evidence(), scope: { Group: "other-group" } }), { code: "Forbidden" });
+  await assert.rejects(backup("Failover.DecideV2", { ...evidence(), scope: { Hostname: "app.other-example.com" } }), { code: "Forbidden" });
+  await assert.rejects(backup("Failover.DecideV2", { ...evidence(), scope: { Hostname: "different.example.com", TunnelID: "home-tunnel" } }), { code: "Forbidden" });
+  assert.equal(writes.mock.callCount(), 1);
+});
+
+test("protected mutations require the current proposal and cleanup is limited to the last owner", async (t) => {
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  const env = { ACCOUNT_ID: "publication-test", CF_API_TOKEN: "dummy" };
+  const storage = new Storage();
+  const home = client(storage, env, primary);
+  const backup = client(storage, env, standby);
+  const tagName = "source-uid-0=primary-group";
+  const tag = { name: tagName, created_at: "2026-01-01T00:00:00Z", app_count: 0 };
+  let tagExists = false;
+  const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options.method === "POST") {
+      assert.equal(JSON.parse(options.body).name, tagName);
+      tagExists = true;
+    }
+    if (options.method === "DELETE") {
+      tagExists = false;
+      return cloud(null);
+    }
+    return tagExists ? cloud(tag) : cloud(null, 404);
+  });
+  const publication = (ConfigurationFingerprint, Cleanup = false) => ({
+    scope: { Generation: 2, ConfigurationFingerprint, Cleanup }, Name: tagName,
+  });
+
+  await home("Failover.DecideV2", evidence(baselineFingerprint, { ForceToken: "bootstrap" }));
+  await home("Failover.Confirm", confirmation(1));
+  await home("Failover.DecideV2", evidence(updatedFingerprint));
+
+  await assert.rejects(home("AccessTags.Ensure", publication()), { code: "Conflict" });
+  await assert.rejects(home("AccessTags.Ensure", publication(baselineFingerprint)), { code: "Conflict" });
+  await assert.rejects(home("AccessTags.Ensure", publication(updatedFingerprint, true)), { code: "Conflict" });
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(await home("AccessTags.Ensure", publication(updatedFingerprint)), null);
+  assert.equal(tagExists, true);
+
+  now += 61_000;
+  await assert.rejects(home("AccessTags.Delete", publication(updatedFingerprint)), { code: "Conflict" });
+  await assert.rejects(backup("AccessTags.Delete", publication("", true)), { code: "Conflict" });
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(await home("AccessTags.Delete", publication("", true)), null);
+  assert.equal(tagExists, false);
+});
+
+test("release clears pending evidence after cleanup while only unreserve clears protection", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => cloud([]));
+  const env = { ACCOUNT_ID: "release-evidence-test", CF_API_TOKEN: "dummy" };
+  const storage = new Storage();
+  const home = client(storage, env, primary);
+  const backup = client(storage, env, standby);
+
+  await home("Failover.DecideV2", evidence(baselineFingerprint, { ForceToken: "bootstrap" }));
+  await home("Failover.Confirm", confirmation(1));
+  await home("Failover.DecideV2", evidence(updatedFingerprint));
+  await assert.rejects(home("Failover.Release", { scope: { Generation: 1 } }), { code: "Conflict" });
+  const released = await home("Failover.Release", { scope: { Generation: 2 } });
+  assert.equal(released.Action, "Released");
+  assert.equal(released.ConfigurationResult, undefined);
+  assert.equal((await backup("Failover.Decide")).Action, "Blocked");
+  const mismatch = await backup("Failover.DecideV2", evidence(updatedFingerprint));
+  assert.equal(mismatch.Action, "Blocked");
+  assert.equal(mismatch.ConfigurationResult, "Mismatch");
+  assert.equal(mismatch.MatchRequired, true);
+
+  const recovered = await backup("Failover.DecideV2", evidence());
+  assert.equal(recovered.Action, "Acquire");
+  assert.equal(recovered.Generation, 3);
+  assert.equal(recovered.ConfigurationResult, "Match");
+  await backup("Failover.Release", { scope: { Generation: 3 } });
+  await assert.rejects(backup("Groups.Unreserve"), { code: "Forbidden" });
+  assert.equal((await home("Groups.Unreserve")).Action, "Released");
+  await assert.rejects(backup("Failover.DecideV2", evidence()), { code: "Conflict" });
+  const moved = { scope: { Hostname: "different.example.com" } };
+  const next = await home("Failover.Decide", moved);
+  assert.equal(next.Action, "Acquire");
+  assert.equal(next.Generation, 4);
+  const observed = await backup("Failover.DecideV2", { ...moved, ...evidence(baselineFingerprint, { RequireMatch: false }) });
+  assert.equal(observed.ConfigurationResult, "Unknown");
+  assert.equal(observed.MatchRequired, false);
+});
+
+test("Observe reports differences and a legacy takeover clears unprotected evidence", async (t) => {
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  const env = { ACCOUNT_ID: "observe-test" };
+  const storage = new Storage();
+  const home = client(storage, env, primary);
+  const backup = client(storage, env, standby);
+  const observe = (fingerprint, fields) => evidence(fingerprint, { ...fields, RequireMatch: false });
+
+  const waiting = await home("Failover.DecideV2", observe(baselineFingerprint, { Policy: "Manual" }));
+  assert.equal(waiting.Action, "AwaitingPromotion");
+  assert.equal((await storage.get(`host:${hostname}`)).group, "primary-group");
+  assert.equal((await home("Failover.DecideV2", observe(baselineFingerprint))).ConfigurationResult, "Pending");
+  await home("Failover.Confirm", confirmation(1));
+  const difference = await backup("Failover.DecideV2", observe(updatedFingerprint));
+  assert.equal(difference.Action, "Wait");
+  assert.equal(difference.ConfigurationResult, "Mismatch");
+  assert.equal(difference.MatchRequired, false);
+
+  now += 61_000;
+  assert.equal((await backup("Failover.Decide", { Input: { Policy: "Automatic" } })).Action, "Acquire");
+  assert.equal((await home("Failover.DecideV2", observe(baselineFingerprint))).ConfigurationResult, "Unknown");
+  await assert.rejects(backup("Failover.Confirm", confirmation(2)), { code: "Conflict" });
+});
+
 test("a failover epoch fences former owners and allows last-owner cleanup after expiry", async (t) => {
   let now = 100_000;
   t.mock.method(Date, "now", () => now);

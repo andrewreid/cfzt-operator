@@ -8,6 +8,7 @@ const maxQueue = 64;
 const reservedLeaseSlots = 8;
 const maxLeaseBurst = 4;
 const requestBudgetMs = 25_000;
+const leaseOperations = new Set(["Failover.Decide", "Failover.DecideV2", "Failover.Confirm", "Failover.Inspect"]);
 
 async function requestJSON(request) {
   const mediaType = request.headers.get("Content-Type")?.split(";", 1)[0].toLowerCase().trim();
@@ -100,7 +101,7 @@ export class AccountCoordinator {
       const { req, site } = await request.json();
       // Storage input gates permit interleaving during remote I/O. Each request
       // holds this slot until its durable state and upstream work have completed.
-      await this.#acquire(req.Op === "Failover.Decide" || req.Op === "Failover.Inspect");
+      await this.#acquire(leaseOperations.has(req.Op));
       try {
         if (Date.now() >= deadline) throw new Fault("Unavailable");
         return success(await dispatch(this.storage, { ...this.env, cfDeadline: deadline }, req, site));

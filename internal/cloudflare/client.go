@@ -29,14 +29,17 @@ const (
 )
 
 // Scope identifies the Kubernetes resource authorizing a coordinator operation.
-// Generation is the coordinator's failover epoch.
+// Generation is the coordinator's failover epoch. ConfigurationFingerprint
+// authorizes protected group publication. Cleanup scopes authorize deletion.
 type Scope struct {
-	Kind       string
-	UID        string
-	Hostname   string `json:",omitempty"`
-	Group      string `json:",omitempty"`
-	TunnelID   string `json:",omitempty"`
-	Generation int64  `json:",omitempty"`
+	Kind                     string
+	UID                      string
+	Hostname                 string `json:",omitempty"`
+	Group                    string `json:",omitempty"`
+	TunnelID                 string `json:",omitempty"`
+	Generation               int64  `json:",omitempty"`
+	ConfigurationFingerprint string `json:",omitempty"`
+	Cleanup                  bool   `json:",omitempty"`
 }
 
 type scopeContextKey struct{}
