@@ -44,12 +44,14 @@ function maintainOwner(state, evidence, health, assessment, nowMillis, now, seco
     return { next, action: "Drain", retry: retryLive, decision: "Draining", consumeForce: force };
   }
 
-  const lease = renewOwner(state, now, seconds);
   let decision;
   if (assessment !== "Healthy") decision = "HealthUnknown";
   else if (!evidence.fingerprint || state.cutoverPending && evidence.fingerprint !== state.proposedFingerprint) {
     decision = "ConfigurationBlocked";
   } else if (state.cutoverPending && (evidence.blockAcquisition || health.maintenance)) decision = "Ineligible";
+  const lease = decision && state.cutoverPending
+    ? { next: state, action: "Hold", retry: retryLive }
+    : renewOwner(state, now, seconds);
   if (decision) {
     return { ...lease, next: suspendPublication(lease.next), decision, consumeForce: force };
   }

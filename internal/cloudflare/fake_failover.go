@@ -31,6 +31,13 @@ const (
 	fakeAccess
 )
 
+// Match the coordinator's forward-clock tolerance and maximum evidence lifetimes.
+const (
+	forwardClockTolerance = 30 * time.Second
+	maxHealthFreshness    = 2*time.Hour + 30*time.Second
+	maxGateFreshness      = 24 * time.Hour
+)
+
 type fakeExposureIdentity struct {
 	site string
 	uid  string
@@ -180,8 +187,12 @@ func prepareFakeFailoverDecision(scope Scope, in *FailoverInput, now time.Time) 
 	if in.Evidence && (in.EvidenceExpiresAtMillis < 0 || in.EvidenceExpiresAtMillis > maxWireInteger) {
 		return 0, ErrInvalid
 	}
-	if in.Evidence && in.EvidenceExpiresAtMillis != 0 && in.EvidenceExpiresAtMillis <= now.UnixMilli() {
+	if in.Evidence && in.EvidenceExpiresAtMillis != 0 && (in.EvidenceExpiresAtMillis <= now.UnixMilli() ||
+		in.EvidenceExpiresAtMillis > now.Add(maxGateFreshness+forwardClockTolerance).UnixMilli()) {
 		in.BlockAcquisition = true
+	}
+	if in.Policy == failoverPolicyHealthAware && in.HealthExpiresAtMillis > now.Add(maxHealthFreshness+forwardClockTolerance).UnixMilli() {
+		in.HealthExpiresAtMillis = 0
 	}
 	return seconds, nil
 }

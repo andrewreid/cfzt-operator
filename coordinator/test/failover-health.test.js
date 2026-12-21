@@ -369,7 +369,9 @@ test("an unconfirmed same-digest cutover rechecks current gates until successful
   assert.equal((await decide("backup", { Maintenance: true })).HealthDecision, "Ineligible");
   assert.equal(fetch.mock.callCount(), 0);
 
+  advance(15_000);
   const recovered = await decide("backup", { EvidenceExpiresAtMillis: Date.now() + 1 });
+  assert.equal(recovered.Action, "Renew");
   assert.equal(recovered.HealthDecision, "Serving");
   assert.equal(recovered.CutoverPending, true);
   assert.equal(recovered.Generation, blocked.Generation + 1);
@@ -379,4 +381,59 @@ test("an unconfirmed same-digest cutover rechecks current gates until successful
   assert.equal(serving.HealthDecision, "Serving");
   assert.equal(serving.CutoverPending, undefined);
   assert.equal(serving.Generation, recovered.Generation);
+});
+
+test("an ineligible pending owner lets its lease expire and another site win", async (t) => {
+  const { decide, confirm, bootstrap, advance } = fixture(t);
+  await bootstrap();
+  advance(30_000);
+  assert.equal((await decide("backup", { Priority: 10 })).HealthDecision, "Electing");
+  assert.equal((await decide("third")).HealthDecision, "Electing");
+  advance(5000);
+  const pending = await decide("backup", { Priority: 10 });
+  assert.equal(pending.Action, "Acquire");
+  assert.equal(pending.Owner, "backup");
+  assert.equal(pending.CutoverPending, true);
+  assert.equal((await decide("third")).Action, "Wait");
+
+  advance(15_000);
+  for (const [input, decision] of [
+    [{ Maintenance: true }, "Ineligible"],
+    [{ BlockAcquisition: true }, "Ineligible"],
+    [{ EvidenceExpiresAtMillis: Date.now() }, "Ineligible"],
+    [{ HealthState: "Unknown" }, "HealthUnknown"],
+    [{ HealthExpiresAtMillis: Date.now() }, "HealthUnknown"],
+    [{ ConfigurationFingerprint: changedFingerprint }, "ConfigurationBlocked"],
+    [{ ConfigurationFingerprint: "" }, "ConfigurationBlocked"],
+  ]) {
+    const held = await decide("backup", input);
+    assert.equal(held.Action, "Hold");
+    assert.equal(held.HealthDecision, decision);
+    assert.equal(held.ExpiresAt, pending.ExpiresAt);
+    assert.equal(held.RenewedAt, pending.RenewedAt);
+    assert.equal(held.Generation, pending.Generation + 1);
+    assert.equal(held.RetryAfterSeconds, 15);
+    assert.equal(held.CutoverPending, true);
+  }
+  await assert.rejects(confirm("backup", pending.Generation + 1), { code: "Conflict" });
+
+  advance(14_000);
+  const held = await decide("backup", { Maintenance: true });
+  assert.equal(held.ExpiresAt, pending.ExpiresAt);
+  assert.equal(held.RetryAfterSeconds, 1);
+  const waiting = await decide("third");
+  assert.equal(waiting.Action, "Wait");
+  assert.equal(waiting.RetryAfterSeconds, 1);
+
+  advance(1000);
+  assert.equal((await decide("backup", { Maintenance: true })).Action, "Blocked");
+  assert.equal((await decide("third")).HealthDecision, "Electing");
+  advance(5000);
+  const acquired = await decide("third");
+  assert.equal(acquired.Action, "Acquire");
+  assert.equal(acquired.Owner, "third");
+  assert.equal(acquired.Generation, held.Generation + 1);
+  await assert.rejects(confirm("backup", pending.Generation), { code: "Conflict" });
+  await assert.rejects(confirm("backup", held.Generation), { code: "Conflict" });
+  assert.equal((await confirm("third", acquired.Generation)).ConfigurationResult, "Match");
 });

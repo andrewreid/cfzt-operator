@@ -24,6 +24,10 @@ const operations = new Map([
 const publicReads = new Set(["Zones.Resolve", "Zones.List", "DNSRecords.List", "AccessApplications.List"]);
 const publicDeletes = new Set(["DNSRecords.Delete", "AccessApplications.Delete", "AccessTags.Delete"]);
 const conflictingGroup = Symbol();
+const forwardClockToleranceMillis = 30_000;
+// Health evidence lasts at most two probe intervals (1h each) plus a 30s timeout.
+const maxHealthFreshnessMillis = (2 * 60 * 60 + 30) * 1000;
+const maxGateFreshnessMillis = 24 * 60 * 60 * 1000;
 
 function scopedRequest(env, req, site) {
   if (!isObject(req) || !isObject(req.Scope)) throw new Fault("Invalid");
@@ -187,9 +191,15 @@ async function decide(storage, env, req, site, state) {
   const tokenKey = token ? await forceKey(scope, site, token) : "";
   const force = tokenKey && !(await storage.get(tokenKey));
   const planned = v3 && !force && state?.owner !== site.id ? await pendingSwitchover(storage, env, state, scope, site) : undefined;
-  // The caller's evidence may expire while this request waits for its slot or storage reads.
+  // Check freshness against coordinator time after the request waits for its slot and storage reads.
   const nowMillis = Date.now();
-  if (evidence?.expiresAtMillis !== undefined && evidence.expiresAtMillis <= nowMillis) evidence.blockAcquisition = true;
+  if (evidence?.expiresAtMillis !== undefined && (evidence.expiresAtMillis <= nowMillis ||
+      evidence.expiresAtMillis > nowMillis + maxGateFreshnessMillis + forwardClockToleranceMillis)) {
+    evidence.blockAcquisition = true;
+  }
+  if (health && health.expiresAtMillis > nowMillis + maxHealthFreshnessMillis + forwardClockToleranceMillis) {
+    health.expiresAtMillis = 0;
+  }
   const now = Math.floor(nowMillis / 1000);
   const live = isLive(state, now);
   const own = matchesOwner(state, scope, site);

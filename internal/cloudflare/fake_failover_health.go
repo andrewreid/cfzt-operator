@@ -67,22 +67,28 @@ func (g *fakeFailoverGroup) decideHealthAware(scope Scope, in FailoverInput, clo
 
 func (g *fakeFailoverGroup) decideHealthIncumbent(in FailoverInput, now, nowMillis, seconds int64) *FailoverState {
 	h := &g.health
+	retry := min(g.state.ExpiresAt-now, (seconds+1)/2)
 	if h.draining || in.HealthState == FailoverHealthUnhealthy {
 		g.suspendHealthPublication()
 		h.draining = true
-		return g.healthDecision(in, FailoverDrain, HealthDecisionDraining, now, min(g.state.ExpiresAt-now, (seconds+1)/2))
+		return g.healthDecision(in, FailoverDrain, HealthDecisionDraining, now, retry)
 	}
-	action, retry := g.renew(now, seconds)
+	var decision string
 	switch {
 	case in.HealthState != FailoverHealthHealthy:
-		g.suspendHealthPublication()
-		return g.healthDecision(in, action, HealthDecisionUnknown, now, retry)
+		decision = HealthDecisionUnknown
 	case in.ConfigurationFingerprint == "" || h.cutoverPending && in.ConfigurationFingerprint != g.evidence.proposed:
-		g.suspendHealthPublication()
-		return g.healthDecision(in, action, HealthDecisionConfigurationBlocked, now, retry)
+		decision = HealthDecisionConfigurationBlocked
 	case h.cutoverPending && (in.BlockAcquisition || in.Maintenance):
+		decision = HealthDecisionIneligible
+	}
+	action := FailoverHold
+	if decision == "" || !h.cutoverPending {
+		action, retry = g.renew(now, seconds)
+	}
+	if decision != "" {
 		g.suspendHealthPublication()
-		return g.healthDecision(in, action, HealthDecisionIneligible, now, retry)
+		return g.healthDecision(in, action, decision, now, retry)
 	}
 
 	superseded := g.evidence.propose(in)
