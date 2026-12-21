@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -20,7 +21,8 @@ var exposureDependencyChanges = predicate.Funcs{
 		return old.GetGeneration() != current.GetGeneration() ||
 			old.GetUID() != current.GetUID() ||
 			!old.GetDeletionTimestamp().Equal(current.GetDeletionTimestamp()) ||
-			!slices.Equal(old.GetFinalizers(), current.GetFinalizers())
+			!slices.Equal(old.GetFinalizers(), current.GetFinalizers()) ||
+			!equality.Semantic.DeepEqual(old.GetOwnerReferences(), current.GetOwnerReferences())
 	},
 }
 

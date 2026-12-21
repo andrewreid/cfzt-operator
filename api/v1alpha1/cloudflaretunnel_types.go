@@ -119,6 +119,15 @@ type RouteStatus struct {
 	Hostname      string      `json:"hostname"`
 	Hash          string      `json:"hash"`
 	LastWrittenAt metav1.Time `json:"lastWrittenAt"`
+
+	// LastAppliedOrigin records the resolved origin used by the last successful ingress write.
+	// +optional
+	LastAppliedOrigin *OriginSpec `json:"lastAppliedOrigin,omitempty"`
+
+	// CAHash is the lowercase SHA-256 hex digest of the CA bundle bytes used for this rule.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
+	// +optional
+	CAHash string `json:"caHash,omitempty"`
 }
 
 // CloudflareTunnelStatus defines the observed state of CloudflareTunnel.
@@ -129,6 +138,10 @@ type CloudflareTunnelStatus struct {
 	// +optional
 	IngressDocHash string        `json:"ingressDocHash,omitempty"`
 	Routes         []RouteStatus `json:"routes,omitempty"`
+
+	// PendingIngressDocHash marks an ingress configuration write awaiting confirmation.
+	// +optional
+	PendingIngressDocHash string `json:"pendingIngressDocHash,omitempty"`
 
 	// +listType=map
 	// +listMapKey=type

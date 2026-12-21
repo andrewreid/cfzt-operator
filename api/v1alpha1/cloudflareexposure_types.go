@@ -48,14 +48,85 @@ type OriginSpec struct {
 	// +kubebuilder:validation:Enum=http;https
 	Protocol string `json:"protocol,omitempty"`
 
+	// Host is a DNS hostname or bare IP address. Use no brackets around IPv6.
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=254
+	// +kubebuilder:validation:Pattern=`^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*)$`
 	Host string `json:"host,omitempty"`
 
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
 	Port int32 `json:"port,omitempty"`
+
+	// +optional
+	TLS *OriginTLS `json:"tls,omitempty"`
+
+	// +optional
+	HTTP *OriginHTTP `json:"http,omitempty"`
+
+	// +optional
+	Timeouts *OriginTimeouts `json:"timeouts,omitempty"`
+}
+
+// OriginTLS configures TLS for an HTTPS origin.
+type OriginTLS struct {
+	// ServerName is the DNS name to send as SNI and verify on the certificate.
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*$`
+	// +optional
+	ServerName string `json:"serverName,omitempty"`
+
+	// Verify controls certificate and hostname verification. Defaults to true.
+	// +optional
+	Verify *bool `json:"verify,omitempty"`
+
+	// CABundleRef identifies the CA bundle used to verify the HTTPS origin.
+	// +optional
+	CABundleRef *CABundleRef `json:"caBundleRef,omitempty"`
+}
+
+// CABundleRef identifies a PEM CA bundle in a ConfigMap in the exposure's namespace.
+type CABundleRef struct {
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	Name string `json:"name"`
+
+	// Key is the ConfigMap key containing the bundle. Defaults to ca.crt.
+	// +kubebuilder:default=ca.crt
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	// +optional
+	Key string `json:"key,omitempty"`
+}
+
+// OriginHTTP configures HTTP requests sent to the origin.
+type OriginHTTP struct {
+	// HostHeader overrides the HTTP Host header, with an optional port.
+	// +kubebuilder:validation:MaxLength=260
+	// +kubebuilder:validation:Pattern=`^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|\[[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*\])(:[0-9]{1,5})?$`
+	// +optional
+	HostHeader string `json:"hostHeader,omitempty"`
+
+	// HTTP2 enables HTTP/2 for an HTTPS origin.
+	// +optional
+	HTTP2 bool `json:"http2,omitempty"`
+}
+
+// OriginTimeouts configures connection and TLS handshake limits. A supplied
+// timeout must be a whole number of seconds from 1 to 3600.
+type OriginTimeouts struct {
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	Connect *metav1.Duration `json:"connect,omitempty"`
+
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	TLSHandshake *metav1.Duration `json:"tlsHandshake,omitempty"`
 }
 
 // AccessPolicyRef points at an existing Cloudflare Access policy.
@@ -217,6 +288,12 @@ type CloudflareExposureSpec struct {
 	SourceRef *SourceRef `json:"sourceRef,omitempty"`
 
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:XValidation:rule="(has(self.protocol) && self.protocol == 'https') || (!has(self.tls) && (!has(self.http) || !has(self.http.http2) || !self.http.http2) && (!has(self.timeouts) || !has(self.timeouts.tlsHandshake)))",message="origin.tls, origin.http.http2, and origin.timeouts.tlsHandshake require HTTPS"
+	// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.verify) || self.tls.verify",message="origin.tls.caBundleRef requires TLS verification"
+	// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.serverName) || self.tls.serverName.matches('[a-zA-Z]')",message="origin.tls.serverName must be a DNS hostname"
+	// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.caBundleRef.key) || (self.tls.caBundleRef.key != '.' && !self.tls.caBundleRef.key.startsWith('..'))",message="origin.tls.caBundleRef.key must be a valid ConfigMap key"
+	// +kubebuilder:validation:XValidation:rule="!has(self.timeouts) || !has(self.timeouts.connect) || [duration(self.timeouts.connect)].all(d, d >= duration('1s') && d <= duration('1h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="origin.timeouts.connect must be a whole number of seconds between 1 and 3600"
+	// +kubebuilder:validation:XValidation:rule="!has(self.timeouts) || !has(self.timeouts.tlsHandshake) || [duration(self.timeouts.tlsHandshake)].all(d, d >= duration('1s') && d <= duration('1h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="origin.timeouts.tlsHandshake must be a whole number of seconds between 1 and 3600"
 	Origin *OriginSpec `json:"origin,omitempty"`
 
 	// +kubebuilder:validation:Optional

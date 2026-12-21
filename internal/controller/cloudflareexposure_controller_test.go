@@ -30,6 +30,7 @@ import (
 )
 
 const exposureTestNamespace = "media"
+const testCNAMERecordType = "CNAME"
 
 var _ = Describe("CloudflareExposure Controller", func() {
 	const namespace = exposureTestNamespace
@@ -597,7 +598,7 @@ var _ = Describe("CloudflareExposure Controller", func() {
 		_, err := fakeCF.DNSRecords().Create(ctx, cloudflare.DNSRecordInput{
 			ZoneID:  "zone-example",
 			Name:    "foreign-dns.example.com",
-			Type:    "CNAME",
+			Type:    testCNAMERecordType,
 			Content: "manual.example.com",
 			Proxied: true,
 			Comment: "managed-by=cfzt-operator source-uid=other-exposure",

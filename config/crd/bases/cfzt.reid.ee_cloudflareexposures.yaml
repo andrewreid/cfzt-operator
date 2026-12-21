@@ -203,8 +203,25 @@ spec:
                   to.
                 properties:
                   host:
+                    description: Host is a DNS hostname or bare IP address. Use no
+                      brackets around IPv6.
+                    maxLength: 254
                     minLength: 1
+                    pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*)$
                     type: string
+                  http:
+                    description: OriginHTTP configures HTTP requests sent to the origin.
+                    properties:
+                      hostHeader:
+                        description: HostHeader overrides the HTTP Host header, with
+                          an optional port.
+                        maxLength: 260
+                        pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|\[[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*\])(:[0-9]{1,5})?$
+                        type: string
+                      http2:
+                        description: HTTP2 enables HTTP/2 for an HTTPS origin.
+                        type: boolean
+                    type: object
                   port:
                     format: int32
                     maximum: 65535
@@ -215,7 +232,76 @@ spec:
                     - http
                     - https
                     type: string
+                  timeouts:
+                    description: |-
+                      OriginTimeouts configures connection and TLS handshake limits. A supplied
+                      timeout must be a whole number of seconds from 1 to 3600.
+                    properties:
+                      connect:
+                        maxLength: 64
+                        type: string
+                      tlsHandshake:
+                        maxLength: 64
+                        type: string
+                    type: object
+                  tls:
+                    description: OriginTLS configures TLS for an HTTPS origin.
+                    properties:
+                      caBundleRef:
+                        description: CABundleRef identifies the CA bundle used to
+                          verify the HTTPS origin.
+                        properties:
+                          key:
+                            default: ca.crt
+                            description: Key is the ConfigMap key containing the bundle.
+                              Defaults to ca.crt.
+                            maxLength: 253
+                            pattern: ^[-._a-zA-Z0-9]+$
+                            type: string
+                          name:
+                            maxLength: 253
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      serverName:
+                        description: ServerName is the DNS name to send as SNI and
+                          verify on the certificate.
+                        maxLength: 253
+                        pattern: ^[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*$
+                        type: string
+                      verify:
+                        description: Verify controls certificate and hostname verification.
+                          Defaults to true.
+                        type: boolean
+                    type: object
                 type: object
+                x-kubernetes-validations:
+                - message: origin.tls, origin.http.http2, and origin.timeouts.tlsHandshake
+                    require HTTPS
+                  rule: (has(self.protocol) && self.protocol == 'https') || (!has(self.tls)
+                    && (!has(self.http) || !has(self.http.http2) || !self.http.http2)
+                    && (!has(self.timeouts) || !has(self.timeouts.tlsHandshake)))
+                - message: origin.tls.caBundleRef requires TLS verification
+                  rule: '!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.verify)
+                    || self.tls.verify'
+                - message: origin.tls.serverName must be a DNS hostname
+                  rule: '!has(self.tls) || !has(self.tls.serverName) || self.tls.serverName.matches(''[a-zA-Z]'')'
+                - message: origin.tls.caBundleRef.key must be a valid ConfigMap key
+                  rule: '!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.caBundleRef.key)
+                    || (self.tls.caBundleRef.key != ''.'' && !self.tls.caBundleRef.key.startsWith(''..''))'
+                - message: origin.timeouts.connect must be a whole number of seconds
+                    between 1 and 3600
+                  rule: '!has(self.timeouts) || !has(self.timeouts.connect) || [duration(self.timeouts.connect)].all(d,
+                    d >= duration(''1s'') && d <= duration(''1h'') && (d - duration(''1ns'')).getSeconds()
+                    < d.getSeconds())'
+                - message: origin.timeouts.tlsHandshake must be a whole number of
+                    seconds between 1 and 3600
+                  rule: '!has(self.timeouts) || !has(self.timeouts.tlsHandshake) ||
+                    [duration(self.timeouts.tlsHandshake)].all(d, d >= duration(''1s'')
+                    && d <= duration(''1h'') && (d - duration(''1ns'')).getSeconds()
+                    < d.getSeconds())'
               sourceRef:
                 description: SourceRef identifies a same-namespace source object used
                   for defaulting.

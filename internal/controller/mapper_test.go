@@ -30,6 +30,9 @@ func TestExposureDependencyChanges(t *testing.T) {
 		{name: "replacement", change: func(e *cfztv1alpha1.CloudflareExposure) { e.UID = "exposure-2" }},
 		{name: "deletion", change: func(e *cfztv1alpha1.CloudflareExposure) { e.DeletionTimestamp = new(metav1.Now()) }},
 		{name: "finalizer", change: func(e *cfztv1alpha1.CloudflareExposure) { e.Finalizers = []string{"cfzt.reid.ee/finalizer"} }},
+		{name: "source owner", change: func(e *cfztv1alpha1.CloudflareExposure) {
+			e.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Service", Name: "web", UID: "source-1"}}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			after := before.DeepCopy()

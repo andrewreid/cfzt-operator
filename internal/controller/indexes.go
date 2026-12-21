@@ -14,6 +14,7 @@ const (
 	exposureIndexHostname      = "spec.hostname"
 	exposureIndexPolicyRefName = "spec.access.applications.policies.policyRef.name"
 	exposureIndexFailoverGroup = "spec.failover.group"
+	exposureIndexCABundleRef   = "spec.origin.tls.caBundleRef.name"
 	tunnelRouteIndexTunnelRef  = "spec.tunnelRef.name"
 )
 
@@ -40,6 +41,16 @@ func indexCloudflareExposureFields(ctx context.Context, mgr ctrl.Manager) error 
 	if err := indexer.IndexField(ctx, &cfztv1alpha1.CloudflareExposure{}, exposureIndexPolicyRefName, func(obj client.Object) []string {
 		exposure := obj.(*cfztv1alpha1.CloudflareExposure)
 		return exposurePolicyRefNames(exposure)
+	}); err != nil {
+		return err
+	}
+	if err := indexer.IndexField(ctx, &cfztv1alpha1.CloudflareExposure{}, exposureIndexCABundleRef, func(obj client.Object) []string {
+		exposure := obj.(*cfztv1alpha1.CloudflareExposure)
+		origin := exposure.Spec.Origin
+		if origin == nil || origin.TLS == nil || origin.TLS.CABundleRef == nil || origin.TLS.CABundleRef.Name == "" {
+			return nil
+		}
+		return []string{origin.TLS.CABundleRef.Name}
 	}); err != nil {
 		return err
 	}

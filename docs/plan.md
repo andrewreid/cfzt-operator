@@ -2,7 +2,7 @@
 
 ## Active programme
 
-The [coordinator contract](coordinator.md) supersedes the historic DNS design in slice 7. The first delivery replaces TXT and moves Cloudflare mutations into a mandatory Worker with a SQLite Durable Object per account. Parallel work covers the coordinator, tunnel and public resource adapters, Go client and fake, controller arbitration and the chart. Validate the full path before a coordinated cutover. Next come verified HTTPS, connector probes, readiness evidence and cross-site security checks. Enable HealthAware after observation and fault testing, then planned switchover and profiles.
+The [coordinator contract](coordinator.md) supersedes the historic DNS design in slice 7. The Worker and its per-account Durable Object own Cloudflare mutations. [Verified HTTPS, CA delivery and shared tunnel publishing](https-origins.md) are implemented. The remaining stage 1 work includes authorization controls, periodic remote drift checks and live connector rollout testing. Connector probes, readiness evidence and cross-site security checks precede health-aware promotion.
 
 See the [roadmap](roadmap.md) for the full delivery sequence, dependencies and acceptance criteria. The implementation history below records the earlier releases.
 

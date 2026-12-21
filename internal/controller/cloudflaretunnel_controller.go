@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -36,18 +35,24 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
 	"github.com/andrewreid/cfzt-operator/internal/naming"
-	"github.com/andrewreid/cfzt-operator/internal/tunnelconfig"
 	"github.com/andrewreid/cfzt-operator/internal/workload"
 )
 
 // CloudflareTunnelReconciler reconciles a CloudflareTunnel object
 type CloudflareTunnelReconciler struct {
 	Base
+	APIReader client.Reader
+}
+
+func (r *CloudflareTunnelReconciler) tunnelReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // +kubebuilder:rbac:groups=cfzt.reid.ee,resources=cloudflaretunnels,verbs=get;list;watch;create;update;patch;delete
@@ -60,10 +65,8 @@ type CloudflareTunnelReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	var tunnel cfztv1alpha1.CloudflareTunnel
-	if err := r.Get(ctx, req.NamespacedName, &tunnel); err != nil {
+	if err := r.tunnelReader().Get(ctx, req.NamespacedName, &tunnel); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	ctx = cloudflare.WithScope(ctx, cloudflare.Scope{Kind: "Tunnel", UID: string(tunnel.UID)})
@@ -107,9 +110,6 @@ func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if err := r.setTunnelStatus(ctx, &tunnel, cfTunnel.ID, naming.TokenSecretName(tunnel.Name), false, ReasonTunnelCreating, "Cloudflare tunnel identity reconciled"); err != nil {
 			return ctrl.Result{}, err
 		}
-		tunnel.Status.TunnelId = cfTunnel.ID
-		tunnel.Status.IngressDocHash = ""
-		tunnel.Status.Routes = nil
 	}
 	switch action {
 	case tunnelActionCreated:
@@ -129,38 +129,7 @@ func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err := r.upsertTokenSecret(ctx, &tunnel, token); err != nil {
 		return ctrl.Result{}, err
 	}
-	rotated, err := r.upsertDaemonSet(ctx, &tunnel, token)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if rotated {
-		r.Recorder.Eventf(&tunnel, corev1.EventTypeNormal, EventTokenRotated, "Token checksum changed for tunnel %s", tunnel.Name)
-	}
-
-	configUpdated, routeCount, err := r.reconcileTunnelConfig(ctx, &tunnel, cfClient, cfTunnel.ID)
-	if err != nil {
-		if _, ok := err.(*tunnelconfig.HostnameConflictError); ok {
-			if statusErr := r.setTunnelStatus(ctx, &tunnel, cfTunnel.ID, naming.TokenSecretName(tunnel.Name), false, ReasonHostnameConflict, err.Error()); statusErr != nil {
-				return ctrl.Result{}, statusErr
-			}
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-		}
-		return ctrl.Result{}, err
-	}
-	if configUpdated {
-		r.Recorder.Eventf(&tunnel, corev1.EventTypeNormal, EventUpdatedTunnelConfig, "Updated Cloudflare tunnel configuration %s with %d hostname routes", cfTunnel.ID, routeCount)
-	}
-
-	ready, err := r.daemonSetReady(ctx, &tunnel)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if !ready {
-		return ctrl.Result{}, r.setTunnelStatus(ctx, &tunnel, cfTunnel.ID, naming.TokenSecretName(tunnel.Name), false, ReasonWorkloadNotReady, "cloudflared DaemonSet has no ready pods")
-	}
-
-	log.V(1).Info("CloudflareTunnel reconciled", "tunnelID", cfTunnel.ID)
-	return ctrl.Result{}, r.setTunnelStatus(ctx, &tunnel, cfTunnel.ID, naming.TokenSecretName(tunnel.Name), true, ReasonReconciled, "Tunnel and cloudflared workload reconciled")
+	return r.reconcileTunnelConfig(ctx, &tunnel, cfClient, token)
 }
 
 func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel) (ctrl.Result, error) {
@@ -253,19 +222,21 @@ func (r *CloudflareTunnelReconciler) deleteTrackedTunnel(ctx context.Context, tu
 func (r *CloudflareTunnelReconciler) ensureCloudflaredStopped(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel) (bool, error) {
 	var ds appsv1.DaemonSet
 	key := types.NamespacedName{Namespace: tunnel.Spec.Cloudflared.Namespace, Name: naming.DaemonSetName(tunnel.Name)}
-	if err := r.Get(ctx, key, &ds); err == nil {
-		if ds.DeletionTimestamp.IsZero() {
-			if err := r.Delete(ctx, &ds); err != nil && !apierrors.IsNotFound(err) {
-				return false, err
+	if err := r.tunnelReader().Get(ctx, key, &ds); err == nil {
+		if isTunnelWorkloadOwned(&ds, tunnel) {
+			if ds.DeletionTimestamp.IsZero() {
+				if err := r.Delete(ctx, &ds, client.Preconditions{UID: &ds.UID, ResourceVersion: &ds.ResourceVersion}); client.IgnoreNotFound(err) != nil {
+					return false, err
+				}
 			}
+			return true, nil
 		}
-		return true, nil
 	} else if !apierrors.IsNotFound(err) {
 		return false, err
 	}
 
 	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(tunnel.Spec.Cloudflared.Namespace), client.MatchingLabels(workload.Labels(tunnel.Name))); err != nil {
+	if err := r.tunnelReader().List(ctx, &pods, client.InNamespace(tunnel.Spec.Cloudflared.Namespace), client.MatchingLabels(workload.Labels(tunnel.Name))); err != nil {
 		return false, err
 	}
 	return len(pods.Items) > 0, nil
@@ -277,29 +248,6 @@ func (r *CloudflareTunnelReconciler) referencingExposures(ctx context.Context, t
 
 func (r *CloudflareTunnelReconciler) referencingRoutes(ctx context.Context, tunnelName string) ([]cfztv1alpha1.CloudflareTunnelRoute, error) {
 	return listRoutesByTunnel(ctx, r.Client, tunnelName)
-}
-
-func (r *CloudflareTunnelReconciler) reconcileTunnelConfig(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, tunnelID string) (bool, int, error) {
-	exposures, err := r.referencingExposures(ctx, tunnel.Name)
-	if err != nil {
-		return false, 0, err
-	}
-	result, err := tunnelconfig.Build(exposures)
-	if err != nil {
-		return false, 0, err
-	}
-	ingressDocHash, err := tunnelConfigurationHash(result.Config)
-	if err != nil {
-		return false, 0, err
-	}
-	updated := false
-	if tunnel.Status.IngressDocHash != ingressDocHash || !tunnelRoutesStatusMatches(tunnel.Status.Routes, result.Routes) {
-		if err := cfClient.Configurations().Update(ctx, tunnelID, result.Config); err != nil {
-			return false, 0, err
-		}
-		updated = true
-	}
-	return updated, len(result.Routes), r.setTunnelConfigStatus(ctx, tunnel, result.Routes, ingressDocHash)
 }
 
 func (r *CloudflareTunnelReconciler) deleteNamespaced(ctx context.Context, obj client.Object, namespace, name string) error {
@@ -323,20 +271,22 @@ func (r *CloudflareTunnelReconciler) reconcileCloudflareTunnel(ctx context.Conte
 	desiredName := desiredCloudflareTunnelName(tunnel)
 	if tunnel.Status.TunnelId != "" {
 		cfTunnel, err := cfClient.Tunnels().Get(ctx, tunnel.Status.TunnelId)
-		if errors.Is(err, cloudflare.ErrNotFound) {
-			tunnel.Status.TunnelId = ""
-		} else if err != nil {
+		switch {
+		case errors.Is(err, cloudflare.ErrNotFound):
+			// Recover or recreate the tunnel by name while retaining the old ID
+			// until the status write can also reset its accepted configuration.
+		case err != nil:
 			return nil, tunnelActionNone, err
-		} else if cfTunnel.Name == desiredName {
+		case cfTunnel.Name == desiredName:
 			return cfTunnel, tunnelActionNone, nil
-		} else if cfTunnel.Name == tunnel.Spec.TunnelName {
+		case cfTunnel.Name == tunnel.Spec.TunnelName:
 			renamed, err := cfClient.Tunnels().Rename(ctx, cfTunnel.ID, cloudflare.RenameTunnelInput{Name: desiredName})
 			if err != nil {
 				return nil, tunnelActionNone, err
 			}
 			r.Recorder.Eventf(tunnel, corev1.EventTypeNormal, EventRenamedTunnel, "Renamed Cloudflare tunnel %s from %s to %s", renamed.ID, tunnel.Spec.TunnelName, desiredName)
 			return renamed, tunnelActionNone, nil
-		} else {
+		default:
 			return nil, tunnelActionNone, fmt.Errorf("%w: tracked Cloudflare tunnel %s has name %q, want %q", errForeignTunnel, cfTunnel.ID, cfTunnel.Name, desiredName)
 		}
 	}
@@ -399,124 +349,30 @@ func (r *CloudflareTunnelReconciler) upsertTokenSecret(ctx context.Context, tunn
 	return r.Update(ctx, &secret)
 }
 
-func (r *CloudflareTunnelReconciler) upsertDaemonSet(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, token string) (bool, error) {
-	var ds appsv1.DaemonSet
-	key := types.NamespacedName{Namespace: tunnel.Spec.Cloudflared.Namespace, Name: naming.DaemonSetName(tunnel.Name)}
-	checksum := workload.TokenChecksum(token)
-	if err := r.Get(ctx, key, &ds); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return false, err
-		}
-		ds = *workload.DaemonSet(tunnel, token)
-		if err := controllerutil.SetControllerReference(tunnel, &ds, r.Scheme); err != nil {
-			return false, err
-		}
-		return false, r.Create(ctx, &ds)
-	}
-	oldChecksum := ds.Spec.Template.Annotations[workload.TokenChecksumAnnotation]
-	before := ds.DeepCopy()
-	workload.ApplyDaemonSet(&ds, tunnel, token)
-	if err := controllerutil.SetControllerReference(tunnel, &ds, r.Scheme); err != nil {
-		return false, err
-	}
-	if equality.Semantic.DeepEqual(before.Labels, ds.Labels) &&
-		equality.Semantic.DeepEqual(before.OwnerReferences, ds.OwnerReferences) &&
-		equality.Semantic.DeepEqual(before.Spec, ds.Spec) {
-		return false, nil
-	}
-	return oldChecksum != "" && oldChecksum != checksum, r.Update(ctx, &ds)
-}
-
 func (r *CloudflareTunnelReconciler) daemonSetReady(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel) (bool, error) {
 	var ds appsv1.DaemonSet
 	key := types.NamespacedName{Namespace: tunnel.Spec.Cloudflared.Namespace, Name: naming.DaemonSetName(tunnel.Name)}
-	if err := r.Get(ctx, key, &ds); err != nil {
+	if err := r.tunnelReader().Get(ctx, key, &ds); err != nil {
 		return false, err
 	}
 	return ds.Status.NumberReady > 0, nil
 }
 
 func (r *CloudflareTunnelReconciler) setTunnelStatus(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, tunnelID, tokenSecretName string, ready bool, reason, message string) error {
-	latest := &cfztv1alpha1.CloudflareTunnel{}
-	if err := r.Get(ctx, types.NamespacedName{Name: tunnel.Name}, latest); err != nil {
-		return err
-	}
-	return r.setReady(ctx, latest, &latest.Status.Conditions, latest.Generation, ready, reason, message, func() {
-		if latest.Status.TunnelId != tunnelID {
-			latest.Status.IngressDocHash = ""
-			latest.Status.Routes = nil
+	return r.setReady(ctx, tunnel, &tunnel.Status.Conditions, tunnel.Generation, ready, reason, message, func() {
+		if tunnel.Status.TunnelId != tunnelID {
+			tunnel.Status.IngressDocHash = ""
+			tunnel.Status.PendingIngressDocHash = ""
+			tunnel.Status.Routes = nil
 		}
-		latest.Status.TunnelId = tunnelID
-		latest.Status.TokenSecretRef.Name = tokenSecretName
-		if latest.Spec.Dns.Manage {
-			latest.Status.DnsMode = "managed"
+		tunnel.Status.TunnelId = tunnelID
+		tunnel.Status.TokenSecretRef.Name = tokenSecretName
+		if tunnel.Spec.Dns.Manage {
+			tunnel.Status.DnsMode = "managed"
 		} else {
-			latest.Status.DnsMode = "external"
+			tunnel.Status.DnsMode = "external"
 		}
 	})
-}
-
-func (r *CloudflareTunnelReconciler) setTunnelConfigStatus(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, routes []tunnelconfig.Route, ingressDocHash string) error {
-	latest := &cfztv1alpha1.CloudflareTunnel{}
-	if err := r.Get(ctx, types.NamespacedName{Name: tunnel.Name}, latest); err != nil {
-		return err
-	}
-	before := latest.DeepCopy()
-	now := metav1.Now()
-	latest.Status.IngressDocHash = ingressDocHash
-	previous := make(map[string]cfztv1alpha1.RouteStatus, len(latest.Status.Routes))
-	for _, route := range latest.Status.Routes {
-		previous[routeStatusKey(route.Namespace, route.Name, route.Hostname)] = route
-	}
-	latest.Status.Routes = latest.Status.Routes[:0]
-	for _, route := range routes {
-		lastWrittenAt := now
-		if old, ok := previous[routeStatusKey(route.Namespace, route.Name, route.Hostname)]; ok && old.Hash == route.Hash {
-			lastWrittenAt = old.LastWrittenAt
-		}
-		latest.Status.Routes = append(latest.Status.Routes, cfztv1alpha1.RouteStatus{
-			ExposureUid:   route.ExposureUID,
-			Namespace:     route.Namespace,
-			Name:          route.Name,
-			Hostname:      route.Hostname,
-			Hash:          route.Hash,
-			LastWrittenAt: lastWrittenAt,
-		})
-	}
-	if equality.Semantic.DeepEqual(before.Status, latest.Status) {
-		return nil
-	}
-	return r.Status().Update(ctx, latest)
-}
-
-func routeStatusKey(namespace, name, hostname string) string {
-	return namespace + "/" + name + "/" + hostname
-}
-
-func tunnelConfigurationHash(config cloudflare.TunnelConfiguration) (string, error) {
-	data, err := json.Marshal(config)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(data)
-	return fmt.Sprintf("sha256:%x", sum), nil
-}
-
-func tunnelRoutesStatusMatches(status []cfztv1alpha1.RouteStatus, routes []tunnelconfig.Route) bool {
-	if len(status) != len(routes) {
-		return false
-	}
-	seen := make(map[string]cfztv1alpha1.RouteStatus, len(status))
-	for _, route := range status {
-		seen[routeStatusKey(route.Namespace, route.Name, route.Hostname)] = route
-	}
-	for _, route := range routes {
-		current, ok := seen[routeStatusKey(route.Namespace, route.Name, route.Hostname)]
-		if !ok || current.ExposureUid != route.ExposureUID || current.Hash != route.Hash {
-			return false
-		}
-	}
-	return true
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -527,6 +383,8 @@ func (r *CloudflareTunnelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&cfztv1alpha1.CloudflareTunnel{}).
 		Owns(&corev1.Secret{}).
+		Owns(&corev1.ConfigMap{}).
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.requestsForCAConfigMap)).
 		Owns(&appsv1.DaemonSet{}).
 		Watches(&cfztv1alpha1.CloudflareExposure{}, handler.EnqueueRequestsFromMapFunc(enqueueNamed(func(exposure *cfztv1alpha1.CloudflareExposure) []types.NamespacedName {
 			if exposure.Spec.TunnelRef.Name == "" {

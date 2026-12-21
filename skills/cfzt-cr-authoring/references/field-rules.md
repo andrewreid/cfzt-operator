@@ -30,6 +30,13 @@ Required:
 - `spec.hostname`: required unless derived from `sourceRef.kind: HTTPRoute`.
 - `spec.origin.protocol`, `host`, and `port`: required unless `sourceRef.kind: Service` can derive host and port.
 
+Origin trust and HTTP options
+
+- Explicitly set `spec.origin.protocol` to `https` for TLS, HTTP/2 or TLS handshake options. Use a bare IP or DNS name as the host.
+- Prefer the default `tls.verify: true`. Set `tls.serverName` for a certificate naming a different DNS host. Set `http.hostHeader` independently for virtual hosting.
+- Reference PEM CA certificates using `tls.caBundleRef.name` in the Exposure namespace. The selected key defaults to `ca.crt`. Do not supply a file path, private key, leaf certificate or CA reference with verification disabled.
+- Use `http.http2: true` only for HTTPS. Use whole seconds from 1 to 3600 for `timeouts.connect` and `timeouts.tlsHandshake`.
+
 Access:
 
 - `spec.access.enabled` defaults to `false`.

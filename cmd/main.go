@@ -146,7 +146,8 @@ func main() {
 		}
 	}
 	if err := (&controller.CloudflareTunnelReconciler{
-		Base: newBase("cloudflaretunnel-controller"),
+		Base:      newBase("cloudflaretunnel-controller"),
+		APIReader: mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "cloudflaretunnel")
 		os.Exit(1)

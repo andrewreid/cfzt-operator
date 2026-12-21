@@ -3,11 +3,18 @@ package tunnelconfig
 import (
 	"strings"
 	"testing"
+	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
+)
+
+const (
+	testAppHostname   = "app.example.com"
+	testNewOriginHost = "new.svc"
 )
 
 func TestTunnelConfigBuilderDeterministic(t *testing.T) {
@@ -130,6 +137,282 @@ func TestTunnelConfigBuilderWildcardExactDuplicateConflicts(t *testing.T) {
 	})
 	if _, ok := err.(*HostnameConflictError); !ok {
 		t.Fatalf("error = %T %v, want HostnameConflictError", err, err)
+	}
+}
+
+func TestRuleMapsHTTPSOrigin(t *testing.T) {
+	caHash := strings.Repeat("a", 64)
+	desired := httpsOrigin()
+	rule, err := Rule(testAppHostname, desired, caHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := cloudflare.OriginRequest{
+		OriginServerName: "origin.example.com",
+		HTTPHostHeader:   "app.example.com:8443",
+		HTTP2Origin:      true,
+		ConnectTimeout:   5,
+		TLSTimeout:       7,
+		CAPool:           "/etc/cfzt/ca/" + caHash + ".pem",
+	}
+	if rule.Service != "https://[2001:db8::1]:8443" || rule.OriginRequest == nil || *rule.OriginRequest != want {
+		t.Fatalf("rule has service %q and request %+v, want IPv6 service and request %+v", rule.Service, rule.OriginRequest, want)
+	}
+
+	explicitVerify := true
+	desired.TLS.Verify = &explicitVerify
+	explicit, err := Rule(rule.Hostname, desired, caHash)
+	if err != nil || HashRule(explicit) != HashRule(rule) {
+		t.Fatalf("verification by default changed the rule hash: %+v, %v", explicit, err)
+	}
+	rotated, err := Rule(rule.Hostname, desired, strings.Repeat("b", 64))
+	if err != nil || HashRule(rotated) == HashRule(rule) {
+		t.Fatalf("CA rotation did not change the rule hash: %+v, %v", rotated, err)
+	}
+
+	desired.TLS.CABundleRef = nil
+	skipVerify := false
+	desired.TLS.Verify = &skipVerify
+	unverified, err := Rule(rule.Hostname, desired, "")
+	if err != nil || unverified.OriginRequest == nil || !unverified.OriginRequest.NoTLSVerify {
+		t.Fatalf("explicit verification opt-out did not set NoTLSVerify: %+v, %v", unverified, err)
+	}
+}
+
+func TestRuleRejectsMalformedInputs(t *testing.T) {
+	tests := []struct {
+		name   string
+		host   string
+		caHash string
+		change func(*cfztv1alpha1.OriginSpec) *cfztv1alpha1.OriginSpec
+	}{
+		{name: "empty hostname", host: ""},
+		{name: "catch-all hostname", host: "*"},
+		{name: "long DNS label", host: strings.Repeat("a", 64) + ".example.com"},
+		{name: "invalid hostname", host: "a.example.com/path"},
+		{name: "unresolved origin", host: testAppHostname, change: func(*cfztv1alpha1.OriginSpec) *cfztv1alpha1.OriginSpec {
+			return nil
+		}},
+		{name: "invalid origin scheme", host: testAppHostname, change: func(o *cfztv1alpha1.OriginSpec) *cfztv1alpha1.OriginSpec {
+			o.Protocol = "tcp"
+			return o
+		}},
+		{name: "origin userinfo and path", host: testAppHostname, change: func(o *cfztv1alpha1.OriginSpec) *cfztv1alpha1.OriginSpec {
+			o.Host = "127.0.0.1@localhost/path"
+			return o
+		}},
+		{name: "invalid origin port", host: testAppHostname, change: func(o *cfztv1alpha1.OriginSpec) *cfztv1alpha1.OriginSpec {
+			o.Port = 65536
+			return o
+		}},
+		{name: "malformed CA digest", host: testAppHostname, caHash: strings.Repeat("a", 58) + "/x.pem", change: withCA},
+		{name: "missing CA digest", host: testAppHostname, change: withCA},
+		{name: "digest without reference", host: testAppHostname, caHash: strings.Repeat("a", 64)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			desired := httpsOrigin()
+			desired.TLS.CABundleRef = nil
+			if tc.change != nil {
+				desired = tc.change(desired)
+			}
+			if _, err := Rule(tc.host, desired, tc.caHash); err == nil {
+				t.Fatal("Rule accepted malformed input")
+			}
+		})
+	}
+}
+
+func TestPlanKeepsAcceptedRouteDuringInvalidEditsAndCollisions(t *testing.T) {
+	owner := exposure("owner", "same.example.com", "old.svc", "uid-owner")
+	owner.Spec.Origin = httpsOrigin()
+	sibling := exposure("sibling", "sibling.example.com", "old.svc", "uid-sibling")
+	oldCA := strings.Repeat("a", 64)
+	oldHashes := map[types.UID]string{owner.UID: oldCA}
+	first, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, sibling}, nil, oldHashes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := []cfztv1alpha1.RouteStatus{record(first.Routes[0]), record(first.Routes[1])}
+	owner.Spec.Origin.Host = testNewOriginHost
+	sibling.Spec.Origin.Host = testNewOriginHost
+
+	invalidEdit, err := Plan([]cfztv1alpha1.CloudflareExposure{sibling, owner}, previous, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if invalidEdit.Routes[0].CAHash != oldCA || invalidEdit.Routes[0].Hash != previous[0].Hash ||
+		invalidEdit.Routes[1].Hash == previous[1].Hash || invalidEdit.Routes[1].LastAppliedOrigin.Host != testNewOriginHost {
+		t.Fatalf("plan did not preserve accepted HTTPS route and change healthy sibling: %+v", invalidEdit.Routes)
+	}
+
+	duplicate := exposure("duplicate", owner.Spec.Hostname, "other.svc", "uid-duplicate")
+	newcomer := exposure("newcomer", "unresolved.example.com", testNewOriginHost, "uid-newcomer")
+	pending := exposure("pending", "pending.example.com", testNewOriginHost, "uid-pending")
+	pending.Spec.Origin = httpsOrigin()
+	oldHashes[owner.UID] = strings.Repeat("b", 64)
+	collision, err := Plan([]cfztv1alpha1.CloudflareExposure{duplicate, newcomer, pending, owner, sibling}, previous, oldHashes, map[types.UID]bool{newcomer.UID: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertHostOrder(t, ingressHostnames(collision), []string{owner.Spec.Hostname, sibling.Spec.Hostname, ""})
+	assertRoutesAligned(t, collision)
+	if collision.Routes[0].ExposureUID != owner.UID || collision.Routes[0].CAHash != oldCA || collision.Routes[0].Hash != previous[0].Hash {
+		t.Fatalf("collision changed accepted route: %+v", collision.Routes[0])
+	}
+	if got := collision.Routes[0].LastAppliedOrigin.Host; got != "2001:db8::1" {
+		t.Fatalf("accepted origin host = %q", got)
+	}
+
+	repaired, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, sibling}, previous, oldHashes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repaired.Routes[0].Hash == previous[0].Hash || repaired.Routes[0].LastAppliedOrigin.Host != testNewOriginHost || repaired.Routes[0].CAHash != oldHashes[owner.UID] {
+		t.Fatalf("valid edit did not replace accepted route: %+v", repaired.Routes[0])
+	}
+}
+
+func TestPlanFallbackRequiresExactActiveIdentity(t *testing.T) {
+	owner := exposure("owner", testAppHostname, "old.svc", "uid-owner")
+	first, err := Plan([]cfztv1alpha1.CloudflareExposure{owner}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := []cfztv1alpha1.RouteStatus{record(first.Routes[0])}
+	now := metav1.Now()
+	tests := []struct {
+		name   string
+		change func(*cfztv1alpha1.CloudflareExposure)
+	}{
+		{"replacement UID", func(exposure *cfztv1alpha1.CloudflareExposure) { exposure.UID = "new-uid" }},
+		{"other namespace", func(exposure *cfztv1alpha1.CloudflareExposure) { exposure.Namespace = "other" }},
+		{"other name", func(exposure *cfztv1alpha1.CloudflareExposure) { exposure.Name = "other" }},
+		{"other hostname", func(exposure *cfztv1alpha1.CloudflareExposure) { exposure.Spec.Hostname = "new.example.com" }},
+		{"deleting exposure", func(exposure *cfztv1alpha1.CloudflareExposure) { exposure.DeletionTimestamp = &now }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			current := *owner.DeepCopy()
+			tc.change(&current)
+			result, err := Plan([]cfztv1alpha1.CloudflareExposure{current}, previous, nil, map[types.UID]bool{current.UID: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertHostOrder(t, ingressHostnames(result), []string{""})
+		})
+	}
+	deleted, err := Plan(nil, previous, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertHostOrder(t, ingressHostnames(deleted), []string{""})
+}
+
+func TestPlanGuardsBlockedHostsCoveredByAcceptedWildcards(t *testing.T) {
+	broad := exposure("broad", "*.example.com", "broad.svc", "uid-broad")
+	narrow := exposure("narrow", "*.team.example.com", "narrow.svc", "uid-narrow")
+	deep := exposure("deep", "app.team.example.com", "app.svc", "uid-app")
+	cold := exposure("cold", "cold.example.com", "cold.svc", "uid-cold")
+	duplicate := exposure("duplicate", cold.Spec.Hostname, "other.svc", "uid-duplicate")
+	uncovered := exposure("uncovered", "app.other.net", "uncovered.svc", "uid-uncovered")
+	result, err := Plan(
+		[]cfztv1alpha1.CloudflareExposure{duplicate, cold, uncovered, deep, narrow, broad}, nil, nil,
+		map[types.UID]bool{narrow.UID: true, uncovered.UID: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertHostOrder(t, ingressHostnames(result), []string{deep.Spec.Hostname, narrow.Spec.Hostname, cold.Spec.Hostname, broad.Spec.Hostname, ""})
+	for _, index := range []int{1, 2} {
+		guard := result.Config.Ingress[index]
+		if guard.Service != cloudflare.UnavailableService || guard.OriginRequest != nil {
+			t.Fatalf("guard = %+v, want HTTP 503", guard)
+		}
+	}
+	if len(result.Routes) != 2 || result.Routes[0].ExposureUID != deep.UID || result.Routes[1].ExposureUID != broad.UID {
+		t.Fatalf("blocked routes must not publish status: %+v", result.Routes)
+	}
+}
+
+func TestPlanReconstructsLegacyRouteFromMatchingRule(t *testing.T) {
+	owner := exposure("owner", testAppHostname, "old.svc", "uid-owner")
+	duplicate := exposure("duplicate", owner.Spec.Hostname, "other.svc", "uid-duplicate")
+	sibling := exposure("sibling", "sibling.example.com", testNewOriginHost, "uid-sibling")
+	first, err := Plan([]cfztv1alpha1.CloudflareExposure{owner}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := record(first.Routes[0])
+	legacy.LastAppliedOrigin = nil
+	result, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, duplicate, sibling}, []cfztv1alpha1.RouteStatus{legacy}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertHostOrder(t, ingressHostnames(result), []string{owner.Spec.Hostname, sibling.Spec.Hostname, ""})
+	if result.Routes[0].Hash != legacy.Hash || result.Routes[0].LastAppliedOrigin == nil || result.Routes[0].LastAppliedOrigin.Host != owner.Spec.Origin.Host {
+		t.Fatalf("legacy route was not reconstructed: %+v", result.Routes[0])
+	}
+}
+
+func TestPlanBlocksReplacementWithoutVerifiedSnapshot(t *testing.T) {
+	owner := exposure("owner", testAppHostname, "old.svc", "uid-owner")
+	sibling := exposure("sibling", "sibling.example.com", testNewOriginHost, "uid-sibling")
+	first, err := Plan([]cfztv1alpha1.CloudflareExposure{owner}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.Spec.Origin.Host = testNewOriginHost
+	for _, name := range []string{"legacy", "corrupt"} {
+		t.Run(name, func(t *testing.T) {
+			status := record(first.Routes[0])
+			if name == "legacy" {
+				status.LastAppliedOrigin = nil
+			} else {
+				status.LastAppliedOrigin.Host = "different.svc"
+			}
+			result, err := Plan([]cfztv1alpha1.CloudflareExposure{owner, sibling}, []cfztv1alpha1.RouteStatus{status}, nil, map[types.UID]bool{owner.UID: true})
+			if err == nil || result != nil {
+				t.Fatalf("unverified previous origin returned result %+v with error %v", result, err)
+			}
+		})
+	}
+}
+
+func httpsOrigin() *cfztv1alpha1.OriginSpec {
+	return &cfztv1alpha1.OriginSpec{
+		Protocol: "https",
+		Host:     "2001:db8::1",
+		Port:     8443,
+		TLS: &cfztv1alpha1.OriginTLS{
+			ServerName:  "origin.example.com",
+			CABundleRef: &cfztv1alpha1.CABundleRef{Name: "test-ca"},
+		},
+		HTTP: &cfztv1alpha1.OriginHTTP{
+			HostHeader: "app.example.com:8443",
+			HTTP2:      true,
+		},
+		Timeouts: &cfztv1alpha1.OriginTimeouts{
+			Connect:      &metav1.Duration{Duration: 5 * time.Second},
+			TLSHandshake: &metav1.Duration{Duration: 7 * time.Second},
+		},
+	}
+}
+
+func withCA(desired *cfztv1alpha1.OriginSpec) *cfztv1alpha1.OriginSpec {
+	desired.TLS.CABundleRef = &cfztv1alpha1.CABundleRef{Name: "test-ca"}
+	return desired
+}
+
+func record(route Route) cfztv1alpha1.RouteStatus {
+	return cfztv1alpha1.RouteStatus{
+		ExposureUid:       route.ExposureUID,
+		Namespace:         route.Namespace,
+		Name:              route.Name,
+		Hostname:          route.Hostname,
+		Hash:              route.Hash,
+		LastAppliedOrigin: route.LastAppliedOrigin.DeepCopy(),
+		CAHash:            route.CAHash,
 	}
 }
 

@@ -30,6 +30,10 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Origin CA references and immutable bundles mounted by cloudflared.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "delete"]
   # cloudflared Pod termination checks during tunnel finalization.
   - apiGroups: [""]
     resources: ["pods"]

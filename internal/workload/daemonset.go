@@ -1,6 +1,9 @@
 package workload
 
 import (
+	"maps"
+	"slices"
+
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -13,6 +16,10 @@ import (
 const (
 	// DefaultCloudflaredImage is pinned by the operator and must not be :latest.
 	DefaultCloudflaredImage = "cloudflare/cloudflared:2026.10.0"
+
+	CAMountPath  = "/etc/cfzt/ca"
+	CAVolumeName = "origin-ca"
+	CABundleKey  = "ca.pem"
 )
 
 // Labels returns stable labels for tunnel-owned Kubernetes workload resources.
@@ -114,6 +121,34 @@ func ApplyDaemonSet(ds *appsv1.DaemonSet, tunnel *cfztv1alpha1.CloudflareTunnel,
 			},
 		},
 	}
+}
+
+// ApplyCAProjections mounts the selected, immutable ConfigMaps under their
+// content digests. Its input maps each digest to the source ConfigMap name.
+func ApplyCAProjections(ds *appsv1.DaemonSet, sources map[string]string) {
+	if len(sources) == 0 {
+		return
+	}
+	projections := make([]corev1.VolumeProjection, 0, len(sources))
+	for _, digest := range slices.Sorted(maps.Keys(sources)) {
+		projections = append(projections, corev1.VolumeProjection{
+			ConfigMap: &corev1.ConfigMapProjection{
+				Name:  sources[digest],
+				Items: []corev1.KeyToPath{{Key: CABundleKey, Path: digest + ".pem"}},
+			},
+		})
+	}
+	mode := int32(0o444)
+	spec := &ds.Spec.Template.Spec
+	spec.Volumes = append(spec.Volumes, corev1.Volume{
+		Name:      CAVolumeName,
+		Projected: &corev1.ProjectedVolumeSource{Sources: projections, DefaultMode: &mode},
+	})
+	spec.Containers[0].VolumeMounts = append(spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+		Name:      CAVolumeName,
+		MountPath: CAMountPath,
+		ReadOnly:  true,
+	})
 }
 
 func dnsPolicy(hostNetwork bool) corev1.DNSPolicy {

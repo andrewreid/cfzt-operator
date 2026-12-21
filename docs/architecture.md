@@ -18,19 +18,15 @@ Every decision below follows from these constraints.
 
 `CloudflareTunnel`, `CloudflareExposure`, `CloudflareAccessPolicy`, and `CloudflareTunnelRoute` are reconciled by separate controllers. The key asymmetry: **only the Tunnel controller assembles the full tunnel-config document.** The coordinator executes its validated writes.
 
-Exposure controllers validate, ensure Access applications and DNS records, then enqueue the owning Tunnel. The AccessPolicy controller manages reusable Cloudflare Access policies referenced by Exposure app policy bindings. The Tunnel controller lists all referencing Exposures, computes the full ingress document, and PUTs it in a single call. This is safe because:
+The Exposure controller validates origins and manages DNS and Access applications. The AccessPolicy controller manages reusable policies. The Tunnel controller combines current Exposures with the accepted snapshots in Tunnel status. Leader election (D12) and one concurrent reconcile (D19) serialize writes per cluster. The coordinator checks site and tunnel ownership before replacing the complete document.
 
-- D11: the doc is computed entirely from Kubernetes state on every reconcile
-- D12: leader election means one operator process per cluster
-- D19: `MaxConcurrentReconciles=1` on the Tunnel controller
-
-No etag, no locking, no optimistic concurrency — last-write-wins is safe under those three invariants.
+The [publication contract](https-origins.md) describes rollout and retry ordering. A pending hash survives a lost response or status conflict. The controller clears it together with the accepted hash and per-route snapshots. A connector rollout must complete before a configuration can reference new CA paths.
 
 The Exposure controller **must never** call the tunnel-configurations endpoint.
 
 ## Cross-controller watches (D20)
 
-Tunnel controller watches `CloudflareExposure` (cluster-wide, maps to owning Tunnel) so any Exposure change triggers a Tunnel reconcile and a tunnel-config PUT. It also watches `CloudflareTunnelRoute` so Tunnel deletion blocking is recalculated when routes change.
+The Tunnel controller watches Exposure spec and lifecycle changes, and TunnelRoute changes that affect deletion. Both the Exposure and Tunnel controllers watch ConfigMaps via a namespaced CA reference index. The Tunnel controller also watches its immutable copies and DaemonSet.
 
 Exposure controller watches `CloudflareTunnel` (maps to all Exposures referencing that Tunnel) so Tunnel status writes (route hashes) propagate back to Exposure `Ready` gating.
 
@@ -49,13 +45,13 @@ Exposure lookups are indexed by `spec.tunnelRef.name`, `spec.hostname`, `spec.ac
 | Access policy | Durable site and UID binding, plus `CloudflareAccessPolicy.status.policyId` |
 | DNS record | `comment` field: `managed-by=cfzt-operator source-uid=<exposure-uid>` |
 | Tunnel route | Tunnel bound to the site, route ID and live ownership comment `managed-by=cfzt source-uid=<route-uid>` |
-| Ingress rules | Not tagged — entire doc overwritten from K8s state each reconcile |
+| Ingress rules | Tunnel status records the accepted rule hash, origin snapshot and CA digest for each Exposure identity |
 
 **Mutation rule:** before updating or deleting an Access app, DNS record, or tunnel route, the operator verifies the resource's `source-uid` matches a current local CR. Mismatch → `Ready=False, Reason=ForeignResource` or route-specific `ForeignRoute`, no write.
 
 **Failover exception (D26):** for an Exposure with `spec.failover`, the shared Access application set and DNS CNAME carry the **failover-group ID** as their `source-uid` instead of the per-CR uid (`ownership.FromFailoverGroup`), so either cluster recognizes them as owned. `MatchesComment`/`MatchesTags` accept either a per-CR uid (non-failover) or a group ID (failover). See [DR failover](#dr-failover-d26).
 
-**Hostname conflict:** a resource exists for a hostname and its `source-uid` does not match → `Ready=False, Reason=HostnameConflict`. Do not touch. Requeue after 30 seconds. Two Exposures claiming the same hostname → builder detects the collision at compile time and marks both `HostnameConflict`.
+**Hostname conflict:** a resource exists for a hostname and its `source-uid` does not match → `Ready=False, Reason=HostnameConflict`. Do not touch. Requeue after 30 seconds. Both Exposures claiming a hostname report a conflict. The planner can retain an existing accepted rule for the same claimant while allowing unrelated updates.
 
 **Tunnel imports** require an exact coordinator binding. Patching local status alone is insufficient.
 
@@ -216,9 +212,9 @@ The tunnel-config doc is the `cfd_tunnel/{id}/configurations` resource in the Cl
 
 The operator owns the entire doc. Pre-existing rules in the doc are overwritten on first reconcile. Individual rules are not tagged — the doc is derived entirely from Kubernetes state.
 
-Ingress rules are sorted by hostname (lexicographic) for determinism. The 404 catch-all is always last.
+More specific hostnames precede less specific ones. At equal depth, concrete hosts precede wildcards. Hostname and resource identity break ties. The 404 catch-all is always last.
 
-`CloudflareTunnel.status.ingressDocHash` stores the desired document hash from the last successful write. If the recomputed hash is unchanged, the Tunnel controller skips the Cloudflare configuration update.
+The Tunnel controller records `status.pendingIngressDocHash` before sending a replacement. A successful write commits `ingressDocHash` and the per-UID route snapshots and clears the pending marker. Reconciliation replays the current plan after an uncertain write, even when the desired hash has returned to the previous value. [HTTPS origins and shared publishing](https-origins.md) describes the recovery and trust rollout sequence.
 
 ## cloudflared DaemonSet
 
@@ -253,7 +249,7 @@ The cloudflared image is pinned to a specific version as a Go constant in `inter
 | D17 | Helm chart under `charts/cfzt-operator/`. CRDs in `crds/` (install-only). Leader election is always enabled. |
 | D18 | CI in GitHub Actions: lint, test, generated-drift gate on PR; release workflow gates and publishes the image + chart. |
 | D19 | `MaxConcurrentReconciles=1` on all controllers. |
-| D20 | Cross-controller watches: Tunnel watches Exposure and TunnelRoute, Exposure watches Tunnel and AccessPolicy, AccessPolicy watches Exposure, and TunnelRoute watches Tunnel. |
+| D20 | Cross-controller watches: Tunnel and Exposure watch referenced CA ConfigMaps. Tunnel watches owned replicas, Exposure and TunnelRoute. Exposure watches Tunnel and AccessPolicy, AccessPolicy watches Exposure, and TunnelRoute watches Tunnel. |
 | D21 | All owning CRDs use `cfzt.reid.ee/finalizer`. See [Finalizers](#finalizers) for recovery of pending creations. |
 | D22 | Minimum Kubernetes 1.27 (stable CEL CRD validation). |
 | D23 | Helm CRDs are install-only. ArgoCD/Flux users: document in NOTES.txt. |

@@ -52,7 +52,7 @@ These are resolved. Treat them as binding constraints, not options.
 | D8 | Conditions on every CRD are **`Ready` and `Progressing` only**. Detail goes in `Reason`/`Message`. No granular `*Ready` condition set. |
 | D9 | **Superseded by D26.** Previously: **Multi-cluster is out of scope.** No cluster-name flag. Accidental-collision safety is provided per-resource as follows: **Access applications and DNS records** are tagged with the source CR's UID (`managed-by=cfzt-operator source-uid=<uid>`) — operator refuses to mutate any tagged resource whose UID does not match a current local CR. **Cloudflare Tunnels** are named `<spec.tunnelName>-cfzt-<hash8(metadata.uid)>` and tracked by tunnel ID in `CloudflareTunnel.status.tunnelId`. If `status.tunnelId` is missing, the operator may recover a tunnel with the exact generated name; legacy unsuffixed name matches still produce `Reason=ForeignTunnel` and require manual status repair or cleanup. The SDK (`cloudflare-go/v4` v4.6.0) does not surface a tunnel `comment` field, so tunnel ownership relies on the generated name plus local ID record rather than a CF-side tag. **Ingress rules inside the tunnel-config doc are NOT individually tagged** — see D11. |
 | D10 | Origin is **always explicit** on `CloudflareExposure.spec.origin` in MVP. There is no `defaultGatewayOrigin` field on `CloudflareTunnel`. Origin host may point at anything reachable from the cloudflared pods (in-cluster Service DNS, LAN hostname, public IP). Auto-derivation from HTTPRoute parentRefs is deferred. |
-| D11 | The tunnel-config doc is **single-writer per tunnel**. Exposure controllers do not call the configurations endpoint directly — they enqueue the owning tunnel, and the tunnel reconciler computes and writes the **full** ingress doc from all referencing Exposures. The doc is fully derived from K8s state every reconcile; the operator never adopts pre-existing rules and does not tag individual rules. **Last-write-wins.** Combined with D12 this is safe. |
+| D11 | The Tunnel controller is the single writer for each complete ingress document. It derives rules from the current Exposures and verified last-applied snapshots in Tunnel status, and submits them via the coordinator. It never adopts rules from Cloudflare. See [publication and recovery](docs/https-origins.md). |
 | D12 | **Leader election is required ON.** Together with D11 this guarantees one writer per tunnel-config doc per cluster. |
 | D13 | Controllers use `internal/cloudflare` for typed coordinator calls. The Worker alone holds management credentials. The direct SDK supports independent live-test inspection. |
 | D14 | Distribution: **Helm chart published as an OCI artifact to GHCR** (D17 for chart shape). Container image also on GHCR. Module path: `github.com/andrewreid/cfzt-operator`. |
@@ -333,8 +333,8 @@ Kubebuilder markers (non-exhaustive):
 3. Store the Cloudflare tunnel ID in `status.tunnelId`.
 4. Retrieve the tunnel token (D4) through the coordinator and create/update the token Secret. Record its name in `status.tokenSecretRef`.
 5. Create or update the cloudflared DaemonSet (D7) in `spec.cloudflared.namespace`. Stamp a token-checksum annotation on the pod template so token rotations roll the workload.
-6. List all `CloudflareExposure` resources referencing this tunnel; compute desired ingress doc; PUT it.
-7. Write per-Exposure route hashes into Tunnel `status.routes[]` keyed by Exposure UID.
+6. Validate each referencing Exposure, plan the complete document and stage immutable CA copies. Wait for the connector rollout before publishing new CA paths. Persist the pending hash before any PUT.
+7. Record the accepted document hash and per-Exposure snapshots in Tunnel `status.routes[]` in the same status update that clears the pending hash. Retire obsolete CA copies once their mounts are gone.
 8. Set `Ready=True` once tunnel exists, token Secret exists, DaemonSet has at least one ready pod, and the latest ingress write succeeded.
 
 ### CloudflareExposure (namespaced)
@@ -449,12 +449,14 @@ Kubebuilder markers:
    - Before any create/update/delete, list the relevant remote Access apps without `Exact=true`, canonicalize every remote and desired target, and validate every desired target for foreign ownership. If any target conflicts, surface `HostnameConflict` before mutating so a partially-created app set is not left behind.
    - Delete owned Access applications that are no longer desired by discovering owned live apps under `spec.hostname`, not only by trusting status-tracked IDs. For failover Primary cleanup, also discover group-owned apps under `spec.hostname` because a newly-promoted site may not have the former Primary's `status.cloudflare.accessApplications[]` entries. Never delete or mutate foreign-tagged apps.
 4. Ensure the proxied DNS CNAME exists for `spec.hostname` → `<tunnelId>.cfargotunnel.com` when the tunnel has `dns.manage: true`.
-5. Enqueue the referenced `CloudflareTunnel` so the tunnel reconciler updates the ingress doc (D11).
+5. The Tunnel controller watches the Exposure independently and publishes the shared ingress document (D11).
 6. Read back the route placement from the tunnel's `status.routes[]` and record `publicHostnameRouteHash` in this Exposure's status.
 7. Set `Ready=True` once Access (if enabled), DNS (if managed), and the published route are all in their desired state. For failover Exposures, this applies to the Primary path; a Standby reports `Ready=True, Reason=Standby` when the live lease names another site and this site's own tunnel/connector is warm enough to take over, without requiring local Access app status entries.
 8. On deletion, run a finalizer (`cfzt.reid.ee/finalizer`) that removes DNS record + every owned Access app, then enqueues the tunnel for ingress-doc update.
 
 `access.enabled: false` skips Access application creation and removes owned live Access apps under the hostname if Access is disabled after previously being enabled; the hostname is reachable without auth.
+
+For HTTPS, advanced origin options or an existing route change, require the desired route hash in Tunnel status before steps 3 and 4. A pending ingress write blocks new promotions and public mutations. A valid primary waiting for publication may renew a live lease without acquiring a new one. A warm standby requires its accepted route.
 
 For failover, obtain a live role decision before performing shared Access and DNS operations. See [DR failover](#dr-failover).
 
@@ -579,9 +581,9 @@ CRD fields are validated by `+kubebuilder:validation:*` markers and `x-kubernete
 
 - `spec.hostname`: required, pattern matching RFC 1123 subdomain (`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$`).
 - `spec.tunnelRef.name`: required, minLength 1.
-- `spec.origin`: required in MVP (CEL rule asserts presence; Slice 3 relaxes when `sourceRef` is set).
+- `spec.origin` is required unless a Service source provides defaults.
 - `spec.origin.protocol`: enum `http|https`.
-- `spec.origin.host`: required when `spec.origin` present, minLength 1.
+- `spec.origin.host` is a DNS name or IP address after Service defaulting.
 - `spec.origin.port`: int, 1–65535.
 - `spec.access.enabled`: bool, default `false`.
 - `spec.access.policyRef`: removed in D27. If retained temporarily in the schema for migration messaging, any presence is rejected with `access.policyRef was removed in v1alpha1; use access.applications[]`.
@@ -648,9 +650,11 @@ CloudflareExposure controller
 
 CloudflareTunnel controller
   lists all CloudflareExposures with spec.tunnelRef.name == this tunnel's name,
-  computes the desired ingress[] array (deterministic ordering by hostname),
-  PUTs the new doc (last-write-wins; safe due to D11+D12+D19),
-  writes per-Exposure route hashes back to its own status.routes[].
+  plans validated rules and same-identity fallback snapshots in specificity order,
+  stages immutable trust bundles and checks the connector rollout,
+  records the pending document hash before submitting a changed document,
+  records accepted rules and hashes together after success,
+  retires superseded CA projections and their owned ConfigMaps.
 ```
 
 The Exposure controller MUST NOT call the tunnel-configurations endpoint. The Tunnel controller MUST NOT directly modify Exposure CRs (writes its own status only; Exposure reconciles re-read via D20 watch).
@@ -692,7 +696,7 @@ The operator is conservative. It only mutates Cloudflare resources whose ownersh
 
 **Mutation rule.** Before update or delete of an Access app, DNS record, or TunnelRoute, the operator MUST verify the resource's `source-uid` matches a current local CR of the expected kind or the authorized failover group for shared DNS and Access. Group mutations also require the current ownership generation. Mismatch or missing tag → `Ready=False, Reason=ForeignResource` or route-specific `ForeignRoute`, no destructive action. Tunnels and Access policies follow the ID-based rules above instead.
 
-**Hostname / Access target conflict rule.** If a DNS record already exists for the hostname, or an Access app already exists for any desired `self_hosted_domains` target, and its `source-uid` does not match the reconciling Exposure → `Ready=False, Reason=HostnameConflict`. Do not touch the conflicting resource. Requeue after 30 seconds. For Access apps, the controller performs one remote list pass, canonicalizes all desired and relevant remote targets, validates the full desired set for foreign ownership, and only then mutates. Exact listing/filtering strategy is frozen by the D27 verification spike; default to list-all/list-broad and client-side filtering rather than `List(domain, Exact=true)` if that exact filter cannot see path apps. `<host>` and `<host>/*` are the same canonical target, while `<host>/alerts-*` and `<host>/v1/health` are separate targets. (Ingress-rule conflicts inside the doc are resolved at build time: builder errors if two Exposures claim the same hostname, surfacing on both as `HostnameConflict`.)
+**Hostname / Access target conflict rule.** If a DNS record already exists for the hostname, or an Access app already exists for any desired `self_hosted_domains` target, and its `source-uid` does not match the reconciling Exposure → `Ready=False, Reason=HostnameConflict`. Do not touch the conflicting resource. Requeue after 30 seconds. For Access apps, the controller performs one remote list pass, canonicalizes all desired and relevant remote targets, validates the full desired set for foreign ownership, and only then mutates. Exact listing/filtering strategy is frozen by the D27 verification spike; default to list-all/list-broad and client-side filtering rather than `List(domain, Exact=true)` if that exact filter cannot see path apps. `<host>` and `<host>/*` are the same canonical target, while `<host>/alerts-*` and `<host>/v1/health` are separate targets. (For an ingress conflict the planner retains only the matching, previously accepted rule and allows unrelated changes to proceed, surfacing on both as `HostnameConflict`.)
 
 **Tunnel deletion rule.** A `CloudflareTunnel` with ≥1 referencing `CloudflareExposure` cannot complete deletion. The tunnel finalizer holds, sets `Ready=False, Reason=BlockedByExposures`. A `CloudflareTunnel` with ≥1 referencing `CloudflareTunnelRoute` (Slice 5, D25) is similarly blocked with `Ready=False, Reason=BlockedByRoutes`. Both blocks must clear before deletion completes.
 
@@ -757,6 +761,7 @@ DR failover requires managed DNS for public CNAME routing.
 | `""` | `secrets` | `get,list,watch` | cluster (read credentials Secrets + own token Secrets) |
 | `""` | `secrets` | `create,update,patch,delete` | cluster — **operator contract**: only writes Secrets whose name matches `<CloudflareTunnel.metadata.name>-token` in `cloudflared.namespace`. Audit trail via Events. (K8s RBAC cannot pattern-match `resourceNames` so contract is enforced in code, not RBAC.) |
 | `apps` | `daemonsets` | `get,list,watch,create,update,patch,delete` | cluster — operator contract: only writes DaemonSets named `cloudflared-<CloudflareTunnel.metadata.name>` in `cloudflared.namespace`. |
+| `""` | `configmaps` | `get,list,watch,create,delete` | Watch source bundles and manage immutable replicas owned by the Tunnel in its connector namespace. |
 | `""` | `services` | `get,list,watch` | cluster (Slice 3) |
 | `gateway.networking.k8s.io` | `httproutes` | `get,list,watch` | cluster (Slice 3, conditional on CRD presence) |
 | `coordination.k8s.io` | `leases` | `get,list,watch,create,update,patch,delete` | namespaced (leader election in operator namespace) |
@@ -775,7 +780,7 @@ When `CloudflareTunnel.spec.dns.manage: true` (default), operator creates a prox
 
 ## Origin resolution
 
-MVP: `spec.origin` is always explicit and used verbatim:
+The dial target is built after Service defaulting. Use a bare IPv6 address in the API. The builder adds brackets for the URI.
 
 ```text
 <protocol>://<host>:<port>
@@ -783,7 +788,9 @@ MVP: `spec.origin` is always explicit and used verbatim:
 
 Origin host may be in-cluster (`<service>.<namespace>.svc.cluster.local`), LAN (D16), or public IP — anything reachable from cloudflared pods.
 
-Slice 3, when `spec.sourceRef` is set:
+For HTTPS, certificate verification defaults to enabled. `origin.tls.serverName` configures SNI and certificate identity. The optional `origin.tls.caBundleRef` selects an additional PEM trust bundle from the Exposure namespace. Only a content-addressed local file path is sent to Cloudflare. `origin.http.hostHeader` controls the HTTP authority independently, and `origin.http.http2` requires TLS. Both timeouts accept whole seconds from 1 to 3600. See the [origin contract](docs/https-origins.md) for validation, rotation and recovery.
+
+When `spec.sourceRef` is set, preserve these options while filling omitted values.
 
 - For `Service` sources, missing `origin.host` defaults to `<service>.<namespace>.svc.cluster.local`. Missing `origin.port` defaults to the source Service's single port (error if zero or multiple ports).
 - For `HTTPRoute` sources, missing `spec.hostname` defaults to the HTTPRoute's single `spec.hostnames` entry (error if zero or multiple). Origin is not auto-derived from parentRefs in MVP — `spec.origin` remains required for HTTPRoute sources.

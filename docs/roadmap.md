@@ -1,6 +1,6 @@
 # cfzt-operator roadmap
 
-The coordinator is the first milestone. Health-aware promotion, origin enhancements, readiness gates, Gateway expansion and planned switchover remain future work.
+The coordinator and [HTTPS origin publishing](https-origins.md) are implemented. Stage 1 still needs namespace and destination authorization, periodic remote drift checks and an end-to-end rollout with connected cloudflared pods. The [test guide](testing.md) separates Cloudflare configuration readback from connector TLS and Kubernetes rollout tests.
 
 ## Architecture decision
 

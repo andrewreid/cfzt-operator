@@ -4,23 +4,31 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
+	"github.com/andrewreid/cfzt-operator/internal/origin"
 )
 
 const CatchAllService = "http_status:404"
 
 type Route struct {
-	ExposureUID types.UID
-	Namespace   string
-	Name        string
-	Hostname    string
-	Hash        string
+	ExposureUID       types.UID
+	Namespace         string
+	Name              string
+	Hostname          string
+	Hash              string
+	LastAppliedOrigin *cfztv1alpha1.OriginSpec
+	CAHash            string
 }
 
 type Result struct {
@@ -36,17 +44,13 @@ func (e *HostnameConflictError) Error() string {
 	return fmt.Sprintf("hostname conflict: %v", e.Hostnames)
 }
 
+// Build builds the document without previous status or resolved CA bundles.
+// It reports invalid or conflicting routes instead of producing a partial plan.
 func Build(exposures []cfztv1alpha1.CloudflareExposure) (*Result, error) {
-	byHost := make(map[string][]cfztv1alpha1.CloudflareExposure)
-	for _, exposure := range exposures {
-		if exposure.Spec.Hostname == "" {
-			continue
-		}
-		byHost[exposure.Spec.Hostname] = append(byHost[exposure.Spec.Hostname], exposure)
-	}
+	ordered, counts := orderedExposures(exposures)
 	var conflicts []string
-	for hostname, matches := range byHost {
-		if len(matches) > 1 {
+	for hostname, count := range counts {
+		if count > 1 {
 			conflicts = append(conflicts, hostname)
 		}
 	}
@@ -55,78 +59,262 @@ func Build(exposures []cfztv1alpha1.CloudflareExposure) (*Result, error) {
 		return nil, &HostnameConflictError{Hostnames: conflicts}
 	}
 
-	// cloudflared ingress is first-match top-down, so rules must be emitted
-	// most-specific-first. A lexicographic sort is wrong: '*' (0x2A) sorts before
-	// letters, so '*.example.com' would shadow 'foo.example.com'. Order by, in
-	// turn: (a) more labels first; (b) for equal label count, concrete before
-	// wildcard; (c) the existing deterministic tie-breakers hostname, namespace,
-	// name. The catch-all http_status:404 is appended last, unconditionally.
-	ordered := append([]cfztv1alpha1.CloudflareExposure(nil), exposures...)
-	sort.Slice(ordered, func(i, j int) bool {
-		hi, hj := ordered[i].Spec.Hostname, ordered[j].Spec.Hostname
-		if li, lj := labelCount(hi), labelCount(hj); li != lj {
-			return li > lj
-		}
-		if wi, wj := isWildcardHostname(hi), isWildcardHostname(hj); wi != wj {
-			return !wi
-		}
-		if hi != hj {
-			return hi < hj
-		}
-		if ordered[i].Namespace != ordered[j].Namespace {
-			return ordered[i].Namespace < ordered[j].Namespace
-		}
-		return ordered[i].Name < ordered[j].Name
-	})
-
 	result := &Result{}
 	for _, exposure := range ordered {
-		if exposure.Spec.Hostname == "" || exposure.Spec.Origin == nil {
-			continue
+		rule, err := Rule(exposure.Spec.Hostname, exposure.Spec.Origin, "")
+		if err != nil {
+			return nil, fmt.Errorf("exposure %s/%s: %w", exposure.Namespace, exposure.Name, err)
 		}
-		service := fmt.Sprintf("%s://%s:%d", exposure.Spec.Origin.Protocol, exposure.Spec.Origin.Host, exposure.Spec.Origin.Port)
-		rule := cloudflare.IngressRule{Hostname: exposure.Spec.Hostname, Service: service}
-		result.Config.Ingress = append(result.Config.Ingress, rule)
-		hash := HashRule(rule)
-		result.Routes = append(result.Routes, Route{
-			ExposureUID: exposure.UID,
-			Namespace:   exposure.Namespace,
-			Name:        exposure.Name,
-			Hostname:    exposure.Spec.Hostname,
-			Hash:        hash,
-		})
+		result.add(exposure, rule, exposure.Spec.Origin, "")
 	}
 	result.Config.Ingress = append(result.Config.Ingress, cloudflare.IngressRule{Service: CatchAllService})
 	return result, nil
 }
 
-// isWildcardHostname reports whether hostname carries a single leading wildcard
-// label ('*.'), matching the CRD validation grammar.
-func isWildcardHostname(hostname string) bool {
-	return strings.HasPrefix(hostname, "*.")
+// Plan keeps serving previously accepted routes when a current exposure cannot
+// be published, while allowing unrelated routes to change. A previous route
+// can only be replayed for the same exposure and public hostname.
+func Plan(exposures []cfztv1alpha1.CloudflareExposure, previous []cfztv1alpha1.RouteStatus, hashes map[types.UID]string, invalid map[types.UID]bool) (*Result, error) {
+	type identity struct {
+		uid                       types.UID
+		namespace, name, hostname string
+	}
+	prior := make(map[identity][]cfztv1alpha1.RouteStatus, len(previous))
+	for _, route := range previous {
+		if route.ExposureUid == "" {
+			continue
+		}
+		key := identity{route.ExposureUid, route.Namespace, route.Name, route.Hostname}
+		prior[key] = append(prior[key], route)
+	}
+
+	ordered, counts := orderedExposures(exposures)
+	replayed := make(map[string]identity)
+	blocked := make(map[string]struct{})
+	result := &Result{}
+	for _, exposure := range ordered {
+		hostname := exposure.Spec.Hostname
+		caHash := hashes[exposure.UID]
+		rule, err := Rule(hostname, exposure.Spec.Origin, caHash)
+		if err == nil && counts[hostname] == 1 && !invalid[exposure.UID] {
+			result.add(exposure, rule, exposure.Spec.Origin, caHash)
+			continue
+		}
+
+		key := identity{exposure.UID, exposure.Namespace, exposure.Name, hostname}
+		matches := prior[key]
+		if len(matches) == 0 {
+			blocked[hostname] = struct{}{}
+			continue
+		}
+		if owner, exists := replayed[hostname]; exists {
+			if owner != key {
+				return nil, fmt.Errorf("multiple accepted routes for hostname %q", hostname)
+			}
+			continue
+		}
+		if len(matches) != 1 {
+			return nil, fmt.Errorf("multiple accepted routes for %s/%s at %q", exposure.Namespace, exposure.Name, hostname)
+		}
+		old := matches[0]
+		acceptedOrigin := old.LastAppliedOrigin
+		if acceptedOrigin != nil {
+			rule, err = Rule(hostname, acceptedOrigin, old.CAHash)
+		} else if old.CAHash == caHash {
+			// A legacy route can be recreated when its current origin still
+			// produces the exact hash recorded by the last successful write.
+			acceptedOrigin = exposure.Spec.Origin
+		}
+		if acceptedOrigin == nil || err != nil || HashRule(rule) != old.Hash {
+			// A full document replacement would drop or change a serving route
+			// when its previous origin is missing or cannot be verified.
+			return nil, fmt.Errorf("cannot reconstruct the accepted route for %s/%s at %q", exposure.Namespace, exposure.Name, hostname)
+		}
+		replayed[hostname] = key
+		result.add(exposure, rule, acceptedOrigin, old.CAHash)
+	}
+	result.guardBlockedHostnames(blocked)
+	result.Config.Ingress = append(result.Config.Ingress, cloudflare.IngressRule{Service: CatchAllService})
+	return result, nil
 }
 
-// labelCount returns the number of dot-separated labels in hostname, counting a
-// leading wildcard label. An empty hostname has zero labels.
-func labelCount(hostname string) int {
-	if hostname == "" {
-		return 0
+func (r *Result) add(exposure cfztv1alpha1.CloudflareExposure, rule cloudflare.IngressRule, acceptedOrigin *cfztv1alpha1.OriginSpec, caHash string) {
+	r.Config.Ingress = append(r.Config.Ingress, rule)
+	r.Routes = append(r.Routes, Route{
+		ExposureUID:       exposure.UID,
+		Namespace:         exposure.Namespace,
+		Name:              exposure.Name,
+		Hostname:          rule.Hostname,
+		Hash:              HashRule(rule),
+		LastAppliedOrigin: acceptedOrigin.DeepCopy(),
+		CAHash:            caHash,
+	})
+}
+
+func (r *Result) guardBlockedHostnames(blocked map[string]struct{}) {
+	if len(blocked) == 0 {
+		return
 	}
-	return strings.Count(hostname, ".") + 1
+	accepted := make(map[string]struct{}, len(r.Routes))
+	for _, route := range r.Routes {
+		accepted[route.Hostname] = struct{}{}
+	}
+	for hostname := range blocked {
+		if _, exists := accepted[hostname]; exists || !validPublicHostname(hostname) {
+			continue
+		}
+		// Cloudflared matches wildcard rules by suffix across any number of
+		// labels. Guard both concrete hosts and narrower wildcards that would
+		// otherwise reach an accepted wildcard's origin.
+		for suffix := strings.TrimPrefix(hostname, "*."); ; {
+			_, parent, found := strings.Cut(suffix, ".")
+			if !found {
+				break
+			}
+			if _, exists := accepted["*."+parent]; exists {
+				r.Config.Ingress = append(r.Config.Ingress, cloudflare.IngressRule{
+					Hostname: hostname,
+					Service:  cloudflare.UnavailableService,
+				})
+				break
+			}
+			suffix = parent
+		}
+	}
+	slices.SortFunc(r.Config.Ingress, func(left, right cloudflare.IngressRule) int {
+		return compareHostnames(left.Hostname, right.Hostname)
+	})
+}
+
+func orderedExposures(exposures []cfztv1alpha1.CloudflareExposure) ([]cfztv1alpha1.CloudflareExposure, map[string]int) {
+	ordered := make([]cfztv1alpha1.CloudflareExposure, 0, len(exposures))
+	counts := make(map[string]int, len(exposures))
+	for _, exposure := range exposures {
+		if exposure.Spec.Hostname == "" || !exposure.DeletionTimestamp.IsZero() {
+			continue
+		}
+		ordered = append(ordered, exposure)
+		counts[exposure.Spec.Hostname]++
+	}
+
+	sort.Slice(ordered, func(i, j int) bool {
+		left, right := ordered[i], ordered[j]
+		if order := compareHostnames(left.Spec.Hostname, right.Spec.Hostname); order != 0 {
+			return order < 0
+		}
+		if left.Namespace != right.Namespace {
+			return left.Namespace < right.Namespace
+		}
+		if left.Name != right.Name {
+			return left.Name < right.Name
+		}
+		return left.UID < right.UID
+	})
+	return ordered, counts
+}
+
+// Cloudflared uses the first matching rule. Sort by label count and then put
+// concrete hosts before wildcard hosts of the same depth.
+func compareHostnames(left, right string) int {
+	if li, ri := strings.Count(left, "."), strings.Count(right, "."); li != ri {
+		return ri - li
+	}
+	if lw, rw := strings.HasPrefix(left, "*."), strings.HasPrefix(right, "*."); lw != rw {
+		if lw {
+			return 1
+		}
+		return -1
+	}
+	return strings.Compare(left, right)
+}
+
+func validPublicHostname(hostname string) bool {
+	dnsName := strings.TrimPrefix(hostname, "*.")
+	if len(hostname) > validation.DNS1123SubdomainMaxLength || !strings.Contains(dnsName, ".") {
+		return false
+	}
+	for label := range strings.SplitSeq(dnsName, ".") {
+		if len(validation.IsDNS1123Label(label)) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Rule translates a validated origin and its optional CA digest into ingress.
+func Rule(hostname string, o *cfztv1alpha1.OriginSpec, caHash string) (cloudflare.IngressRule, error) {
+	if !validPublicHostname(hostname) {
+		return cloudflare.IngressRule{}, fmt.Errorf("invalid public hostname %q", hostname)
+	}
+	if err := origin.Validate(o); err != nil {
+		return cloudflare.IngressRule{}, err
+	}
+
+	request := cloudflare.OriginRequest{}
+	if tls := o.TLS; tls != nil {
+		request.OriginServerName = tls.ServerName
+		request.NoTLSVerify = tls.Verify != nil && !*tls.Verify
+		if tls.CABundleRef != nil {
+			if !validCAHash(caHash) {
+				return cloudflare.IngressRule{}, fmt.Errorf("origin TLS requires a resolved CA bundle digest")
+			}
+			request.CAPool = "/etc/cfzt/ca/" + caHash + ".pem"
+		}
+	}
+	if caHash != "" && request.CAPool == "" {
+		return cloudflare.IngressRule{}, fmt.Errorf("origin CA bundle digest requires a TLS CA bundle reference")
+	}
+	if http := o.HTTP; http != nil {
+		request.HTTPHostHeader = http.HostHeader
+		request.HTTP2Origin = http.HTTP2
+	}
+	if timeouts := o.Timeouts; timeouts != nil {
+		if timeouts.Connect != nil {
+			request.ConnectTimeout = int64(timeouts.Connect.Duration / time.Second)
+		}
+		if timeouts.TLSHandshake != nil {
+			request.TLSTimeout = int64(timeouts.TLSHandshake.Duration / time.Second)
+		}
+	}
+
+	rule := cloudflare.IngressRule{
+		Hostname: hostname,
+		Service:  o.Protocol + "://" + net.JoinHostPort(o.Host, strconv.Itoa(int(o.Port))),
+	}
+	if request != (cloudflare.OriginRequest{}) {
+		rule.OriginRequest = &request
+	}
+	return rule, nil
+}
+
+func validCAHash(hash string) bool {
+	if len(hash) != sha256.Size*2 {
+		return false
+	}
+	for _, digit := range hash {
+		if !strings.ContainsRune("0123456789abcdef", digit) {
+			return false
+		}
+	}
+	return true
 }
 
 func HashRule(rule cloudflare.IngressRule) string {
+	request := rule.OriginRequest
+	if request != nil && *request == (cloudflare.OriginRequest{}) {
+		request = nil
+	}
 	canonical := struct {
-		Hostname string `json:"hostname,omitempty"`
-		Service  string `json:"service"`
+		Hostname      string                    `json:"hostname,omitempty"`
+		Service       string                    `json:"service"`
+		OriginRequest *cloudflare.OriginRequest `json:"originRequest,omitempty"`
 	}{
-		Hostname: rule.Hostname,
-		Service:  rule.Service,
+		Hostname:      rule.Hostname,
+		Service:       rule.Service,
+		OriginRequest: request,
 	}
-	data, err := json.Marshal(canonical)
-	if err != nil {
-		panic(fmt.Sprintf("marshal ingress rule hash input: %v", err))
-	}
+	// The hash input contains only strings, booleans and integers.
+	data, _ := json.Marshal(canonical)
 	sum := sha256.Sum256(data)
 	return fmt.Sprintf("sha256:%x", sum)
 }

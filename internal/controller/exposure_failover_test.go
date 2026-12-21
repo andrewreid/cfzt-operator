@@ -6,6 +6,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,7 +16,9 @@ import (
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
+	"github.com/andrewreid/cfzt-operator/internal/origin"
 	"github.com/andrewreid/cfzt-operator/internal/ownership"
+	"github.com/andrewreid/cfzt-operator/internal/tunnelconfig"
 )
 
 var _ = Describe("CloudflareExposure failover role gate", func() {
@@ -141,6 +144,89 @@ var _ = Describe("CloudflareExposure failover role gate", func() {
 		Expect(readLease(exposure).Owner).To(BeEmpty())
 	})
 
+	It("keeps peer DNS and the lease while the desired HTTPS route is invalid or unpublished", func() {
+		tunnel := readyTunnel(ctx, tunnelReconciler, "fo-origin-tls", "fo-origin-tls")
+		exposure := createFailoverExposure(ctx, "fo-origin-tls", tunnel.Name, "fo-origin-tls.example.com", "fo-origin-tls-grp")
+		peerRecord, err := fakeCF.DNSRecords().Create(ctx, cloudflare.DNSRecordInput{
+			ZoneID:  zoneID,
+			Name:    exposure.Spec.Hostname,
+			Type:    testCNAMERecordType,
+			Content: "peer-tunnel.cfargotunnel.com",
+			Proxied: true,
+			Comment: exposureOwner(exposure).Comment(),
+		})
+		Expect(err).NotTo(HaveOccurred())
+		promotePeer(exposure, "")
+		reconcileTunnel(ctx, tunnelReconciler, tunnel.Name)
+		reconcileExposure(ctx, exposureRec, exposure)
+		current := fetchExposure(ctx, exposure.Name)
+		ready := meta.FindStatusCondition(current.Status.Conditions, ConditionReady)
+		Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+		Expect(ready.Reason).To(Equal(ReasonStandby))
+		oldRouteHash := current.Status.Cloudflare.PublicHostnameRouteHash
+		Expect(oldRouteHash).NotTo(BeEmpty())
+
+		const caName = "fo-origin-ca"
+		current.Spec.Origin.Protocol = testHTTPSProtocol
+		current.Spec.Origin.TLS = &cfztv1alpha1.OriginTLS{
+			ServerName:  "origin.example.com",
+			CABundleRef: &cfztv1alpha1.CABundleRef{Name: caName},
+		}
+		current.Annotations = map[string]string{annotationForcePromote: "promote-with-tls"}
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		dnsWrites := fakeCF.DNSWriteCalls()
+
+		assertBlocked := func(reason, message string) {
+			GinkgoHelper()
+			reconcileExposureExpectRequeueAfter30(ctx, exposureRec, exposure)
+			refreshed := fetchExposure(ctx, exposure.Name)
+			condition := meta.FindStatusCondition(refreshed.Status.Conditions, ConditionReady)
+			Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+			Expect(condition.Reason).To(Equal(reason))
+			Expect(condition.Message).To(ContainSubstring(message))
+			Expect(readLease(exposure).Owner).To(Equal(sitePeer))
+			Expect(fakeCF.DNSWriteCalls()).To(Equal(dnsWrites))
+		}
+
+		assertBlocked(ReasonOriginInvalid, caName)
+		expectRecordedEvent(exposureRecorder, EventOriginInvalid)
+		cm := &corev1.ConfigMap{Name: caName, Namespace: exposure.Namespace, Data: map[string]string{"ca.crt": "invalid PEM"}}
+		Expect(k8sClient.Create(ctx, cm)).To(Succeed())
+		assertBlocked(ReasonOriginInvalid, "PEM")
+
+		_, bundle := testTunnelCABundle()
+		cm.Data["ca.crt"] = string(bundle)
+		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+		assertBlocked(ReasonTunnelNotReady, waitingForIngressRoute)
+		Expect(fetchTunnel(ctx, tunnel.Name).Status.Routes[0].Hash).To(Equal(oldRouteHash))
+
+		// Record the accepted route directly to isolate exposure gating from
+		// the CA distribution and connector rollout exercised in tunnel tests.
+		caHash, _, err := origin.ResolveCA(ctx, k8sClient, current)
+		Expect(err).NotTo(HaveOccurred())
+		rule, err := tunnelconfig.Rule(current.Spec.Hostname, current.Spec.Origin, caHash)
+		Expect(err).NotTo(HaveOccurred())
+		published := fetchTunnel(ctx, tunnel.Name)
+		published.Status.Routes[0].Hash = tunnelconfig.HashRule(rule)
+		published.Status.PendingIngressDocHash = "pending-write"
+		Expect(k8sClient.Status().Update(ctx, published)).To(Succeed())
+		assertBlocked(ReasonTunnelNotReady, "confirm the ingress configuration")
+
+		published.Status.PendingIngressDocHash = ""
+		Expect(k8sClient.Status().Update(ctx, published)).To(Succeed())
+		reconcileExposure(ctx, exposureRec, exposure)
+		current = fetchExposure(ctx, exposure.Name)
+		Expect(current.Status.Failover.Role).To(Equal(rolePrimary))
+		Expect(current.Status.Cloudflare.PublicHostnameRouteHash).To(Equal(tunnelconfig.HashRule(rule)))
+		Expect(meta.FindStatusCondition(current.Status.Conditions, ConditionReady).Status).To(Equal(metav1.ConditionTrue))
+		Expect(fakeCF.DNSWriteCalls()).To(Equal(dnsWrites + 1))
+		records, err := fakeCF.DNSRecords().List(ctx, zoneID, exposure.Spec.Hostname, testCNAMERecordType)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(records).To(HaveLen(1))
+		Expect(records[0].ID).To(Equal(peerRecord.ID))
+		Expect(records[0].Content).To(Equal(tunnel.Status.TunnelId + ".cfargotunnel.com"))
+	})
+
 	It("renews at the coordinator's half-life and holds the same epoch", func() {
 		tunnel := readyTunnel(ctx, tunnelReconciler, "fo-renew", "fo-renew")
 		exposure := createFailoverExposure(ctx, "fo-renew-app", tunnel.Name, "fo-renew.example.com", "fo-renew-grp")
@@ -158,6 +244,60 @@ var _ = Describe("CloudflareExposure failover role gate", func() {
 		renewed := readLease(exposure)
 		Expect(renewed.RenewedAt).To(Equal(testNow.Unix()))
 		Expect(renewed.Generation).To(Equal(first.Generation))
+	})
+
+	It("renews a live primary lease during an ingress rollout without republishing or reacquiring", func() {
+		tunnel := readyTunnel(ctx, tunnelReconciler, "fo-origin-renew", "fo-origin-renew")
+		exposure := createFailoverExposure(ctx, "fo-origin-renew", tunnel.Name, "fo-origin-renew.example.com", "fo-origin-renew-grp")
+		reconcileTunnel(ctx, tunnelReconciler, tunnel.Name)
+		reconcileExposure(ctx, exposureRec, exposure)
+		first := readLease(exposure)
+		Expect(first.Owner).To(Equal(siteSelf))
+		dnsWrites := fakeCF.DNSWriteCalls()
+
+		current := fetchExposure(ctx, exposure.Name)
+		current.Spec.Origin.Protocol = testHTTPSProtocol
+		current.Spec.Access.Enabled = true
+		current.Spec.Access.Applications = defaultAccessApplications(current.Spec.Hostname)
+		current.Annotations = map[string]string{annotationForcePromote: "after-ingress-rollout"}
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		testNow = testNow.Add(30 * time.Second)
+		reconcileExposure(ctx, exposureRec, exposure)
+
+		renewed := readLease(exposure)
+		Expect(renewed.Owner).To(Equal(siteSelf))
+		Expect(renewed.Generation).To(Equal(first.Generation))
+		Expect(renewed.RenewedAt).To(Equal(testNow.Unix()))
+		current = fetchExposure(ctx, exposure.Name)
+		Expect(current.Status.Failover.Role).To(Equal(rolePrimary))
+		Expect(current.Status.Failover.LastForcePromoteToken).To(BeEmpty())
+		condition := meta.FindStatusCondition(current.Status.Conditions, ConditionReady)
+		Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+		Expect(condition.Reason).To(Equal(ReasonTunnelNotReady))
+		expectRecordedEvent(exposureRecorder, EventLeaseRenewed)
+
+		published := fetchTunnel(ctx, tunnel.Name)
+		published.Status.PendingIngressDocHash = published.Status.IngressDocHash
+		Expect(k8sClient.Status().Update(ctx, published)).To(Succeed())
+		testNow = testNow.Add(61 * time.Second)
+		reconcileExposure(ctx, exposureRec, exposure)
+		stillExpired := readLease(exposure)
+		Expect(stillExpired.Generation).To(Equal(renewed.Generation))
+		Expect(stillExpired.ExpiresAt).To(Equal(renewed.ExpiresAt))
+		Expect(fetchExposure(ctx, exposure.Name).Status.Failover.Role).To(Equal(roleUnknown))
+
+		promotePeer(exposure, "")
+		reconcileExposure(ctx, exposureRec, exposure)
+		Expect(readLease(exposure).Owner).To(Equal(sitePeer))
+		current = fetchExposure(ctx, exposure.Name)
+		Expect(current.Status.Failover.Role).To(Equal(roleStandby))
+		Expect(current.Status.Failover.LeaseOwner).To(Equal(sitePeer))
+		Expect(current.Status.Failover.LastForcePromoteToken).To(BeEmpty())
+		Expect(meta.FindStatusCondition(current.Status.Conditions, ConditionReady).Status).To(Equal(metav1.ConditionFalse))
+		Expect(fakeCF.DNSWriteCalls()).To(Equal(dnsWrites))
+		apps, err := fakeCF.AccessApplications().List(ctx, exposure.Spec.Hostname)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apps).To(BeEmpty())
 	})
 
 	It("TestFailoverDeleteRequiresLiveOwnership", func() {
@@ -301,7 +441,7 @@ var _ = Describe("CloudflareExposure failover role gate", func() {
 		_, err := fakeCF.DNSRecords().Create(ctx, cloudflare.DNSRecordInput{
 			ZoneID:  zoneID,
 			Name:    "fo-adopt.example.com",
-			Type:    "CNAME",
+			Type:    testCNAMERecordType,
 			Content: "peer-tunnel.cfargotunnel.com",
 			Proxied: true,
 			Comment: ownership.FromFailoverGroup("fo-adopt-grp").Comment(),

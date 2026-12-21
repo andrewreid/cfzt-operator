@@ -53,11 +53,29 @@ make test-e2e
 
 These tests are mostly deployment smoke coverage. They do not exercise real Cloudflare reconciliation.
 
+## HTTPS origin verification
+
+Run `make test` for admission, origin validation, route recovery, rollout gating, uncertain writes and failover sequencing. The Kubernetes tests use envtest with simulated connector pod status.
+
+The isolated connector module runs cloudflared's remote JSON parser and HTTP transport against a local TLS server. It covers SNI, HTTP Host, protocol negotiation, timeout parsing, untrusted issuers, wrong names and CA rotation. It uses the pinned cloudflared source with independently maintained test dependencies. When updating the DaemonSet image, update the revision in `test/connector/go.mod` as well.
+
+```sh
+(cd test/connector && go test -mod=readonly -count=1 -v ./...)
+```
+
+To check the deployed coordinator, use the primary site and independent API credentials from [Required Cloudflare Setup](#required-cloudflare-setup). This opt-in test creates and deletes a disposable remote tunnel. It independently reads the Cloudflare configuration after the initial PUT and a change of CA path. It does not need kind or publish DNS.
+
+```sh
+CF_SMOKE_HTTPS_ORIGIN=1 go test -tags=live ./test/live -run '^TestCloudflareHTTPSOriginConfiguration$' -count=1 -v
+```
+
+For an end-to-end check on a cluster with connector egress, follow the [rotation procedure](https-origins.md#upgrade-and-rotation). Verify a fresh public request after each trust or certificate change and check a second hostname sharing the tunnel throughout the rollout.
+
 ## Live Cloudflare Smoke Tests
 
-The live smoke test entrypoints live in `test/live/cloudflare_smoke_test.go` and `test/live/failover_smoke_test.go`; shared Kubernetes and Cloudflare helpers live in `test/live/harness.go`. The package is behind the `live` build tag. It is intentionally excluded from normal test runs because it talks to a real Cloudflare account, creates real DNS records, creates real Zero Trust resources, installs the chart into kind, and depends on public DNS/Cloudflare propagation.
+The lifecycle and preflight entrypoints live in `test/live/cloudflare_smoke_test.go` and `test/live/failover_smoke_test.go`; shared Kubernetes and Cloudflare helpers live in `test/live/harness.go`. The package is behind the `live` build tag. It is intentionally excluded from normal test runs because it talks to a real Cloudflare account, creates real DNS records, creates real Zero Trust resources, installs the chart into kind, and depends on public DNS/Cloudflare propagation.
 
-There are three tests:
+Alongside the [HTTPS origin check](#https-origin-verification), the suite covers these scenarios.
 
 - `TestCloudflarePreflight`: verifies the supplied Cloudflare credentials can list DNS records, Access policies, Access applications, and tunnels. It does not require a Kubernetes cluster.
 - `TestCloudflareLifecycle`: installs the operator Helm chart into Kubernetes, creates live cfzt resources, verifies public and Access-protected hostnames, checks idempotency after no-op updates and an operator restart, verifies foreign-resource safety, then deletes the resources and waits for Cloudflare cleanup.

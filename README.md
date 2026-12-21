@@ -32,6 +32,8 @@ The Worker needs the following Cloudflare token permissions.
 
 ## Install
 
+When upgrading for HTTPS origin options, deploy the updated coordinator first, then apply the new CRDs and upgrade the chart including its ConfigMap permissions. An older coordinator cannot process the new configuration operation.
+
 Deploy the [coordinator](coordinator/README.md) once per account. Authorize the site ID, hostname suffixes and failover groups for each cluster. Substitute the actual HTTPS endpoint and site ID below. For the change to centralised writes, see the [capacity and failure model](docs/coordinator.md#operating-limits). Existing installations should follow the [migration procedure](#migration-from-the-dns-lease-release) before starting a new operator.
 
 ```sh
@@ -213,6 +215,9 @@ Field notes:
 | `spec.hostname` | Public hostname. Required unless derived from `sourceRef.kind: HTTPRoute` **with Access disabled** — an Access-enabled HTTPRoute exposure still requires an explicit `spec.hostname` (admission fails otherwise). Accepts a single-leading-label wildcard such as `*.example.com` (see [Wildcard hostnames](#wildcard-hostnames)). |
 | `spec.tunnelRef.name` | Referenced `CloudflareTunnel`. Immutable. |
 | `spec.origin.protocol`, `host`, `port` | Origin target; host and port can be derived only from `sourceRef.kind: Service`. |
+| `spec.origin.tls` | HTTPS server name, certificate verification and optional CA bundle. |
+| `spec.origin.http` | Host header override and HTTP/2 to an HTTPS origin. |
+| `spec.origin.timeouts` | TCP connect and TLS handshake limits, each in whole seconds from 1 to 3600. |
 | `spec.access.enabled` | Enables Cloudflare Access applications. |
 | `spec.access.applications[]` | Defines the Access applications to create. |
 | `spec.access.applications[].domains[]` | Ordered Access targets for that app; first entry is the primary Cloudflare app domain. |
@@ -222,6 +227,40 @@ Field notes:
 | `spec.failover.promotionPolicy` | `Automatic` (default) promotes after lease expiry; `Manual` requires a new `cfzt.reid.ee/force-promote` token for expiry and first election. |
 
 Status records `status.cloudflare.accessApplications[]`, `status.cloudflare.dnsRecordId`, `status.cloudflare.publicHostnameRouteHash`, `status.conditions`, and — when `spec.failover` is set — `status.failover` (role, lease owner, expiry; see below).
+
+#### Verified HTTPS origins
+
+To connect to an internal Service using a certificate for `id.example.com`, set the dial address, the certificate name and the HTTP authority independently. The following fragment belongs under `CloudflareExposure.spec`.
+
+```yaml
+hostname: id.example.com
+origin:
+  protocol: https
+  host: kanidm-frontend.kanidm.svc.cluster.local
+  port: 443
+  tls:
+    serverName: id.example.com
+    verify: true
+    caBundleRef:
+      name: identity-ca
+      key: ca.crt
+  http:
+    hostHeader: id.example.com
+    http2: true
+  timeouts:
+    connect: 10s
+    tlsHandshake: 10s
+```
+
+HTTPS verifies the certificate and hostname by default. Without `serverName`, cloudflared verifies the origin host. Set `hostHeader` when the HTTP application expects a different authority. HTTP/2 requires HTTPS. Omit `caBundleRef` for a certificate trusted by cloudflared already. Setting `verify: false` disables authentication of the origin and cannot be combined with a CA reference.
+
+For a private CA, create the ConfigMap in the Exposure's namespace. Use only PEM-encoded CA certificates. Keep the CA private key outside Kubernetes.
+
+```sh
+kubectl -n kanidm create configmap identity-ca --from-file=ca.crt=./ca.crt
+```
+
+The operator distributes the selected key to the tunnel's connectors. For safe rotation, first publish a bundle containing both roots, wait for reconciliation, replace the origin certificate, verify traffic, then remove the old root. See [origin trust and publication](docs/https-origins.md) for rollout and recovery.
 
 #### Wildcard hostnames
 
@@ -320,7 +359,7 @@ The operator refuses to mutate Cloudflare resources it cannot prove it owns:
 | Access policy | Durable binding plus `CloudflareAccessPolicy.status.policyId` | `ForeignPolicy` |
 | Tunnel route | `CloudflareTunnelRoute.status.routeId` plus comment `managed-by=cfzt source-uid=<route-uid>` | `ForeignRoute` |
 
-Ingress rules inside the tunnel config are not tagged individually; the tunnel controller rewrites the complete config from current Kubernetes state. Repeated reconciles are intended to be idempotent, and dashboard drift on owned resources is corrected.
+The Tunnel controller publishes one complete ingress document. If a previously accepted origin becomes invalid, the controller retains its last accepted rule for the same Exposure UID and hostname. Other valid routes can change independently. A new invalid origin gets no upstream. If a broader wildcard covers its hostname, an explicit 503 rule prevents fallback. Deleting the Exposure withdraws its rule. The [publication contract](docs/https-origins.md) describes exceptions and recovery.
 
 For a failover Exposure (`spec.failover`) the shared Access app set and DNS CNAME carry the **failover-group ID** as their `source-uid` instead of the per-CR uid, so either cluster's operator recognizes them as owned. A promoted standby re-lists the group-owned Access applications remotely and discovers the live shared set from Cloudflare rather than trusting stale local status. Deletion of a failover Exposure proves **current** lease ownership before tearing down the shared CNAME / Access set: a standby — or a former primary whose peer has taken over — leaves the shared resources for the live owner.
 
