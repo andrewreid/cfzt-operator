@@ -45,6 +45,8 @@ type CloudflareAccessPolicyReconciler struct {
 	Base
 }
 
+const reasonPolicyCleanupPending = "PolicyCleanupPending"
+
 // +kubebuilder:rbac:groups=cfzt.reid.ee,resources=cloudflareaccesspolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cfzt.reid.ee,resources=cloudflareaccesspolicies/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=cfzt.reid.ee,resources=cloudflareaccesspolicies/finalizers,verbs=update
@@ -220,7 +222,9 @@ func (r *CloudflareAccessPolicyReconciler) reconcileDelete(ctx context.Context, 
 		}
 		if needsCleanup {
 			if err := cloudflare.CleanupPending(ctx, cfClient); err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
-				return ctrl.Result{}, fmt.Errorf("clean up pending Cloudflare Access policy: %w", err)
+				statusErr := r.setPolicyStatus(ctx, policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, reasonPolicyCleanupPending,
+					"The coordinator could not confirm Access policy cleanup. The operator will retry. If this persists, ask the coordinator administrator to investigate the policy's ownership and Cloudflare API access.")
+				return ctrl.Result{}, errors.Join(fmt.Errorf("clean up pending Cloudflare Access policy: %w", err), statusErr)
 			}
 		}
 	}

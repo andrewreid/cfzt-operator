@@ -313,6 +313,49 @@ var _ = Describe("CloudflareAccessPolicy Controller", func() {
 		Expect(err).To(MatchError(cloudflare.ErrNotFound))
 	})
 
+	It("reports unconfirmed pending policy cleanup until a retry succeeds", func() {
+		policy := createAccessPolicy(ctx, "pending-delete-policy", "")
+		request := reconcile.Request{Name: policy.Name}
+		_, err := reconciler.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+
+		reconciler.NewCloudflareClient = func(context.Context, CredentialsRef) (cloudflare.Client, error) {
+			return ambiguousPolicyClient{Client: fakeCF}, nil
+		}
+		_, err = reconciler.Reconcile(ctx, request)
+		Expect(err).To(MatchError(cloudflare.ErrUnavailable))
+		current := fetchAccessPolicy(ctx, policy.Name)
+		Expect(current.Status.PolicyId).To(BeEmpty())
+		Expect(current.Finalizers).To(ContainElements(naming.Finalizer, coordinatorCleanupFinalizer))
+		policies, err := fakeCF.AccessPolicies().List(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(policies).To(BeEmpty())
+
+		Expect(k8sClient.Delete(ctx, current)).To(Succeed())
+		_, err = reconciler.Reconcile(ctx, request)
+		Expect(err).To(MatchError(cloudflare.ErrUnavailable))
+		blocked := fetchAccessPolicy(ctx, policy.Name)
+		Expect(blocked.Finalizers).To(ContainElements(naming.Finalizer, coordinatorCleanupFinalizer))
+		Expect(blocked.Status.PolicyId).To(BeEmpty())
+		ready := meta.FindStatusCondition(blocked.Status.Conditions, ConditionReady)
+		Expect(ready).NotTo(BeNil())
+		Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+		Expect(ready.Reason).To(Equal(reasonPolicyCleanupPending))
+		Expect(ready.Message).To(ContainSubstring("ask the coordinator administrator"))
+		Expect(meta.IsStatusConditionTrue(blocked.Status.Conditions, ConditionProgressing)).To(BeTrue())
+
+		// The provider can eventually expose a policy created by the unconfirmed request.
+		scope := cloudflare.WithScope(ctx, cloudflare.Scope{Kind: "AccessPolicy", UID: string(policy.UID)})
+		staged, err := fakeCF.AccessPolicies().Create(scope, buildAccessPolicyInput(blocked, desiredPolicyName(blocked)))
+		Expect(err).NotTo(HaveOccurred())
+		reconciler.NewCloudflareClient = newFakeCloudflareClient(indexedClient, fakeCF)
+		_, err = reconciler.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = fakeCF.AccessPolicies().Get(ctx, staged.ID)
+		Expect(err).To(MatchError(cloudflare.ErrNotFound))
+		Expect(k8sClient.Get(ctx, request.NamespacedName, &cfztv1alpha1.CloudflareAccessPolicy{})).To(MatchError(apierrors.IsNotFound, "IsNotFound"))
+	})
+
 	It("TestAccessPolicyFinalizerMissingCredentialsRequeues", func() {
 		policy := createAccessPolicy(ctx, "missing-creds-delete-policy", "")
 		reconcileAccessPolicy(ctx, reconciler, policy.Name)
@@ -376,6 +419,23 @@ var _ = Describe("CloudflareAccessPolicy Controller", func() {
 		Expect(meta.FindStatusCondition(ready.Status.Conditions, ConditionProgressing).Status).To(Equal(metav1.ConditionFalse))
 	})
 })
+
+// Embedding only Client makes the coordinator-only cleanup operation unavailable.
+type ambiguousPolicyClient struct {
+	cloudflare.Client
+}
+
+func (c ambiguousPolicyClient) AccessPolicies() cloudflare.AccessPolicies {
+	return ambiguousPolicyCreate{AccessPolicies: c.Client.AccessPolicies()}
+}
+
+type ambiguousPolicyCreate struct {
+	cloudflare.AccessPolicies
+}
+
+func (ambiguousPolicyCreate) Create(context.Context, cloudflare.AccessPolicyInput) (*cloudflare.AccessPolicy, error) {
+	return nil, cloudflare.ErrUnavailable
+}
 
 func createAccessPolicy(ctx context.Context, name, policyName string) *cfztv1alpha1.CloudflareAccessPolicy {
 	policy := &cfztv1alpha1.CloudflareAccessPolicy{
