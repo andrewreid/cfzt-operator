@@ -883,10 +883,11 @@ GitHub Actions workflows live in `.github/workflows/`:
   - `make lint` (builds the custom golangci-lint binary with module plugins, clears its cache, then runs it)
   - `make manifests generate` and `make helm-sync-crds`, then `git diff --exit-code` (fail if generated drift)
   - `make test` (unit + envtest via `setup-envtest`)
+  - `go test -mod=readonly -count=1 ./...` in `test/connector`
   - `make helm-lint`
   - `make security` (Go module/source checks and dependency advisories)
 - `security.yaml` — scan both operator image architectures on PR/push and weekly; repeat source checks weekly and report upstream connector advisories separately. Connector findings remain visible without blocking the clean operator gates.
-- `live-smoke.yaml` — manually triggered live Cloudflare smoke against the current checkout and local chart.
+- `live-smoke.yaml` — live Cloudflare smoke on trusted same-repository pull requests and manual dispatch. It uses a fresh kind cluster, the local chart and image, and a disposable coordinator Worker.
 - `release.yaml` — manually triggered with a semver input:
   - Run lint, generated-drift, unit/envtest, Helm lint, dependency/image security checks, chart smoke, and live Cloudflare smoke before publishing.
   - Build multi-arch image, push to `ghcr.io/andrewreid/cfzt-operator:<tag>` and `:latest` (latest only on non-prerelease releases).

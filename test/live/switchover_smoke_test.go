@@ -21,7 +21,7 @@ func TestSwitchover(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), lifecycleTimeout)
 	defer cancel()
-	smoke := newHealthFailoverSmoke(t, ctx, true)
+	smoke := newHealthFailoverSmoke(t, ctx, "switchover", true)
 	home := smoke.bootstrap()
 	peerInput := smoke.input(smoke.peer, cloudflare.FailoverHealthHealthy)
 	peer := smoke.decide(smoke.peer, peerInput)

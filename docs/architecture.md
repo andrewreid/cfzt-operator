@@ -203,7 +203,7 @@ config/                            kustomize (kubebuilder-generated)
 charts/cfzt-operator/              Helm chart (hand-written)
 .github/workflows/
   ci.yaml                          lint + test + generated-drift gate
-  live-smoke.yaml                  manual live Cloudflare smoke gate
+  live-smoke.yaml                  trusted PR and manual live Cloudflare smoke
   release.yaml                     manual release gate, image + chart publish
 
 test/live/
@@ -287,6 +287,6 @@ go test -tags=live ./test/live -run '^$' -count=1
 go test -tags=live ./test/live -run TestCloudflarePreflight -count=1
 ```
 
-Live Cloudflare tests are excluded from normal test runs. The release workflow invokes the Go live test package directly; Cloudflare verification and cleanup use typed clients instead of shell JSON parsing.
+The regular CI workflow runs the isolated `test/connector` module after `make test`. Trusted same-repository pull requests and manual dispatch run the live Cloudflare suite with a disposable coordinator Worker and kind cluster. The release workflow invokes its live tests with the release-configured coordinator. Cloudflare smoke fixtures use typed clients for verification and cleanup.
 
 For local macOS smoke runs, copy `.env.live.example` to `.env.live`, fill in real Cloudflare values, then run `hack/live-cloudflare-local.sh preflight`, `hack/live-cloudflare-local.sh lifecycle`, or `hack/live-cloudflare-local.sh failover`. The lifecycle and failover commands can start Colima, create or reuse a local `kind` cluster, build the operator image with Docker, load it into kind, and run the same Go live test package. `hack/live-cloudflare-local.sh down` deletes the kind cluster and stops Colima when the local runtime is Colima-backed.

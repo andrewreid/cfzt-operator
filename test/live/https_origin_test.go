@@ -77,32 +77,9 @@ func checkRemoteHTTPSIngress(t *testing.T, ctx context.Context, reader *zero_tru
 	var observed cloudflare.TunnelConfiguration
 	var version int64
 	err := wait.PollUntilContextTimeout(ctx, time.Second, 30*time.Second, true, func(ctx context.Context) (bool, error) {
-		config, err := reader.Get(ctx, tunnelID, zero_trust.TunnelCloudflaredConfigurationGetParams{AccountID: cf.F(accountID)})
-		if err != nil {
-			var apiErr *cf.Error
-			if errors.As(err, &apiErr) {
-				if apiErr.StatusCode == 404 {
-					return false, nil
-				}
-				return false, fmt.Errorf("independent Cloudflare configuration read returned HTTP %d", apiErr.StatusCode)
-			}
-			return false, errors.New("independent Cloudflare configuration read failed")
-		}
-		if config.TunnelID != tunnelID || config.Source != zero_trust.TunnelCloudflaredConfigurationGetResponseSourceCloudflare {
-			return false, errors.New("Cloudflare configuration did not identify the disposable remote tunnel")
-		}
-		version = config.Version
-		// Decode the actual response into integer timeout fields to verify the API's wire units.
-		observed = cloudflare.TunnelConfiguration{}
-		if err := json.Unmarshal([]byte(config.Config.JSON.RawJSON()), &observed); err != nil {
-			return false, errors.New("Cloudflare returned an unexpected ingress document format")
-		}
-		for index, rule := range observed.Ingress {
-			if rule.OriginRequest != nil && *rule.OriginRequest == (cloudflare.OriginRequest{}) {
-				observed.Ingress[index].OriginRequest = nil
-			}
-		}
-		return version > previousVersion && reflect.DeepEqual(observed, want), nil
+		var err error
+		observed, version, err = readRemoteTunnelConfiguration(ctx, reader, accountID, tunnelID)
+		return version > previousVersion && reflect.DeepEqual(observed, want), err
 	})
 	if err != nil {
 		gotJSON, _ := json.Marshal(observed)
@@ -110,4 +87,35 @@ func checkRemoteHTTPSIngress(t *testing.T, ctx context.Context, reader *zero_tru
 		t.Fatalf("verify Cloudflare ingress at version %d newer than %d: %v\ngot  %s\nwant %s", version, previousVersion, err, gotJSON, wantJSON)
 	}
 	return version
+}
+
+func readRemoteTunnelConfiguration(ctx context.Context, reader *zero_trust.TunnelCloudflaredConfigurationService,
+	accountID, tunnelID string,
+) (cloudflare.TunnelConfiguration, int64, error) {
+	var observed cloudflare.TunnelConfiguration
+	params := zero_trust.TunnelCloudflaredConfigurationGetParams{AccountID: cf.F(accountID)}
+	config, err := reader.Get(ctx, tunnelID, params)
+	if err != nil {
+		if apiErr, ok := errors.AsType[*cf.Error](err); ok {
+			if apiErr.StatusCode == 404 {
+				return observed, 0, nil
+			}
+			return observed, 0, fmt.Errorf("independent Cloudflare configuration read returned HTTP %d", apiErr.StatusCode)
+		}
+		return observed, 0, errors.New("independent Cloudflare configuration read failed")
+	}
+	if config.TunnelID != tunnelID ||
+		config.Source != zero_trust.TunnelCloudflaredConfigurationGetResponseSourceCloudflare {
+		return observed, 0, errors.New("Cloudflare configuration did not identify the disposable remote tunnel")
+	}
+	// Decode the actual response into integer timeout fields to verify the API's wire units.
+	if err := json.Unmarshal([]byte(config.Config.JSON.RawJSON()), &observed); err != nil {
+		return observed, 0, errors.New("Cloudflare returned an unexpected ingress document format")
+	}
+	for index, rule := range observed.Ingress {
+		if rule.OriginRequest != nil && *rule.OriginRequest == (cloudflare.OriginRequest{}) {
+			observed.Ingress[index].OriginRequest = nil
+		}
+	}
+	return observed, config.Version, nil
 }

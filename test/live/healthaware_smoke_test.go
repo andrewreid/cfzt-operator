@@ -48,7 +48,7 @@ func TestHealthAwareFailover(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), lifecycleTimeout)
 	defer cancel()
-	smoke := newHealthFailoverSmoke(t, ctx, os.Getenv("CF_SMOKE_HEALTH_DNS") == "1")
+	smoke := newHealthFailoverSmoke(t, ctx, "health", os.Getenv("CF_SMOKE_HEALTH_DNS") == "1")
 	homeLease := smoke.bootstrap()
 	smoke.drain(homeLease)
 	peerLease := smoke.electPeer(homeLease)
@@ -63,7 +63,7 @@ func TestHealthAwareFailover(t *testing.T) {
 	smoke.releasePeer()
 }
 
-func newHealthFailoverSmoke(t *testing.T, ctx context.Context, dnsEnabled bool) *healthFailoverSmoke {
+func newHealthFailoverSmoke(t *testing.T, ctx context.Context, purpose string, dnsEnabled bool) *healthFailoverSmoke {
 	t.Helper()
 	cfg := loadSmokeConfig(t)
 	group := requiredEnv(t, "CF_EVIDENCE_GROUP")
@@ -85,11 +85,11 @@ func newHealthFailoverSmoke(t *testing.T, ctx context.Context, dnsEnabled bool) 
 		dnsEnabled: dnsEnabled,
 		home: healthSmokeSite{
 			endpoint: home, id: cfg.siteID, priority: 100,
-			scope: newEvidenceSmokeTunnel(t, ctx, home, cfg.tunnelName+"-health-home", hostname, group),
+			scope: newEvidenceSmokeTunnel(t, ctx, home, cfg.tunnelName+"-"+purpose+"-home", hostname, group),
 		},
 		peer: healthSmokeSite{
 			endpoint: peer, id: peerID, priority: 10,
-			scope: newEvidenceSmokeTunnel(t, ctx, peer, cfg.tunnelName+"-health-peer", hostname, group),
+			scope: newEvidenceSmokeTunnel(t, ctx, peer, cfg.tunnelName+"-"+purpose+"-peer", hostname, group),
 		},
 	}
 	t.Cleanup(smoke.cleanup)

@@ -52,6 +52,10 @@ jobs:
       - name: unit + envtest
         run: make test
 
+      - name: connector HTTPS transport tests
+        working-directory: test/connector
+        run: go test -mod=readonly -count=1 ./...
+
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5
         with:
           version: ${{ env.HELM_VERSION }}
