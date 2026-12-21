@@ -7,9 +7,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
@@ -259,30 +257,23 @@ func (r *CloudflareExposureReconciler) recordFailoverStatus(exposure *cfztv1alph
 }
 
 func (r *CloudflareExposureReconciler) setFailoverStatus(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, status cfztv1alpha1.ExposureFailoverStatus) error {
-	latest := &cfztv1alpha1.CloudflareExposure{}
-	key := types.NamespacedName{Namespace: exposure.Namespace, Name: exposure.Name}
-	if err := r.Get(ctx, key, latest); err != nil {
-		return err
-	}
-	r.recordFailoverStatus(exposure, status, false)
-	if equality.Semantic.DeepEqual(latest.Status.Failover, status) {
-		return nil
-	}
-	latest.Status.Failover = status
-	return r.Status().Update(ctx, latest)
+	return r.updateExposureStatus(ctx, exposure, func(latest *cfztv1alpha1.CloudflareExposure) {
+		r.recordFailoverStatus(latest, status, false)
+		roleChanged := latest.Status.Failover.Role != status.Role
+		latest.Status.Failover = status
+		if roleChanged && latest.Spec.HealthCheck != nil && latest.DeletionTimestamp.IsZero() {
+			setExposureCondition(latest, ConditionPublicationReady, metav1.ConditionUnknown, reasonPublicationPending, "Waiting for publication in the current failover role")
+			setHealthDNSCondition(latest, false, false)
+			now := time.Now()
+			discardStaleHealthObservation(latest, now)
+			setHealthReadiness(latest, now)
+		}
+	})
 }
 
 func (r *CloudflareExposureReconciler) setFailoverStatusAndReady(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, status cfztv1alpha1.ExposureFailoverStatus, ready bool, reason, message string) error {
-	latest := &cfztv1alpha1.CloudflareExposure{}
-	key := types.NamespacedName{Namespace: exposure.Namespace, Name: exposure.Name}
-	if err := r.Get(ctx, key, latest); err != nil {
-		return err
-	}
-	if latest.UID != exposure.UID || latest.Generation != exposure.Generation {
-		return nil
-	}
-	r.recordFailoverStatus(exposure, status, reason == ReasonAwaitingPromotion)
-	return r.setReady(ctx, latest, &latest.Status.Conditions, latest.Generation, ready, reason, message, func() {
+	return r.updateExposurePublication(ctx, exposure, ready, reason, message, func(latest *cfztv1alpha1.CloudflareExposure) {
+		r.recordFailoverStatus(latest, status, reason == ReasonAwaitingPromotion)
 		latest.Status.Failover = status
 		latest.Status.Cloudflare.PublicHostnameRouteHash = exposure.Status.Cloudflare.PublicHostnameRouteHash
 	})

@@ -47,7 +47,11 @@ func (r *CloudflareTunnelReconciler) reconcileTunnelConfig(ctx context.Context, 
 			desired[route.CAHash] = bundles[route.CAHash]
 		}
 	}
-	rotated, staged, hasExtraPaths, err := r.stageTunnelCAs(ctx, tunnel, token, desired)
+	tunnelID := tunnel.Status.TunnelId
+	tokenSecretName := naming.TokenSecretName(tunnel.Name)
+	probeEnabled := tunnelProbeEnabled(exposures)
+	probe, probeRequeue := r.reconcileTunnelProbe(ctx, tunnel, probeEnabled)
+	rotated, staged, hasExtraPaths, err := r.stageTunnelCAs(ctx, tunnel, token, desired, probe)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -55,8 +59,13 @@ func (r *CloudflareTunnelReconciler) reconcileTunnelConfig(ctx context.Context, 
 		r.Recorder.Eventf(tunnel, corev1.EventTypeNormal, EventTokenRotated, "Token checksum changed for tunnel %s", tunnel.Name)
 	}
 
-	tunnelID := tunnel.Status.TunnelId
-	tokenSecretName := naming.TokenSecretName(tunnel.Name)
+	if !probeEnabled {
+		// Remove the Secret only after the DaemonSet template stops mounting it.
+		if err := r.deleteTunnelProbeSecret(ctx, tunnel); err != nil {
+			r.Recorder.Eventf(tunnel, corev1.EventTypeWarning, reasonProbeSecretCleanup, "Could not remove unused origin probe credentials")
+			probeRequeue = probeWorkloadRetryInterval
+		}
+	}
 	if !staged {
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, r.setTunnelStatus(ctx, tunnel, tunnelID, tokenSecretName, false, ReasonWorkloadNotReady, "waiting for cloudflared to roll out origin CA bundles")
 	}
@@ -85,18 +94,18 @@ func (r *CloudflareTunnelReconciler) reconcileTunnelConfig(ctx context.Context, 
 		r.Recorder.Eventf(tunnel, corev1.EventTypeNormal, EventUpdatedTunnelConfig, "Updated Cloudflare tunnel configuration %s with %d hostname routes", tunnelID, len(plan.Routes))
 	}
 
-	var result ctrl.Result
+	result := ctrl.Result{RequeueAfter: probeRequeue}
 	if pendingSource {
 		result.RequeueAfter = 30 * time.Second
 	}
-	if err := r.pruneTunnelCAs(ctx, tunnel, token, desired); err != nil {
+	if err := r.pruneTunnelCAs(ctx, tunnel, token, desired, probe); err != nil {
 		if !errors.Is(err, errTunnelCAPruningPending) {
 			return ctrl.Result{}, err
 		}
 		result.RequeueAfter = 10 * time.Second
 	}
 	if len(conflicts) > 0 {
-		if result.RequeueAfter == 0 {
+		if result.RequeueAfter == 0 || result.RequeueAfter > 30*time.Second {
 			result.RequeueAfter = 30 * time.Second
 		}
 		conflict := &tunnelconfig.HostnameConflictError{Hostnames: conflicts}

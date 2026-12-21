@@ -37,6 +37,12 @@ Origin trust and HTTP options
 - Reference PEM CA certificates using `tls.caBundleRef.name` in the Exposure namespace. The selected key defaults to `ca.crt`. Do not supply a file path, private key, leaf certificate or CA reference with verification disabled.
 - Use `http.http2: true` only for HTTPS. Use whole seconds from 1 to 3600 for `timeouts.connect` and `timeouts.tlsHandshake`.
 
+Application health
+
+- `spec.healthCheck.httpGet` checks the configured origin from each Ready connector. Set a safe absolute path without a hostname, query or fragment. `expectedStatusCodes` defaults to `[200]`. For wildcard exposures set a concrete `origin.http.hostHeader`.
+- `interval` defaults to 15s and `timeout` to 5s. Use whole seconds and keep timeout at most the interval. Both thresholds default to three consecutive rounds.
+- Checks affect readiness. The existing failover policies remain independent of the results. Keep workloads requiring manual recovery on Manual.
+
 Access:
 
 - `spec.access.enabled` defaults to `false`.

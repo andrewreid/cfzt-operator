@@ -9,6 +9,16 @@ const (
 	ConditionReady       = "Ready"
 	ConditionProgressing = "Progressing"
 
+	ConditionPublicationReady = "PublicationReady"
+	ConditionTunnelReady      = "TunnelReady"
+	ConditionOriginResolved   = "OriginResolved"
+	ConditionOriginReachable  = "OriginReachable"
+	ConditionOriginTLSValid   = "OriginTLSValid"
+	ConditionOriginHealthy    = "OriginHealthy"
+	ConditionDNSReady         = "DNSReady"
+	ConditionServing          = "Serving"
+	ConditionFailoverEligible = "FailoverEligible"
+
 	ReasonCredentialsMissing            = "CredentialsMissing"
 	ReasonTunnelCreating                = "TunnelCreating"
 	ReasonTunnelNameInvalid             = "TunnelNameInvalid"
@@ -89,4 +99,13 @@ func setCondition(conditions *[]metav1.Condition, conditionType string, status m
 		Message:            message,
 		ObservedGeneration: observedGeneration,
 	})
+}
+
+func setReadinessConditions(conditions *[]metav1.Condition, generation int64, ready bool, reason, message string) {
+	readyStatus, progressingStatus := metav1.ConditionFalse, metav1.ConditionTrue
+	if ready {
+		readyStatus, progressingStatus = metav1.ConditionTrue, metav1.ConditionFalse
+	}
+	setCondition(conditions, ConditionReady, readyStatus, reason, message, generation)
+	setCondition(conditions, ConditionProgressing, progressingStatus, reason, message, generation)
 }

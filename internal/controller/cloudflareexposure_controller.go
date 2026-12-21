@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -55,6 +56,7 @@ import (
 // CloudflareExposureReconciler reconciles a CloudflareExposure object.
 type CloudflareExposureReconciler struct {
 	Base
+	APIReader              client.Reader
 	HTTPRouteSourceEnabled bool
 	// SiteID is this operator process's stable identity at the coordinator.
 	SiteID string
@@ -988,16 +990,31 @@ func (r *CloudflareExposureReconciler) deleteOwnedDNSIfPresent(ctx context.Conte
 }
 
 func (r *CloudflareExposureReconciler) setExposureStatus(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, cfStatus cfztv1alpha1.ExposureCloudflareStatus, ready bool, reason, message string) error {
-	latest := &cfztv1alpha1.CloudflareExposure{}
-	key := types.NamespacedName{Namespace: exposure.Namespace, Name: exposure.Name}
-	if err := r.Get(ctx, key, latest); err != nil {
-		return err
-	}
-	if latest.UID != exposure.UID || latest.Generation != exposure.Generation {
-		return nil
-	}
-	return r.setReady(ctx, latest, &latest.Status.Conditions, latest.Generation, ready, reason, message, func() {
+	return r.updateExposurePublication(ctx, exposure, ready, reason, message, func(latest *cfztv1alpha1.CloudflareExposure) {
 		latest.Status.Cloudflare = cfStatus
+	})
+}
+
+// Retry concurrent status writes locally so they cannot replay coordinator calls.
+func (r *CloudflareExposureReconciler) updateExposureStatus(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, mutate func(*cfztv1alpha1.CloudflareExposure)) error {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var latest cfztv1alpha1.CloudflareExposure
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(exposure), &latest); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if latest.UID != exposure.UID || latest.Generation != exposure.Generation {
+			return nil
+		}
+		before := latest.Status.DeepCopy()
+		mutate(&latest)
+		if equality.Semantic.DeepEqual(before, &latest.Status) {
+			return nil
+		}
+		return r.Status().Update(ctx, &latest)
 	})
 }
 

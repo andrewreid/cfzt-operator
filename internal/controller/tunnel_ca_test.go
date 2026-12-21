@@ -38,11 +38,12 @@ var _ = Describe("Tunnel CA lifecycle", func() {
 
 	It("stages, recovers, and retires CA files without pruning on an unconfirmed write", func() {
 		tunnel := createTunnel(ctx, "ca-lifecycle", "ca-lifecycle")
+		probe := &workload.OriginProbe{Image: "operator:test", SecretName: probeSecretName(tunnel.Name), Checksum: "test"}
 		oldDigest, oldCA := testTunnelCABundle()
 		newDigest, newCA := testTunnelCABundle()
 		old := map[string][]byte{oldDigest: oldCA}
 		rotated := map[string][]byte{newDigest: newCA}
-		_, ready, extra, err := reconciler.stageTunnelCAs(ctx, tunnel, token, old)
+		_, ready, extra, err := reconciler.stageTunnelCAs(ctx, tunnel, token, old, probe)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(BeFalse())
 		Expect(extra).To(BeFalse())
@@ -53,20 +54,28 @@ var _ = Describe("Tunnel CA lifecycle", func() {
 		Expect(k8sClient.Update(ctx, oldReplica)).To(Succeed())
 		volume, mount := podCAProjection(&ds.Spec.Template.Spec)
 		Expect(mount).To(HaveValue(Equal(corev1.VolumeMount{Name: workload.CAVolumeName, MountPath: workload.CAMountPath, ReadOnly: true})))
+		Expect(podCAMount(&ds.Spec.Template.Spec, workload.ProbeContainerName)).To(HaveValue(Equal(*mount)))
 		Expect(volume.Projected.DefaultMode).To(HaveValue(Equal(int32(0o444))))
 		Expect(volume.Projected.Sources[0].ConfigMap.Items).To(Equal([]corev1.KeyToPath{{Key: workload.CABundleKey, Path: oldDigest + ".pem"}}))
 		setCATestDaemonSetReady(ctx, ds)
-		_, ready, _, err = reconciler.stageTunnelCAs(ctx, tunnel, token, old)
+		_, ready, _, err = reconciler.stageTunnelCAs(ctx, tunnel, token, old, probe)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(BeFalse(), "status counters cannot replace a pod with the actual CA projection")
+		withoutProbeCA := ds.DeepCopy()
+		withoutProbeCA.Spec.Template.Spec.Containers[1].VolumeMounts = withoutProbeCA.Spec.Template.Spec.Containers[1].VolumeMounts[:1]
+		driftedPod := createCATestPod(ctx, withoutProbeCA, "without-probe-ca")
+		_, ready, _, err = reconciler.stageTunnelCAs(ctx, tunnel, token, old, probe)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ready).To(BeFalse(), "the probe must receive the same CA projection as the connector")
+		Expect(k8sClient.Delete(ctx, driftedPod)).To(Succeed())
 		oldPod := createCATestPod(ctx, ds, "old")
-		_, ready, _, err = reconciler.stageTunnelCAs(ctx, tunnel, token, old)
+		_, ready, _, err = reconciler.stageTunnelCAs(ctx, tunnel, token, old, probe)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(BeTrue())
 
 		ds = fetchCATestDaemonSet(ctx, reconciler, tunnel)
 		generation, version := ds.Generation, ds.ResourceVersion
-		_, ready, _, err = reconciler.stageTunnelCAs(ctx, tunnel, token, old)
+		_, ready, _, err = reconciler.stageTunnelCAs(ctx, tunnel, token, old, probe)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(BeTrue())
 		ds = fetchCATestDaemonSet(ctx, reconciler, tunnel)
@@ -77,7 +86,7 @@ var _ = Describe("Tunnel CA lifecycle", func() {
 		tunnel.Status.Routes = []cfztv1alpha1.RouteStatus{{CAHash: oldDigest}}
 		workload.ApplyDaemonSet(ds, tunnel, token)
 		Expect(k8sClient.Update(ctx, ds)).To(Succeed())
-		_, ready, extra, err = reconciler.stageTunnelCAs(ctx, tunnel, token, rotated)
+		_, ready, extra, err = reconciler.stageTunnelCAs(ctx, tunnel, token, rotated, probe)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(BeFalse())
 		Expect(extra).To(BeTrue())
@@ -88,7 +97,7 @@ var _ = Describe("Tunnel CA lifecycle", func() {
 		newReplica.Labels = nil
 		Expect(k8sClient.Update(ctx, newReplica)).To(Succeed())
 		setCATestDaemonSetReady(ctx, ds)
-		_, ready, _, err = reconciler.stageTunnelCAs(ctx, tunnel, token, rotated)
+		_, ready, _, err = reconciler.stageTunnelCAs(ctx, tunnel, token, rotated, probe)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(BeFalse(), "the old pod is still missing the new CA path")
 		Expect(k8sClient.Delete(ctx, oldPod)).To(Succeed())
@@ -98,36 +107,36 @@ var _ = Describe("Tunnel CA lifecycle", func() {
 		workload.ApplyDaemonSet(ds, tunnel, token)
 		Expect(k8sClient.Update(ctx, ds)).To(Succeed())
 		restarted := &CloudflareTunnelReconciler{Base: reconciler.Base}
-		_, ready, extra, err = restarted.stageTunnelCAs(ctx, tunnel, token, map[string][]byte{oldDigest: nil})
+		_, ready, extra, err = restarted.stageTunnelCAs(ctx, tunnel, token, map[string][]byte{oldDigest: nil}, probe)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(BeFalse(), "repairing lost projections requires observing the repaired generation")
 		Expect(extra).To(BeTrue(), "the restart must recognize an extra possibly published path")
 		ds = fetchCATestDaemonSet(ctx, restarted, tunnel)
 		Expect(projectedTunnelCAs(ds, tunnel)).To(ConsistOf(oldDigest, newDigest))
 		setCATestDaemonSetReady(ctx, ds)
-		_, ready, extra, err = restarted.stageTunnelCAs(ctx, tunnel, token, map[string][]byte{oldDigest: nil})
+		_, ready, extra, err = restarted.stageTunnelCAs(ctx, tunnel, token, map[string][]byte{oldDigest: nil}, probe)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ready).To(BeTrue())
 		Expect(extra).To(BeTrue())
 
 		tunnel.Status.PendingIngressDocHash = ""
 		tunnel.Status.Routes = []cfztv1alpha1.RouteStatus{{CAHash: newDigest}}
-		Expect(restarted.pruneTunnelCAs(ctx, tunnel, token, rotated)).To(MatchError(errTunnelCAPruningPending))
+		Expect(restarted.pruneTunnelCAs(ctx, tunnel, token, rotated, probe)).To(MatchError(errTunnelCAPruningPending))
 		ds = fetchCATestDaemonSet(ctx, restarted, tunnel)
 		Expect(projectedTunnelCAs(ds, tunnel)).To(ConsistOf(newDigest))
 		checkTunnelCATestReplica(ctx, tunnel, oldDigest, oldCA)
 		setCATestDaemonSetReady(ctx, ds)
-		Expect(restarted.pruneTunnelCAs(ctx, tunnel, token, rotated)).To(MatchError(errTunnelCAPruningPending))
+		Expect(restarted.pruneTunnelCAs(ctx, tunnel, token, rotated, probe)).To(MatchError(errTunnelCAPruningPending))
 		stagedPod.Finalizers = []string{"cfzt.reid.ee/test-retain"}
 		Expect(k8sClient.Update(ctx, stagedPod)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, stagedPod)).To(Succeed())
 		createCATestPod(ctx, ds, "current")
-		Expect(restarted.pruneTunnelCAs(ctx, tunnel, token, rotated)).To(MatchError(errTunnelCAPruningPending))
+		Expect(restarted.pruneTunnelCAs(ctx, tunnel, token, rotated, probe)).To(MatchError(errTunnelCAPruningPending))
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: stagedPod.Namespace, Name: stagedPod.Name}, stagedPod)).To(Succeed())
 		Expect(stagedPod.DeletionTimestamp.IsZero()).To(BeFalse())
 		stagedPod.Finalizers = nil
 		Expect(k8sClient.Update(ctx, stagedPod)).To(Succeed())
-		Expect(restarted.pruneTunnelCAs(ctx, tunnel, token, rotated)).To(Succeed())
+		Expect(restarted.pruneTunnelCAs(ctx, tunnel, token, rotated, probe)).To(Succeed())
 		key := types.NamespacedName{Namespace: ds.Namespace, Name: tunnelCAReplicaName(tunnel, oldDigest)}
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &corev1.ConfigMap{}))).To(BeTrue())
 		checkTunnelCATestReplica(ctx, tunnel, newDigest, newCA)
@@ -147,9 +156,9 @@ var _ = Describe("Tunnel CA lifecycle", func() {
 			Data:      map[string]string{workload.CABundleKey: string(ca)},
 		}
 		Expect(k8sClient.Create(ctx, collision)).To(Succeed())
-		_, _, _, err := reconciler.stageTunnelCAs(ctx, tunnel, token, map[string][]byte{digest: ca})
+		_, _, _, err := reconciler.stageTunnelCAs(ctx, tunnel, token, map[string][]byte{digest: ca}, nil)
 		Expect(err).To(MatchError(ContainSubstring("is not owned by this tunnel")))
-		Expect(reconciler.pruneTunnelCAs(ctx, tunnel, token, nil)).To(Succeed())
+		Expect(reconciler.pruneTunnelCAs(ctx, tunnel, token, nil, nil)).To(Succeed())
 		key := types.NamespacedName{Namespace: collision.Namespace, Name: collision.Name}
 		foreign := &corev1.ConfigMap{}
 		Expect(k8sClient.Get(ctx, key, foreign)).To(Succeed())
@@ -162,7 +171,7 @@ var _ = Describe("Tunnel CA lifecycle", func() {
 		}
 		Expect(controllerutil.SetControllerReference(tunnel, corrupt, reconciler.Scheme)).To(Succeed())
 		Expect(k8sClient.Create(ctx, corrupt)).To(Succeed())
-		_, _, _, err = reconciler.stageTunnelCAs(ctx, tunnel, token, map[string][]byte{digest: nil})
+		_, _, _, err = reconciler.stageTunnelCAs(ctx, tunnel, token, map[string][]byte{digest: nil}, nil)
 		Expect(err).To(MatchError(ContainSubstring("does not contain the expected immutable CA bundle")))
 	})
 })

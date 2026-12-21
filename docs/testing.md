@@ -53,6 +53,18 @@ make test-e2e
 
 These tests are mostly deployment smoke coverage. They do not exercise real Cloudflare reconciliation.
 
+## Application health
+
+Run `make test` for admission, controller status, connector selection, publication isolation and the sidecar lifecycle. To exercise the HTTP engine and the authenticated transport with the Go race detector, run `go test -race -count=1 ./internal/health`. The local transport test uses TCP 2001 and a non-loopback interface. The isolated network tests check certificate, SNI, HTTP Host and HTTP/2 behavior with temporary trust files. No Cloudflare account is required.
+
+For deployment verification, use a dedicated test tunnel with at least two connectors and an origin that can return controlled responses.
+
+1. Enable the [example check](../README.md#application-health-checks). Wait for the DaemonSet rollout. Confirm each connector has the probe and that only cloudflared has the tunnel token.
+2. Confirm the accepted route hash matches the observed hash. Check the connector counts and wait for the success threshold. Repeat on a standby without promoting it.
+3. Return a sustained HTTP 503 from the test endpoint. Confirm `OriginHealthy=False` and `Ready=False` at the failure threshold while `OriginReachable=True` and `PublicationReady=True`. Restore 200 and verify recovery.
+4. Temporarily block manager access to one sidecar. Expect missing evidence and `OriginHealthy=Unknown`. Restore the path and let the success streak rebuild.
+5. Check a sibling route and the managed DNS and Access resources throughout. Health transitions alone should leave the accepted tunnel configuration and traffic assignment unchanged. Remove the check and verify the last sidecar and owned probe Secret are retired.
+
 ## HTTPS origin verification
 
 Run `make test` for admission, origin validation, route recovery, rollout gating, uncertain writes and failover sequencing. The Kubernetes tests use envtest with simulated connector pod status.

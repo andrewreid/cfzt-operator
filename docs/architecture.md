@@ -14,13 +14,15 @@ The hard part of this operator is not making Cloudflare API calls. It is:
 
 Every decision below follows from these constraints.
 
-## Four controllers, one tunnel-config writer
+## Resource controllers and origin health
 
 `CloudflareTunnel`, `CloudflareExposure`, `CloudflareAccessPolicy`, and `CloudflareTunnelRoute` are reconciled by separate controllers. The key asymmetry: **only the Tunnel controller assembles the full tunnel-config document.** The coordinator executes its validated writes.
 
 The Exposure controller validates origins and manages DNS and Access applications. The AccessPolicy controller manages reusable policies. The Tunnel controller combines current Exposures with the accepted snapshots in Tunnel status. Leader election (D12) and one concurrent reconcile (D19) serialize writes per cluster. The coordinator checks site and tunnel ownership before replacing the complete document.
 
 The [publication contract](https-origins.md) describes rollout and retry ordering. A pending hash survives a lost response or status conflict. The controller clears it together with the accepted hash and per-route snapshots. A connector rollout must complete before a configuration can reference new CA paths.
+
+The health controller has a separate work queue and no Cloudflare client. It queries the authenticated probe sidecar in each Ready connector pod and updates the Exposure status. Status-only changes do not enqueue the resource controllers. The health and publication controllers use versioned Kubernetes status updates to avoid overwriting each other's work.
 
 The Exposure controller **must never** call the tunnel-configurations endpoint.
 
@@ -99,7 +101,7 @@ The Durable Object replaces the former DNS TXT mechanism completely. Use the coo
 
 ## Status conditions
 
-All owning CRDs expose exactly `Ready` and `Progressing`. Detail is in `Reason` and `Message`.
+All owning CRDs expose `Ready` and `Progressing`. [Health-enabled Exposures](health-checks.md) preserve the original result in `PublicationReady` and expose per-stage evidence and local readiness.
 
 `Reason` values:
 
@@ -154,6 +156,8 @@ internal/controller/
   cloudflareaccesspolicy_controller.go  managed Access policy reconcile loop
   cloudflaretunnelroute_controller.go   tunnel private-network route reconcile loop
   accesspolicy_hash.go             canonical policy rule hash
+  health_controller.go             schedules connector probes independently of publication
+  health_status.go                 aggregates evidence and combines it with publication readiness
   exposure_failover.go             D26 role gate, coordinator decisions and deletion proof
   failover_metrics.go              cfzt_failover_* metrics (labelled with site_id)
   base.go                          shared reconciler dependencies and event recorder adapter
@@ -222,6 +226,8 @@ The operator manages one DaemonSet named `cloudflared-<tunnel-name>` in `spec.cl
 
 `updateStrategy: RollingUpdate, maxUnavailable: 1`.
 
+The first enabled health check adds an `origin-probe` container with its own mutual TLS server identity and read-only origin CA mounts. No application health result feeds the pod readiness or liveness probe. A deployment or startup failure of the sidecar itself can affect pod readiness.
+
 When `hostNetwork: true`, `dnsPolicy` is set to `ClusterFirstWithHostNet`.
 
 The cloudflared image is pinned to a specific version as a Go constant in `internal/workload/daemonset.go`. The `:latest` tag is rejected by CRD validation. Generated pods set `automountServiceAccountToken: false`, run with `seccompProfile: RuntimeDefault`, and expose cloudflared metrics on container port `2000`.
@@ -237,7 +243,7 @@ The cloudflared image is pinned to a specific version as a Go constant in `inter
 | D5 | CR-only interface. No annotation controller. |
 | D6 | `CloudflareTunnel` is cluster-scoped. cloudflared workload is namespaced. |
 | D7 | DaemonSet only. No Deployment option. |
-| D8 | `Ready` + `Progressing` conditions only. Detail in Reason/Message. |
+| D8 | Baseline `Ready` and `Progressing` plus diagnostic conditions on health-enabled Exposures. |
 | D9 | Tunnel ownership via local `status.tunnelId`, not a CF-side tag. Name collision without local ID → `ForeignTunnel`. Access applications, DNS records, and TunnelRoutes carry `source-uid` ownership markers; Access policies are tracked by `status.policyId`. Superseded by D26 for failover Exposures (group-ID `source-uid` on the shared Access application set + CNAME). |
 | D10 | Origin may be explicit, or partially derived by `sourceRef`: Service can derive host/port; HTTPRoute can derive hostname. |
 | D11 | Single writer for tunnel-config doc: Tunnel controller only. Exposure controller never calls the configurations endpoint. |

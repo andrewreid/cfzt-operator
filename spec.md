@@ -49,7 +49,7 @@ These are resolved. Treat them as binding constraints, not options.
 | D5 | The user interface is **CR-only**. `CloudflareExposure` is the workload-facing CR. There is no annotation controller in MVP. An annotation→Exposure convenience layer may be added post-MVP without changing the core. |
 | D6 | `CloudflareTunnel` is **cluster-scoped**. The cloudflared workload it manages is namespaced (default namespace `cfzt-system`, override via `spec.cloudflared.namespace`). |
 | D7 | Cloudflared is deployed as a **DaemonSet only** in MVP. Image is pinned in operator code to a specific version, overridable via `spec.cloudflared.image`. |
-| D8 | Conditions on every CRD are **`Ready` and `Progressing` only**. Detail goes in `Reason`/`Message`. No granular `*Ready` condition set. |
+| D8 | Every CRD retains `Ready` and `Progressing`. An Exposure with `spec.healthCheck` also reports publication, tunnel, DNS, origin, serving and local failover evidence. Its overall readiness requires successful publication and a healthy origin. Health evidence is observational for Automatic and Manual failover. See [application health](docs/health-checks.md). |
 | D9 | **Superseded by D26.** Previously: **Multi-cluster is out of scope.** No cluster-name flag. Accidental-collision safety is provided per-resource as follows: **Access applications and DNS records** are tagged with the source CR's UID (`managed-by=cfzt-operator source-uid=<uid>`) — operator refuses to mutate any tagged resource whose UID does not match a current local CR. **Cloudflare Tunnels** are named `<spec.tunnelName>-cfzt-<hash8(metadata.uid)>` and tracked by tunnel ID in `CloudflareTunnel.status.tunnelId`. If `status.tunnelId` is missing, the operator may recover a tunnel with the exact generated name; legacy unsuffixed name matches still produce `Reason=ForeignTunnel` and require manual status repair or cleanup. The SDK (`cloudflare-go/v4` v4.6.0) does not surface a tunnel `comment` field, so tunnel ownership relies on the generated name plus local ID record rather than a CF-side tag. **Ingress rules inside the tunnel-config doc are NOT individually tagged** — see D11. |
 | D10 | Origin is **always explicit** on `CloudflareExposure.spec.origin` in MVP. There is no `defaultGatewayOrigin` field on `CloudflareTunnel`. Origin host may point at anything reachable from the cloudflared pods (in-cluster Service DNS, LAN hostname, public IP). Auto-derivation from HTTPRoute parentRefs is deferred. |
 | D11 | The Tunnel controller is the single writer for each complete ingress document. It derives rules from the current Exposures and verified last-applied snapshots in Tunnel status, and submits them via the coordinator. It never adopts rules from Cloudflare. See [publication and recovery](docs/https-origins.md). |
@@ -712,10 +712,12 @@ If an old statusful CR has `spec.tunnelName` longer than 106 characters, the gen
 
 ## Status and conditions
 
-Every CRD exposes exactly two conditions:
+Every CRD exposes these baseline conditions.
 
 - `Ready` — desired state fully realised. `Status: True/False/Unknown`. `Reason` and `Message` carry detail.
 - `Progressing` — at least one reconcile step is in flight or backing off.
+
+A health-enabled Exposure preserves the local publication result as `PublicationReady`. The separate health reconciler maintains `status.healthCheck`, diagnostic conditions and overall readiness. Only successful publication, a ready tunnel and fresh healthy evidence for the current route can make the Exposure Ready. Health observations cannot trigger any remote mutation or change a role. See [application health](docs/health-checks.md) for the aggregation contract.
 
 `status.cloudflare.*` carries CF resource IDs and route hashes. Slice 7 (D27) uses `status.cloudflare.accessApplications[]` as the sole Access app status shape: a map list keyed by `name`, with each entry carrying the Access app ID plus canonical domain and policy hashes. For non-failover Exposures and failover Primaries, Ready gating requires every desired app to have a matching status entry and live owned Cloudflare app. For a failover Standby **with a live peer** (`Reason=Standby`), Ready means the site has a valid Standby role and warm local tunnel state; it must not require local Access app status entries for the shared app set that only the Primary writes. A `Manual`-policy Standby that is *declining to promote* (`Reason=AwaitingPromotion`) is the exception: it reports `Ready=False` because there is no confirmed active owner. Existing routing may continue until an operator forces promotion. There is no scalar `accessApplicationId` after D27. `CloudflareTunnel.status.ingressDocHash` records the last desired tunnel-config document hash so no-op reconciles can skip redundant writes. IDs are authoritative for ownership in the operator's local view, but failover Primary cleanup must also discover live group-owned apps under the hostname because status is per-cluster while the Access app set is shared. CF-side `source-uid` tags are the defence-in-depth check before mutation.
 
@@ -735,6 +737,8 @@ Every CRD exposes exactly two conditions:
 Coordinator site credentials live in a single Kubernetes Secret per `CloudflareTunnel`, referenced by `spec.credentialsSecretRef`. Two keys (defaults `accountId` and `coordinatorToken`, override via `keys`).
 
 Secret MUST live in the same namespace as the cloudflared workload (default `cfzt-system`). Enforced by API shape: `credentialsSecretRef` names only the Secret, and the namespace is always `spec.cloudflared.namespace`.
+
+For tunnels with health checks, the operator manages a separate per-tunnel mutual TLS identity. The probe container receives the server certificate, its key and the probe CA certificate. Only the manager uses the client identity. No Cloudflare credential is mounted in the probe container.
 
 The Worker holds the management token. Grant these scopes as needed.
 
@@ -759,7 +763,7 @@ DR failover requires managed DNS for public CNAME routing.
 | `cfzt.reid.ee` | `cloudflaretunnelroutes/status` | `get,update,patch` | cluster (Slice 5) |
 | `cfzt.reid.ee` | `cloudflaretunnelroutes/finalizers` | `update` | cluster (Slice 5) |
 | `""` | `secrets` | `get,list,watch` | cluster (read credentials Secrets + own token Secrets) |
-| `""` | `secrets` | `create,update,patch,delete` | cluster — **operator contract**: only writes Secrets whose name matches `<CloudflareTunnel.metadata.name>-token` in `cloudflared.namespace`. Audit trail via Events. (K8s RBAC cannot pattern-match `resourceNames` so contract is enforced in code, not RBAC.) |
+| `""` | `secrets` | `create,update,patch,delete` | cluster — **operator contract**: writes tunnel token Secrets named `<CloudflareTunnel.metadata.name>-token` and owned probe credentials named `<CloudflareTunnel.metadata.name>-origin-probe` in `cloudflared.namespace`. (K8s RBAC cannot pattern-match `resourceNames` so contract is enforced in code, not RBAC.) |
 | `apps` | `daemonsets` | `get,list,watch,create,update,patch,delete` | cluster — operator contract: only writes DaemonSets named `cloudflared-<CloudflareTunnel.metadata.name>` in `cloudflared.namespace`. |
 | `""` | `configmaps` | `get,list,watch,create,delete` | Watch source bundles and manage immutable replicas owned by the Tunnel in its connector namespace. |
 | `""` | `services` | `get,list,watch` | cluster (Slice 3) |

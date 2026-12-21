@@ -1,6 +1,6 @@
 # cfzt-operator roadmap
 
-The coordinator and [HTTPS origin publishing](https-origins.md) are implemented. Stage 1 still needs namespace and destination authorization, periodic remote drift checks and an end-to-end rollout with connected cloudflared pods. The [test guide](testing.md) separates Cloudflare configuration readback from connector TLS and Kubernetes rollout tests.
+The coordinator, [HTTPS origin publishing](https-origins.md) and [application health checks](health-checks.md) are implemented. Health changes affect Exposure readiness. The existing failover policies continue to use coordinator ownership independently of the check results. Stage 1 still needs namespace and destination authorization, periodic remote drift checks and an end-to-end rollout with connected cloudflared pods. The [test guide](testing.md) separates Cloudflare configuration readback from connector TLS and Kubernetes rollout tests.
 
 ## Architecture decision
 

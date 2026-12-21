@@ -34,7 +34,7 @@ var errTunnelCAPruningPending = errors.New("waiting for cloudflared pods to rele
 
 // stageTunnelCAs keeps live projections until the new ingress document is
 // accepted. An extra projection can belong to an ambiguously successful PUT.
-func (r *CloudflareTunnelReconciler) stageTunnelCAs(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, token string, desired map[string][]byte) (rotated, ready, hasExtraPaths bool, err error) {
+func (r *CloudflareTunnelReconciler) stageTunnelCAs(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, token string, desired map[string][]byte, probe *workload.OriginProbe) (rotated, ready, hasExtraPaths bool, err error) {
 	bundles := make(map[string][]byte, len(desired))
 	for _, route := range tunnel.Status.Routes {
 		if route.CAHash != "" {
@@ -74,7 +74,7 @@ func (r *CloudflareTunnelReconciler) stageTunnelCAs(ctx context.Context, tunnel 
 		}
 		sources[digest] = tunnelCAReplicaName(tunnel, digest)
 	}
-	ds, rotated, err = r.syncTunnelDaemonSet(ctx, tunnel, ds, token, sources)
+	ds, rotated, err = r.syncTunnelDaemonSet(ctx, tunnel, ds, token, sources, probe)
 	if err != nil || len(desired) == 0 {
 		return rotated, err == nil, len(bundles) > len(desired), err
 	}
@@ -84,7 +84,7 @@ func (r *CloudflareTunnelReconciler) stageTunnelCAs(ctx context.Context, tunnel 
 
 // pruneTunnelCAs removes projections after publication is confirmed and waits
 // for the connector pods to release them before deleting their ConfigMaps.
-func (r *CloudflareTunnelReconciler) pruneTunnelCAs(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, token string, desired map[string][]byte) error {
+func (r *CloudflareTunnelReconciler) pruneTunnelCAs(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, token string, desired map[string][]byte, probe *workload.OriginProbe) error {
 	replicas, err := r.tunnelCAReplicas(ctx, tunnel)
 	if err != nil {
 		return err
@@ -109,7 +109,7 @@ func (r *CloudflareTunnelReconciler) pruneTunnelCAs(ctx context.Context, tunnel 
 	for digest := range desired {
 		sources[digest] = tunnelCAReplicaName(tunnel, digest)
 	}
-	ds, _, err = r.syncTunnelDaemonSet(ctx, tunnel, ds, token, sources)
+	ds, _, err = r.syncTunnelDaemonSet(ctx, tunnel, ds, token, sources, probe)
 	if err != nil {
 		return err
 	}
@@ -154,9 +154,10 @@ func (r *CloudflareTunnelReconciler) getTunnelDaemonSet(ctx context.Context, tun
 	return &ds, nil
 }
 
-func (r *CloudflareTunnelReconciler) syncTunnelDaemonSet(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, ds *appsv1.DaemonSet, token string, sources map[string]string) (*appsv1.DaemonSet, bool, error) {
+func (r *CloudflareTunnelReconciler) syncTunnelDaemonSet(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, ds *appsv1.DaemonSet, token string, sources map[string]string, probe *workload.OriginProbe) (*appsv1.DaemonSet, bool, error) {
 	if ds == nil {
 		ds = workload.DaemonSet(tunnel, token)
+		workload.ApplyOriginProbe(ds, probe)
 		workload.ApplyCAProjections(ds, sources)
 		if err := controllerutil.SetControllerReference(tunnel, ds, r.Scheme); err != nil {
 			return nil, false, err
@@ -165,6 +166,7 @@ func (r *CloudflareTunnelReconciler) syncTunnelDaemonSet(ctx context.Context, tu
 	}
 	before := ds.DeepCopy()
 	workload.ApplyDaemonSet(ds, tunnel, token)
+	workload.ApplyOriginProbe(ds, probe)
 	workload.ApplyCAProjections(ds, sources)
 	if equality.Semantic.DeepEqual(before.Labels, ds.Labels) && equality.Semantic.DeepEqual(before.Spec, ds.Spec) {
 		return ds, false, nil
@@ -185,7 +187,9 @@ func (r *CloudflareTunnelReconciler) tunnelCARolloutComplete(ctx context.Context
 	if err := r.tunnelReader().List(ctx, &pods, client.InNamespace(ds.Namespace), client.MatchingLabels(ds.Spec.Selector.MatchLabels)); err != nil {
 		return false, err
 	}
-	volume, mount := podCAProjection(&ds.Spec.Template.Spec)
+	template := &ds.Spec.Template.Spec
+	volume, mount := podCAProjection(template)
+	probeMount := podCAMount(template, workload.ProbeContainerName)
 	ready := int32(0)
 	for _, pod := range pods.Items {
 		owner := metav1.GetControllerOfNoCopy(&pod)
@@ -194,7 +198,8 @@ func (r *CloudflareTunnelReconciler) tunnelCARolloutComplete(ctx context.Context
 		}
 		podVolume, podMount := podCAProjection(&pod.Spec)
 		if owner.UID != ds.UID || !pod.DeletionTimestamp.IsZero() ||
-			!equality.Semantic.DeepEqual(podVolume, volume) || !equality.Semantic.DeepEqual(podMount, mount) || !isTunnelCAPodReady(&pod) {
+			!equality.Semantic.DeepEqual(podVolume, volume) || !equality.Semantic.DeepEqual(podMount, mount) ||
+			!equality.Semantic.DeepEqual(podCAMount(&pod.Spec, workload.ProbeContainerName), probeMount) || !isTunnelCAPodReady(&pod) {
 			return false, nil
 		}
 		ready++
@@ -210,18 +215,23 @@ func podCAProjection(spec *corev1.PodSpec) (*corev1.Volume, *corev1.VolumeMount)
 			break
 		}
 	}
+	return volume, podCAMount(spec, workload.CloudflaredContainerName)
+}
+
+func podCAMount(spec *corev1.PodSpec, containerName string) *corev1.VolumeMount {
 	for i := range spec.Containers {
-		if spec.Containers[i].Name != "cloudflared" {
+		container := &spec.Containers[i]
+		if container.Name != containerName {
 			continue
 		}
-		for j := range spec.Containers[i].VolumeMounts {
-			mount := &spec.Containers[i].VolumeMounts[j]
+		for j := range container.VolumeMounts {
+			mount := &container.VolumeMounts[j]
 			if mount.MountPath == workload.CAMountPath {
-				return volume, mount
+				return mount
 			}
 		}
 	}
-	return volume, nil
+	return nil
 }
 
 func isTunnelCAPodReady(pod *corev1.Pod) bool {

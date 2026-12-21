@@ -19,6 +19,8 @@ package main
 import (
 	"context"
 	"flag"
+	"io"
+	"log"
 	"os"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -37,6 +39,8 @@ import (
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
 	"github.com/andrewreid/cfzt-operator/internal/controller"
+	"github.com/andrewreid/cfzt-operator/internal/health"
+	"github.com/andrewreid/cfzt-operator/internal/workload"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -59,6 +63,8 @@ func main() {
 	var secureMetrics bool
 	var siteID string
 	var coordinatorURL string
+	var probeImage string
+	var originProbe bool
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -73,6 +79,8 @@ func main() {
 	flag.StringVar(&siteID, "site-id", "",
 		"Stable site identity registered with the Cloudflare coordinator. Required.")
 	flag.StringVar(&coordinatorURL, "coordinator-url", "", "HTTPS URL of the Cloudflare coordinator. Required.")
+	flag.StringVar(&probeImage, "probe-image", "", "Operator image to use for origin probe sidecars.")
+	flag.BoolVar(&originProbe, "origin-probe", false, "Serve origin probes from a connector pod.")
 	// Default to production-grade logging. Override via --zap-log-level=debug.
 	opts := zap.Options{
 		Development: false,
@@ -81,6 +89,16 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	if originProbe {
+		// net/http can log unsolicited origin response bytes via the default logger.
+		log.SetOutput(io.Discard)
+		if err := health.Serve(ctrl.SetupSignalHandler(), workload.ProbeMountPath, workload.CAMountPath); err != nil {
+			setupLog.Error(err, "Failed to serve origin probes")
+			os.Exit(1)
+		}
+		return
+	}
 
 	if err := cloudflare.ValidateSiteID(siteID); err != nil {
 		setupLog.Error(err, "Invalid --site-id")
@@ -146,8 +164,9 @@ func main() {
 		}
 	}
 	if err := (&controller.CloudflareTunnelReconciler{
-		Base:      newBase("cloudflaretunnel-controller"),
-		APIReader: mgr.GetAPIReader(),
+		Base:       newBase("cloudflaretunnel-controller"),
+		APIReader:  mgr.GetAPIReader(),
+		ProbeImage: probeImage,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "cloudflaretunnel")
 		os.Exit(1)
@@ -163,6 +182,7 @@ func main() {
 
 	if err := (&controller.CloudflareExposureReconciler{
 		Base:                   newBase("cloudflareexposure-controller"),
+		APIReader:              mgr.GetAPIReader(),
 		HTTPRouteSourceEnabled: httpRouteSourceEnabled,
 		SiteID:                 siteID,
 	}).SetupWithManager(mgr); err != nil {
@@ -174,6 +194,13 @@ func main() {
 		Base: newBase("cloudflareaccesspolicy-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "cloudflareaccesspolicy")
+		os.Exit(1)
+	}
+	if err := (&controller.HealthReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "cloudflareexposure-health")
 		os.Exit(1)
 	}
 	if err := (&controller.CloudflareTunnelRouteReconciler{

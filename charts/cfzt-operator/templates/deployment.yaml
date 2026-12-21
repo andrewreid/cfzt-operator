@@ -40,6 +40,7 @@ spec:
             - --metrics-secure={{ .Values.metrics.secure }}
             {{- end }}
             - --leader-elect=true
+            - {{ printf "--probe-image=%s" (include "cfzt-operator.image" .) | quote }}
             - {{ printf "--site-id=%s" (required "site.id must identify a site registered with the coordinator" .Values.site.id | toString) | quote }}
             - {{ printf "--coordinator-url=%s" (required "coordinator.url must be the HTTPS URL of the coordinator" .Values.coordinator.url) | quote }}
             - --zap-log-level={{ .Values.logLevel }}

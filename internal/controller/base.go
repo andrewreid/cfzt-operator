@@ -80,13 +80,7 @@ func (b *Base) setReady(ctx context.Context, obj client.Object, conditions *[]me
 	if mutate != nil {
 		mutate()
 	}
-	if ready {
-		setCondition(conditions, ConditionReady, metav1.ConditionTrue, reason, message, generation)
-		setCondition(conditions, ConditionProgressing, metav1.ConditionFalse, reason, message, generation)
-	} else {
-		setCondition(conditions, ConditionReady, metav1.ConditionFalse, reason, message, generation)
-		setCondition(conditions, ConditionProgressing, metav1.ConditionTrue, reason, message, generation)
-	}
+	setReadinessConditions(conditions, generation, ready, reason, message)
 	if equality.Semantic.DeepEqual(before, obj) {
 		return nil
 	}

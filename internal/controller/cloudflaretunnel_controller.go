@@ -45,7 +45,8 @@ import (
 // CloudflareTunnelReconciler reconciles a CloudflareTunnel object
 type CloudflareTunnelReconciler struct {
 	Base
-	APIReader client.Reader
+	APIReader  client.Reader
+	ProbeImage string
 }
 
 func (r *CloudflareTunnelReconciler) tunnelReader() client.Reader {
@@ -171,6 +172,9 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+	if err := r.deleteTunnelProbeSecret(ctx, tunnel); err != nil {
+		return ctrl.Result{}, err
 	}
 	needsCleanup := controllerutil.ContainsFinalizer(tunnel, coordinatorCleanupFinalizer)
 	if tunnel.Status.TunnelId != "" || needsCleanup {

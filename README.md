@@ -218,6 +218,7 @@ Field notes:
 | `spec.origin.tls` | HTTPS server name, certificate verification and optional CA bundle. |
 | `spec.origin.http` | Host header override and HTTP/2 to an HTTPS origin. |
 | `spec.origin.timeouts` | TCP connect and TLS handshake limits, each in whole seconds from 1 to 3600. |
+| `spec.healthCheck` | Optional origin GET, timing and thresholds. See [application health checks](#application-health-checks). |
 | `spec.access.enabled` | Enables Cloudflare Access applications. |
 | `spec.access.applications[]` | Defines the Access applications to create. |
 | `spec.access.applications[].domains[]` | Ordered Access targets for that app; first entry is the primary Cloudflare app domain. |
@@ -261,6 +262,25 @@ kubectl -n kanidm create configmap identity-ca --from-file=ca.crt=./ca.crt
 ```
 
 The operator distributes the selected key to the tunnel's connectors. For safe rotation, first publish a bundle containing both roots, wait for reconciliation, replace the origin certificate, verify traffic, then remove the old root. See [origin trust and publication](docs/https-origins.md) for rollout and recovery.
+
+#### Application health checks
+
+Add this optional block to `CloudflareExposure.spec` to check the origin from each Ready connector, including on a warm standby.
+
+```yaml
+healthCheck:
+  httpGet:
+    path: /status
+    expectedStatusCodes: [200]
+  interval: 15s
+  timeout: 5s
+  failureThreshold: 3
+  successThreshold: 3
+```
+
+Use a lightweight, unauthenticated endpoint that reflects application readiness. A check goes directly to the configured origin using the same TLS name, CA bundle and HTTP settings. It never follows a redirect. The first check on a tunnel adds an authenticated sidecar and rolls the connector DaemonSet. Allow the operator to reach connector pod IPs on TCP 2001.
+
+With checks enabled, `Ready` requires healthy origin evidence as well as successful publication. `PublicationReady` keeps the original reconciliation result visible. A failed check leaves the ingress document, DNS, Access and failover policy in place. See [application health](docs/health-checks.md) for rollout, thresholds, conditions and metrics.
 
 #### Wildcard hostnames
 

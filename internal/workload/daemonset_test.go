@@ -1,6 +1,7 @@
 package workload
 
 import (
+	"reflect"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -8,6 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
+	"github.com/andrewreid/cfzt-operator/internal/health"
 	"github.com/andrewreid/cfzt-operator/internal/naming"
 )
 
@@ -86,6 +88,59 @@ func TestHostNetworkPropagates(t *testing.T) {
 	}
 	if ds.Spec.Template.Spec.DNSPolicy != corev1.DNSClusterFirstWithHostNet {
 		t.Fatalf("dnsPolicy = %q, want %q", ds.Spec.Template.Spec.DNSPolicy, corev1.DNSClusterFirstWithHostNet)
+	}
+}
+
+func TestOriginProbeSpec(t *testing.T) {
+	tunnel := testTunnel()
+	tunnel.Spec.Cloudflared.HostNetwork = true
+	ds := DaemonSet(tunnel, "token")
+	probe := &OriginProbe{Image: "operator:test", SecretName: "probe-secret", Checksum: "probe-checksum"}
+	ApplyOriginProbe(ds, probe)
+	ApplyCAProjections(ds, map[string]string{"ca-digest": "ca-configmap"})
+
+	template := ds.Spec.Template
+	spec := template.Spec
+	if !spec.HostNetwork || spec.DNSPolicy != corev1.DNSClusterFirstWithHostNet {
+		t.Fatal("probe must share the connector pod network and DNS policy")
+	}
+	if spec.AutomountServiceAccountToken == nil || *spec.AutomountServiceAccountToken || spec.ShareProcessNamespace != nil {
+		t.Fatal("probe pod must disable service account token automount and leave the process namespaces isolated")
+	}
+	if template.Annotations[ProbeChecksumAnnotation] != probe.Checksum || template.Annotations[TokenChecksumAnnotation] != TokenChecksum("token") {
+		t.Fatal("both the probe credentials and tunnel token must trigger restarts")
+	}
+	if len(spec.Containers) != 2 {
+		t.Fatalf("got %d containers, want connector and probe", len(spec.Containers))
+	}
+	connector, sidecar := spec.Containers[0], spec.Containers[1]
+	if sidecar.Name != ProbeContainerName || sidecar.Image != probe.Image || !reflect.DeepEqual(sidecar.Args, []string{"--origin-probe"}) {
+		t.Fatal("probe container has unexpected name, image or arguments")
+	}
+	if len(sidecar.Env) != 0 || len(sidecar.EnvFrom) != 0 || sidecar.ReadinessProbe != nil || sidecar.LivenessProbe != nil || sidecar.StartupProbe != nil {
+		t.Fatal("probe container must have no credential environment variables or Kubernetes health probes")
+	}
+	if len(sidecar.Ports) != 1 || sidecar.Ports[0].ContainerPort != health.Port {
+		t.Fatal("probe container port must match the probe server")
+	}
+	if !reflect.DeepEqual(sidecar.SecurityContext, hardenedSecurityContext()) {
+		t.Fatal("probe container must use the hardened security context")
+	}
+	caMount := corev1.VolumeMount{Name: CAVolumeName, MountPath: CAMountPath, ReadOnly: true}
+	probeMount := corev1.VolumeMount{Name: ProbeContainerName, MountPath: ProbeMountPath, ReadOnly: true}
+	if !reflect.DeepEqual(connector.VolumeMounts, []corev1.VolumeMount{caMount}) ||
+		!reflect.DeepEqual(sidecar.VolumeMounts, []corev1.VolumeMount{probeMount, caMount}) {
+		t.Fatal("containers must share the CA projection and only the probe may mount server credentials")
+	}
+	if len(spec.Volumes) != 2 || spec.Volumes[0].Secret == nil || spec.Volumes[0].Secret.SecretName != probe.SecretName {
+		t.Fatal("expected a probe Secret and CA projection")
+	}
+	wanted := []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}, {Key: "server.crt", Path: "server.crt"}, {Key: "server.key", Path: "server.key"}}
+	if !reflect.DeepEqual(spec.Volumes[0].Secret.Items, wanted) {
+		t.Fatal("only the CA and server keys may be projected from the probe Secret")
+	}
+	if connector.ReadinessProbe == nil || connector.LivenessProbe == nil || len(connector.Env) != 1 || connector.Env[0].Name != "TUNNEL_TOKEN" {
+		t.Fatal("connector must retain its readiness, liveness and tunnel token configuration")
 	}
 }
 
