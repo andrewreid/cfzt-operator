@@ -2,9 +2,7 @@ package cloudflare
 
 import "context"
 
-// cloudflare-go/v4 v4.6.0 does not surface a comment field on tunnel responses.
-// Tunnel ownership therefore stays on status.tunnelId; other resources carry
-// the source-uid tag markers.
+// Tunnel is the coordinator's view of a Cloudflare Tunnel.
 type Tunnel struct {
 	ID   string
 	Name string

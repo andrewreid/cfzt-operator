@@ -1,5 +1,11 @@
 # cfzt-operator implementation plan
 
+## Active programme
+
+The [coordinator contract](coordinator.md) supersedes the historic DNS design in slice 7. The Worker and its per-account Durable Object own Cloudflare mutations. [Verified HTTPS, CA delivery and shared tunnel publishing](https-origins.md) are implemented. The remaining stage 1 work includes authorization controls, periodic remote drift checks and live connector rollout testing. [Connector probes](health-checks.md) now provide application evidence without changing traffic ownership. [Kubernetes readiness gates and cross-site security comparisons](promotion-evidence.md) now support explicit acquisition constraints. [Health-aware geographic failover](health-aware-failover.md) now adds sustained local health, priority elections, cooldown, maintenance and manual failback. [Planned switchover](switchover.md) adds immutable source-initiated requests and public endpoint verification to HealthAware. Test both directions against two real clusters before recommending unattended failover. [Gateway API integration](gateway-api.md) adds validated listeners and direct route backends alongside existing Service and explicit origin support. [Exposure profiles](exposure-profiles.md) add shared defaults and verified TLS and Access requirements.
+
+See the [roadmap](roadmap.md) for the full delivery sequence, dependencies and acceptance criteria. The implementation history below records the earlier releases.
+
 ## 1. Context
 
 Operational plan for shipping the cfzt-operator MVP in five original product slices (Tunnel/connector → Exposure → sourceRef derivation → managed Access policies → private network CIDR routes), plus an interstitial engineering cleanup slice, a DR-failover slice, and a path-scoped Access applications slice. Source of truth for architecture, decisions D1–D27, CRD shapes, RBAC, and DoD lists is `spec.md`. Operating handbook (bootstrap, commands, delegation, code rules) is `AGENTS.md`. This plan turns those into ordered, single-session subtasks with cited spec sections and test names.

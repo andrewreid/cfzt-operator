@@ -27,6 +27,12 @@ func TestCloudflarePreflight(t *testing.T) {
 	defer cancel()
 
 	cfg := loadSmokeConfig(t)
+	coordinator := newCoordinatorClient(t, cfg, cfg.siteID, cfg.coordinatorToken)
+	coordinatorCtx := cloudflare.WithScope(ctx, cloudflare.Scope{
+		Kind: "Exposure", UID: "preflight-" + cfg.runSuffix, Hostname: "preflight-" + cfg.runSuffix + "." + cfg.testZone,
+	})
+	_, err := coordinator.Failover().Inspect(coordinatorCtx, cloudflare.FailoverInput{})
+	must(t, err, "authenticate smoke site to coordinator")
 	cfClient := newCloudflareClient(t, cfg)
 	zoneID := resolveZoneID(t, ctx, cfClient, cfg)
 
@@ -73,7 +79,12 @@ func TestCloudflarePreflight(t *testing.T) {
 }
 
 func TestCloudflareLifecycle(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
+	features := os.Getenv(envLifecycleFeatures) == "1"
+	timeout := lifecycleTimeout
+	if features {
+		timeout += 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 
 	cfg := loadSmokeConfig(t)
@@ -83,6 +94,9 @@ func TestCloudflareLifecycle(t *testing.T) {
 		cfg: cfg,
 		cf:  newCloudflareClient(t, cfg),
 		k8s: newKubeClient(t),
+	}
+	if features {
+		requireFeatureGatewayAPI(h)
 	}
 	h.cfg.zoneID = resolveZoneID(t, ctx, h.cf, cfg)
 	t.Cleanup(h.cleanup)
@@ -266,6 +280,14 @@ func TestCloudflareLifecycle(t *testing.T) {
 		h.waitDNSAbsent(ctx, "overlap wildcard DNS record", h.cfg.overlapWildcardHostname, conflictReadyTimeout)
 		h.waitAccessApplicationsAbsentFor(ctx, h.cfg.overlapWildcardHostname, conflictReadyTimeout)
 	})
+
+	if features && !t.Run("GatewayProfileHealthAndTrust", func(t *testing.T) {
+		featureHarness := *h
+		featureHarness.t = t
+		runFeatureLifecycle(&featureHarness, tunnelIDBefore)
+	}) {
+		return
+	}
 
 	t.Log("live Cloudflare smoke passed")
 }

@@ -13,7 +13,7 @@ const (
 	failoverLabelGroup     = "group"
 )
 
-// D26 failover observability. Metrics are labelled by the Exposure's
+// Failover observability. Metrics are labelled by the Exposure's
 // namespace/name and its failover group so an operator can chart which site
 // holds the lease over time and how often promotions / renewals happen.
 var (

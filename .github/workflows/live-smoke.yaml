@@ -1,6 +1,7 @@
 name: live smoke
 
 on:
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -14,18 +15,25 @@ env:
 
 jobs:
   live-cloudflare-smoke:
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+       (startsWith(github.ref, 'refs/heads/') || startsWith(github.ref, 'refs/tags/'))) ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.repo.fork == false &&
+       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association) &&
+       github.event.pull_request.user.login != 'dependabot[bot]' &&
+       github.actor != 'dependabot[bot]')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    concurrency: live-cloudflare-smoke
-    env:
-      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-      CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-      CF_TEST_ZONE: ${{ secrets.CF_TEST_ZONE || vars.CF_TEST_ZONE }}
-      CF_ZONE_ID: ${{ secrets.CF_ZONE_ID || vars.CF_ZONE_ID }}
-      CF_SMOKE_ROUTE_CIDR: ${{ vars.CF_SMOKE_ROUTE_CIDR }}
-      CF_SMOKE_ROUTE_CONFLICT_CIDR: ${{ vars.CF_SMOKE_ROUTE_CONFLICT_CIDR }}
+    timeout-minutes: 85
+    concurrency:
+      group: live-cloudflare-smoke
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -36,6 +44,16 @@ jobs:
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5
         with:
           version: ${{ env.HELM_VERSION }}
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: coordinator/package-lock.json
+
+      - name: install coordinator dependencies
+        working-directory: coordinator
+        run: npm ci
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
@@ -49,9 +67,6 @@ jobs:
           cache-from: type=gha,scope=operator-image
           cache-to: type=gha,mode=max,scope=operator-image
 
-      - name: validate Cloudflare smoke environment
-        run: go test -tags=live ./test/live -run '^TestCloudflarePreflight$' -count=1 -timeout=5m -v
-
       - name: create kind cluster
         uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa # v1.15.1
         with:
@@ -61,9 +76,78 @@ jobs:
       - name: load live smoke image
         run: kind load docker-image "${CANDIDATE_IMAGE_REPOSITORY}:${CANDIDATE_IMAGE_TAG}" --name "${LIVE_KIND_CLUSTER}"
 
-      - name: live smoke against Cloudflare
+      - name: install Gateway API standard CRDs
+        run: |
+          kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.1/standard-install.yaml
+          kubectl wait --for=condition=Established --timeout=120s \
+            crd/gatewayclasses.gateway.networking.k8s.io \
+            crd/gateways.gateway.networking.k8s.io \
+            crd/httproutes.gateway.networking.k8s.io \
+            crd/tlsroutes.gateway.networking.k8s.io
+
+      - name: deploy disposable Cloudflare coordinator
         env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || secrets.CF_API_TOKEN }}
+          CF_TEST_ZONE: ${{ secrets.CF_TEST_ZONE || vars.CF_TEST_ZONE }}
+          CF_ZONE_ID: ${{ secrets.CF_ZONE_ID || vars.CF_ZONE_ID }}
+        run: bash hack/live-ci-worker.sh setup
+
+      - name: live smoke against Cloudflare
+        timeout-minutes: 60
+        shell: bash
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_TEST_ZONE: ${{ secrets.CF_TEST_ZONE || vars.CF_TEST_ZONE }}
+          CF_ZONE_ID: ${{ secrets.CF_ZONE_ID || vars.CF_ZONE_ID }}
+          CF_SMOKE_ROUTE_CIDR: ${{ vars.CF_SMOKE_ROUTE_CIDR || '100.90.207.0/24' }}
+          CF_SMOKE_ROUTE_CONFLICT_CIDR: ${{ vars.CF_SMOKE_ROUTE_CONFLICT_CIDR || '100.90.208.0/24' }}
+          CF_SMOKE_FEATURES: '1'
+          CF_SMOKE_WILDCARD_ACCESS_OVERLAP: '1'
+          CF_SMOKE_HTTPS_ORIGIN: '1'
+          CF_SMOKE_EVIDENCE: '1'
+          CF_SMOKE_HEALTH_AWARE: '1'
+          CF_SMOKE_HEALTH_DNS: '1'
+          CF_SMOKE_SWITCHOVER: '1'
           CHART_REF: charts/cfzt-operator
           IMAGE_REPOSITORY: ${{ env.CANDIDATE_IMAGE_REPOSITORY }}
           IMAGE_TAG: ${{ env.CANDIDATE_IMAGE_TAG }}
-        run: go test -tags=live ./test/live -run '^TestCloudflareLifecycle$' -count=1 -timeout=30m -v
+        run: |
+          run_test() {
+            go test -tags=live ./test/live -run "^${1}$" -count=1 -timeout="$2" -v |
+              awk -v test_name="$1" '
+                { print; fflush() }
+                index($0, "--- PASS: " test_name " (") == 1 { passed = 1 }
+                /^[[:space:]]*--- SKIP:/ { skipped = 1 }
+                END {
+                  if (skipped || !passed) {
+                    print "Required live smoke did not pass: " test_name > "/dev/stderr"
+                    exit 1
+                  }
+                }
+              '
+          }
+
+          run_test TestCloudflarePreflight 5m
+          run_test TestCloudflareLifecycle 20m
+          run_test TestFailoverLifecycle 20m
+          run_test TestCloudflareHTTPSOriginConfiguration 5m
+          CF_EVIDENCE_GROUP="$CF_CI_EVIDENCE_GROUP" \
+            CF_EVIDENCE_HOSTNAME="$CF_CI_EVIDENCE_GROUP.$CF_TEST_ZONE" \
+            run_test TestFailoverEvidence 15m
+          CF_EVIDENCE_GROUP="$CF_CI_HEALTH_GROUP" \
+            CF_EVIDENCE_HOSTNAME="$CF_CI_HEALTH_GROUP.$CF_TEST_ZONE" \
+            run_test TestHealthAwareFailover 15m
+          CF_EVIDENCE_GROUP="$CF_CI_SWITCHOVER_GROUP" \
+            CF_EVIDENCE_HOSTNAME="$CF_CI_SWITCHOVER_GROUP.$CF_TEST_ZONE" \
+            run_test TestSwitchover 15m
+
+      - name: delete disposable Cloudflare coordinator
+        if: ${{ always() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || secrets.CF_API_TOKEN }}
+        run: bash hack/live-ci-worker.sh cleanup

@@ -20,6 +20,11 @@ Docker runtime:
   COLIMA_PROFILE=default                   default: default
   COLIMA_START_ARGS="--cpu 4 --memory 8"   optional extra start args
 
+Coordinator smoke configuration:
+  CF_COORDINATOR_URL, CF_COORDINATOR_TOKEN, CF_COORDINATOR_SITE_ID
+  failover also needs CF_COORDINATOR_PEER_TOKEN, CF_COORDINATOR_PEER_SITE_ID,
+  CF_SMOKE_FAILOVER_GROUP, and CF_SMOKE_FAILOVER_HOSTNAME.
+
 Route smoke overrides:
   CF_SMOKE_ROUTE_CIDR=100.64.207.0/24
   CF_SMOKE_ROUTE_CONFLICT_CIDR=100.64.208.0/24

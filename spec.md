@@ -45,29 +45,31 @@ These are resolved. Treat them as binding constraints, not options.
 | D2 | Operator **manages public DNS CNAMEs** by default. `CloudflareTunnel.spec.dns.manage: false` opts out completely — when off the operator creates **no** external DNS records and emits **no** external-dns annotations. |
 | D3 | **Superseded by D24.** Previously: `CloudflareAccessPolicy` CRD out of MVP; `CloudflareExposure.spec.access.policyRef.uuid` references existing Cloudflare Access policy by UUID. UUID-only binding remains supported alongside managed policies post-Slice 4. |
 | D4 | Cloudflared uses a **per-tunnel token**, retrieved by the operator and stored in an operator-managed Kubernetes Secret. No `cert.pem`. |
+| D28 | One coordinator per Cloudflare account, including single-site deployments. The operator validates and assembles desired state. Only the coordinator executes remote operations. Resource bindings in durable storage are required in addition to local status. This supersedes older local-only recovery and credential rules throughout the original implementation slices. |
 | D5 | The user interface is **CR-only**. `CloudflareExposure` is the workload-facing CR. There is no annotation controller in MVP. An annotation→Exposure convenience layer may be added post-MVP without changing the core. |
 | D6 | `CloudflareTunnel` is **cluster-scoped**. The cloudflared workload it manages is namespaced (default namespace `cfzt-system`, override via `spec.cloudflared.namespace`). |
 | D7 | Cloudflared is deployed as a **DaemonSet only** in MVP. Image is pinned in operator code to a specific version, overridable via `spec.cloudflared.image`. |
-| D8 | Conditions on every CRD are **`Ready` and `Progressing` only**. Detail goes in `Reason`/`Message`. No granular `*Ready` condition set. |
+| D8 | Every CRD retains `Ready` and `Progressing`. Failover Exposures report `ReadinessGatesReady`, `ConfigurationMatch`, `FailoverEligible` and `status.promotion` independently of the optional probe. An Exposure with an inline or inherited health check also reports publication, tunnel, DNS, origin, serving and local failover evidence. Its overall readiness requires successful publication and a healthy origin. Health evidence is observational for Automatic and Manual failover. `HealthPromotionReady` reports sustained evidence for observation and HealthAware elections. See [application health](docs/health-checks.md). |
 | D9 | **Superseded by D26.** Previously: **Multi-cluster is out of scope.** No cluster-name flag. Accidental-collision safety is provided per-resource as follows: **Access applications and DNS records** are tagged with the source CR's UID (`managed-by=cfzt-operator source-uid=<uid>`) — operator refuses to mutate any tagged resource whose UID does not match a current local CR. **Cloudflare Tunnels** are named `<spec.tunnelName>-cfzt-<hash8(metadata.uid)>` and tracked by tunnel ID in `CloudflareTunnel.status.tunnelId`. If `status.tunnelId` is missing, the operator may recover a tunnel with the exact generated name; legacy unsuffixed name matches still produce `Reason=ForeignTunnel` and require manual status repair or cleanup. The SDK (`cloudflare-go/v4` v4.6.0) does not surface a tunnel `comment` field, so tunnel ownership relies on the generated name plus local ID record rather than a CF-side tag. **Ingress rules inside the tunnel-config doc are NOT individually tagged** — see D11. |
-| D10 | Origin is **always explicit** on `CloudflareExposure.spec.origin` in MVP. There is no `defaultGatewayOrigin` field on `CloudflareTunnel`. Origin host may point at anything reachable from the cloudflared pods (in-cluster Service DNS, LAN hostname, public IP). Auto-derivation from HTTPRoute parentRefs is deferred. |
-| D11 | The tunnel-config doc is **single-writer per tunnel**. Exposure controllers do not call the configurations endpoint directly — they enqueue the owning tunnel, and the tunnel reconciler computes and writes the **full** ingress doc from all referencing Exposures. The doc is fully derived from K8s state every reconcile; the operator never adopts pre-existing rules and does not tag individual rules. **Last-write-wins.** Combined with D12 this is safe. |
+| D10 | Explicit external origins and Service defaults remain supported. [Native Gateway API](docs/gateway-api.md) adds opt-in `origin.routingMode` for Gateway listeners or direct route backends. Check current status on every resolution. Persist only the derived immutable hostname and source owner for these modes. Resolve destinations at runtime so dependency changes cannot become permanent overrides. Preserve legacy HTTPRoute hostname-only defaulting without a routing mode. |
+| D11 | The Tunnel controller is the single writer for each complete ingress document. It derives rules from the current Exposures and verified last-applied snapshots in Tunnel status, and submits them via the coordinator. It never adopts rules from Cloudflare. See [publication and recovery](docs/https-origins.md). |
 | D12 | **Leader election is required ON.** Together with D11 this guarantees one writer per tunnel-config doc per cluster. |
-| D13 | Cloudflare SDK: **`github.com/cloudflare/cloudflare-go/v4`** (auto-generated client). Wrapped behind an internal interface so a fake can be substituted for tests. Reference the [Cloudflare MCP server](https://github.com/cloudflare/mcp-server-cloudflare) for SDK method discovery during implementation. |
+| D13 | Controllers use `internal/cloudflare` for typed coordinator calls. The Worker alone holds management credentials. The direct SDK supports independent live-test inspection. |
 | D14 | Distribution: **Helm chart published as an OCI artifact to GHCR** (D17 for chart shape). Container image also on GHCR. Module path: `github.com/andrewreid/cfzt-operator`. |
-| D15 | API version is `v1alpha1`. Breaking changes are permitted without a conversion webhook. Safe targeted migrations may be implemented in reconcilers; otherwise the upgrade strategy is delete and recreate CRs after exporting manifests. |
+| D15 | API version is `v1alpha1`. Breaking changes are permitted without a conversion webhook. Use the [coordinated migration](README.md#migration-from-the-dns-lease-release) for the move from DNS leases. Preserve existing CRs, UIDs and status for ownership imports. |
 | D16 | **External (non-Kubernetes) origins are first-class.** A `CloudflareExposure` with no `sourceRef` and an explicit `origin` pointing at a LAN host, public IP, or any address reachable from the cloudflared pods is fully supported. Use case: keeping a Home Assistant / NAS / appliance tunnel in GitOps without making the device a Kubernetes Service. |
 | D17 | **Helm chart shape**: hand-written under `charts/cfzt-operator/`. CRDs live in `charts/cfzt-operator/crds/` for Helm 3 native handling (install-only; upgrades do not modify CRDs — matches D15 delete-recreate policy). Templates cover Deployment, ServiceAccount, ClusterRole, ClusterRoleBinding, RBAC for leases. `values.yaml` exposes image repo/tag/pullPolicy, replicas, resources, and logLevel. The chart always passes `--leader-elect=true`; D12 is not user-toggleable in shipped installs. CRDs are NOT installed by `helmify`-style generation — written by hand. |
 | D18 | **CI in scope.** GitHub Actions workflows: `ci.yaml` (lint + unit + envtest on PR), `live-smoke.yaml` (manual live Cloudflare smoke), `release.yaml` (manual versioned release → build + push image to GHCR + push Helm OCI chart to GHCR). |
 | D19 | **Per-controller `MaxConcurrentReconciles=1`** for all MVP controllers. Tunnel controller remains the single writer per process for the tunnel-config doc. |
-| D20 | **Cross-controller wiring**: Tunnel watches Exposure and TunnelRoute; Exposure watches Tunnel and AccessPolicy; AccessPolicy watches Exposure; TunnelRoute watches Tunnel. |
-| D21 | **Finalizer string**: `cfzt.reid.ee/finalizer` on all owning CRDs. |
+| D20 | Tunnel watches Exposure and TunnelRoute. Exposure watches Tunnel and AccessPolicy. AccessPolicy watches Exposure. TunnelRoute watches Tunnel. Exposure and Tunnel both track optional Gateway API dependencies and Services. Profile changes enqueue Exposure, Tunnel and health reconcilers. All three track CA references through profiles. |
+| D21 | All owning CRDs use `cfzt.reid.ee/finalizer`. Tunnels, routes and policies add `cfzt.reid.ee/coordinator-cleanup` before remote operations so deletion checks for pending creations even when status has no ID. |
 | D22 | **Minimum Kubernetes version: 1.27.** Required for stable CEL validation (`x-kubernetes-validations`) used by CRD schema (see `## CRD validation`). |
 | D23 | **GitOps caveat for Helm CRDs**: D17 places CRDs in `charts/cfzt-operator/crds/` (Helm 3 native install-only behaviour). ArgoCD users who render the chart and apply manifests via Application sync will see CRDs *not* upgraded on chart upgrade — matches D15 delete-and-recreate policy. Flux users should set `install.crds: Create` and `upgrade.crds: CreateReplace` with care, again matching D15. Document this in chart `NOTES.txt`. |
 | D24 | **`CloudflareAccessPolicy` CRD is in scope, ships in Slice 4.** Cluster-scoped CRD modelling reusable account-level Cloudflare Access policies with a structured rule subset (decisions: allow/deny/bypass/non_identity; rule types: email, email_domain, ip, everyone, service_token, geo; rule groups: include/exclude/require). Initial Slice 4 binding used `CloudflareExposure.spec.access.policyRef.name`; D27 removes that top-level shorthand and keeps the same `{uuid, name}` reference shape under `CloudflareExposure.spec.access.applications[].policies[].policyRef`. Name-colliding pre-existing CF policies are NOT auto-adopted (mirrors D9): `Reason=ForeignPolicy`. Deletion of a Policy CR is blocked while ≥1 `CloudflareExposure` references it (`Reason=BlockedByExposures`). Policy ownership is recorded via `status.policyId`; the CF-side policy carries `managed-by=cfzt-operator` and `source-uid=<CloudflareAccessPolicy.uid>` in its tags/decoration field (verify via Cloudflare MCP at implementation time — fall back to ID-only tracking like tunnels if no taggable field exists). |
 | D25 | **`CloudflareTunnelRoute` CRD is in scope, ships in Slice 5.** Cluster-scoped CRD modelling a single Cloudflare Tunnel private-network route (CIDR → tunnel binding). One CR → one CF route. `spec.tunnelRef.name` references a `CloudflareTunnel`; `spec.network` is a single IPv4 or IPv6 CIDR; `spec.virtualNetworkId` is optional. When unset, the operator omits `virtual_network_id` from Cloudflare route create/update/list calls and lets Cloudflare apply the account default VNet; it does not manage or resolve VNets in Slice 5. `spec.comment` is optional human text, capped to fit beside the compact operator ownership tag in Cloudflare's 100-character route comment. Ownership is recorded via `status.routeId`; the CF-side route `comment` MUST carry `managed-by=cfzt source-uid=<CloudflareTunnelRoute.uid>`. Pre-existing CF routes with the same target CIDR/VNet and no matching source-uid are NOT auto-adopted: `Reason=ForeignRoute`. Tunnel deletion is blocked while ≥1 `CloudflareTunnelRoute` references the tunnel: `Reason=BlockedByRoutes`. WARP / Cloudflare One Client Split Tunnels, Gateway network policies, private DNS, and packet-level validation remain deferred — this CRD only registers the route on the tunnel side. |
-| D26 | **Multi-cluster DR is in scope as a per-Exposure opt-in (supersedes D9).** Active-active and cross-cluster federation remain out of scope. Every operator process carries a **mandatory `--site-id`** (Helm `values.site.id`, sane default for clean single-site upgrades). Each cluster runs its own `CloudflareTunnel` (own `metadata.uid`, own generated name, own tunnel ID, own cloudflared DaemonSet), preserving the per-tunnel single-writer invariants (D11+D12+D19) **inside each cluster**. Cross-cluster coordination for a `CloudflareExposure` with `spec.failover` set is mediated by a **best-effort** Cloudflare **DNS TXT lease record** at `_cfzt-lease.<hash8(failover.group)>.<zone>`. Cloudflare DNS offers no conditional-write precondition nor TXT-uniqueness guarantee, so the lease is **not linearizable** — it is an optimistic, eventually-consistent coordination hint, **not a mutual-exclusion lock**. Correctness does not depend on lease atomicity. Safety rests on two properties: (1) a single public CNAME targets at most one tunnel ID, so two sites can never serve divergent origins; (2) a failed primary loses its `cloudflared` edge connection within seconds, so Cloudflare stops routing to its tunnel ID regardless of lease state. The lease's only job is to **damp CNAME flapping** between two healthy sites by electing a single writer. Simultaneous acquisition of an absent lease can transiently create duplicate TXT records; the controller detects `>1` group-owned record and **resolves deterministically** (among unexpired records the lowest `site-id` wins; losers delete their own duplicate and demote), converging to one record without human intervention. Unresolvable ambiguity **fails closed** (`Ready=False, Reason=LeaseConflict`, no shared write). Exactly one site holds the lease and is **Primary**; it alone writes the public DNS CNAME and the full Access application set for the hostname. Promotion is **automatic on lease TTL expiry** under the default `spec.failover.promotionPolicy: Automatic`. Setting **`promotionPolicy: Manual`** suppresses every automatic acquire — on TTL expiry *and* on an absent day-1 lease — so a Standby never promotes on a missed lease renewal alone; the **only** promotion trigger, including the first election, is then the `cfzt.reid.ee/force-promote` **token** annotation. This makes failover a deliberate act for warm-infra/cold-app stateful services (e.g. an app scaled to zero over an async CNPG replica) whose cutover must follow out-of-band recovery (DB promotion, scale-up). In either policy the emergency `cfzt.reid.ee/force-promote` token overrides expiry. A Manual Standby that declines to auto-promote reports `Ready=False, Reason=AwaitingPromotion` — no peer is serving and this site will not act, so the hostname is down pending the operator — and emits an `AwaitingManualPromotion` warning Event + sets `cfzt_failover_promotion_pending` so monitoring alerts that a deliberate cutover is required. (A *normal* Standby with a live peer stays `Ready=True, Reason=Standby`: the peer is serving.) The controller records the last-honored token in `status.failover` and never mutates the annotation, so a re-applied (GitOps) token does not replay. A recovered former primary that finds the lease held by another site **demotes itself to Standby** and does not auto-steal back. For failover-enabled Exposures the `source-uid` on the shared Access applications and public DNS CNAME is the **failover-group ID**, not the per-CR `uid`; ownership-tag verification accepts that group ID from either cluster. Two failover Exposures in the **same cluster** MUST NOT share a `group` (cluster-wide guard; controller surfaces `Reason=FailoverGroupConflict`, no CF write). `dns.manage: true` on the referenced `CloudflareTunnel` is **required**; the lease TXT reuses the existing `Zone:DNS:Edit` scope. `--site-id` must be **distinct per cluster**: a failover Exposure on a process still running the chart-default `site.id` goes `Ready=False, Reason=FailoverRequiresDistinctSiteID`. The collision-safety mechanics of the superseded D9 (generated tunnel names + `status.tunnelId`, source-uid tags on Access apps and DNS records, untagged ingress rules per D11) remain in force unchanged. |
-| D27 | **Path-scoped Access applications are in scope as an explicit per-Exposure app list (Slice 7).** `CloudflareExposure.spec.access.applications[]` is the only Access-enabled Exposure binding shape. The former top-level `spec.access.policyRef` shorthand is removed in `v1alpha1`; if retained in the schema for migration UX, it is rejected with `access.policyRef was removed in v1alpha1; use access.applications[]`. Each application entry owns one Cloudflare Access self-hosted application, one or more `self_hosted_domains` values equal to `spec.hostname` or a path under it, and an ordered list of policy refs. `access.enabled: true` requires non-empty `applications[]` and an explicit `spec.hostname`; HTTPRoute-derived hostnames are not accepted for Access-enabled Exposures in D27. The Exposure still owns exactly one tunnel ingress route and one DNS CNAME for `spec.hostname`; path scoping is an Access-app concern, not a tunnel-config concern. One hostname belongs to one `CloudflareExposure`; path-partitioning one hostname across multiple Exposures is out of scope. Cloudflare documents path specificity, path wildcards, and unsupported URL components. A live spike on 2026-06-02 confirmed Cloudflare accepts path primary domains (`host/v1/health`) and middle wildcards (`host/foo*/bar`), rejects multiple apps with the same bare primary `domain`, and that `List(domain=host, exact=true)` sees only the bare-host app while broad `List(domain=host)` sees bare and path apps. Therefore D27 discovery MUST NOT use `Exact=true`; it lists broadly (or list-all when needed) and client-side filters by canonical `domain` / `self_hosted_domains` under `spec.hostname`. |
+| D26 | Active-passive DR uses per-group state in an account-scoped SQLite Durable Object. Site-bound requests carry generations for shared changes. [Promotion evidence](docs/promotion-evidence.md) can constrain acquisition through namespaced Kubernetes conditions and a confirmed group fingerprint. [HealthAware](docs/health-aware-failover.md) adds mandatory matching, expiring evidence, drain and a bounded priority election. A namespaced, immutable `CloudflareFailoverRequest` on the current primary authorizes one bounded, voluntary HealthAware switchover. The coordinator requires explicit source permission, a confirmed source, fresh eligible target participation, matching settings, managed CNAME readback and site-specific HTTPS proof. Only an exact confirmed destination can succeed. Interrupted transfers never trigger automatic reversal. See [planned operations](docs/switchover.md) and [contract](docs/coordinator.md). All installations use the coordinator for Cloudflare management operations. |
+| D27 | **Path-scoped Access applications are in scope as an explicit per-Exposure app list (Slice 7).** `CloudflareExposure.spec.access.applications[]` is the only Access-enabled Exposure binding shape. The former top-level `spec.access.policyRef` shorthand is removed in `v1alpha1`; if retained in the schema for migration UX, it is rejected with `access.policyRef was removed in v1alpha1; use access.applications[]`. Each application entry owns one Cloudflare Access self-hosted application, one or more `self_hosted_domains` values equal to `spec.hostname` or a path under it, and an ordered list of policy refs. `access.enabled: true` requires non-empty `applications[]` and an explicit `spec.hostname`; Gateway API-derived hostnames are not accepted for Access-enabled Exposures in D27. The Exposure still owns exactly one tunnel ingress route and one DNS CNAME for `spec.hostname`; path scoping is an Access-app concern, not a tunnel-config concern. One hostname belongs to one `CloudflareExposure`; path-partitioning one hostname across multiple Exposures is out of scope. Cloudflare documents path specificity, path wildcards, and unsupported URL components. A live spike on 2026-06-02 confirmed Cloudflare accepts path primary domains (`host/v1/health`) and middle wildcards (`host/foo*/bar`), rejects multiple apps with the same bare primary `domain`, and that `List(domain=host, exact=true)` sees only the bare-host app while broad `List(domain=host)` sees bare and path apps. Therefore D27 discovery MUST NOT use `Exact=true`; it lists broadly (or list-all when needed) and client-side filters by canonical `domain` / `self_hosted_domains` under `spec.hostname`. |
+| D29 | [Exposure profiles](docs/exposure-profiles.md) are optional namespaced inputs. They own no remote state. Apply defaults after source resolution on an in-memory copy. Local timeouts win per field and an inline health check replaces the whole profile check. A profile can require verified HTTPS, a specific CA or an Access application covering the hostname. Withdraw conflicting or revoked routes. Use profile identity and generation to invalidate local evidence. Compare effective settings across sites. |
 
 ## Design philosophy
 
@@ -105,7 +107,7 @@ Supported:
 - Binding of pre-existing Access policies to Access applications by UUID (D3 / D24 — MVP Slices 1–2).
 - Managed `CloudflareAccessPolicy` CRD with structured rule subset (D24 — Slice 4).
 - Cluster-scoped `CloudflareTunnelRoute` CRD: private network CIDR-to-tunnel routes (D25 — Slice 5).
-- Active-passive multi-cluster DR via per-Exposure `spec.failover` + DNS TXT lease (D26 — Slice 6).
+- Active-passive multi-cluster DR via per-Exposure `spec.failover` + coordinator lease (D26 — Slice 6).
 - Path-scoped Cloudflare Access applications under one `CloudflareExposure` hostname (D27 — Slice 7).
 - External (non-K8s) origins (D16).
 - `Ready` and `Progressing` conditions on all CRDs (D8).
@@ -238,11 +240,11 @@ spec:
 
 When `sourceRef` is set and resolves to a same-namespace resource, the controller adds an `ownerReference` from the `CloudflareExposure` to the source resource. Deleting the source garbage-collects the Exposure, which fires the Exposure finalizer and cleans Cloudflare state.
 
-`origin` remains explicit even when `sourceRef` is present in MVP. Auto-derivation from Service ports / HTTPRoute backends is a Slice 3 convenience that fills `origin` defaults when fields are empty.
+For Service and Gateway API source resolution, see D10. Explicit origins without a source continue to work.
 
 ### With DR failover (Slice 6, D26)
 
-The same `CloudflareExposure` manifest is applied — via GitOps — to **two** clusters that both run cfzt-operator (each with its own `--site-id`) against the same Cloudflare account. `spec.failover.group` ties the two copies together as one logical exposure; whichever cluster holds the DNS TXT lease serves the hostname.
+The same `CloudflareExposure` manifest is applied — via GitOps — to **two** clusters that both run cfzt-operator (each with its own `--site-id`) against the same Cloudflare account. `spec.failover.group` ties the two copies together as one logical exposure; whichever cluster holds the coordinator lease serves the hostname.
 
 ```yaml
 apiVersion: cfzt.reid.ee/v1alpha1
@@ -270,7 +272,7 @@ spec:
   failover:
     group: jellyfin-dr             # identical on both clusters
     leaseSeconds: 60               # optional
-    promotionPolicy: Automatic     # optional; Automatic (default) | Manual
+    promotionPolicy: Automatic     # optional; Automatic (default) | Manual | HealthAware
 ```
 
 On the cluster holding the lease, `status.failover.role` is `Primary`; on the other it is `Standby` with `leaseOwner` naming the primary's site ID. See `## DR failover`.
@@ -289,7 +291,7 @@ spec:
     name: cloudflare-credentials
     keys:
       accountId: accountId           # default "accountId"
-      apiToken: apiToken             # default "apiToken"
+      coordinatorToken: coordinatorToken             # default "coordinatorToken"
   tunnelName: homelab-rke2           # human base name; CF name becomes homelab-rke2-cfzt-<hash8(uid)>
   dns:
     manage: true                     # D2 default
@@ -327,13 +329,13 @@ Kubebuilder markers (non-exhaustive):
 
 `CloudflareTunnel` controller responsibilities:
 
-1. Resolve Cloudflare credentials from the referenced Secret.
-2. Reconcile tunnel identity (see D9 + `## Ownership and deletion semantics`): desired Cloudflare name is `<spec.tunnelName>-cfzt-<hash8(metadata.uid)>`. If `status.tunnelId` is set, `Get(id)` and verify the name is desired, or rename legacy `spec.tunnelName` to the desired generated name. If unset, recover exactly one generated-name tunnel by writing its ID to status; a legacy unsuffixed match remains `Ready=False, Reason=ForeignTunnel`; otherwise create the generated-name tunnel.
+1. Resolve coordinator credentials from the referenced Secret.
+2. Reconcile tunnel identity (see D9 + `## Ownership and deletion semantics`): desired Cloudflare name is `<spec.tunnelName>-cfzt-<hash8(metadata.uid)>`. If `status.tunnelId` is set, `Get(id)` and verify the name is desired, or rename legacy `spec.tunnelName` to the desired generated name. If unset, recover exactly one bound generated-name tunnel by writing its ID to status; a legacy unsuffixed match remains `Ready=False, Reason=ForeignTunnel`; otherwise create the generated-name tunnel.
 3. Store the Cloudflare tunnel ID in `status.tunnelId`.
-4. Retrieve the tunnel token (D4) via the SDK and create/update the token Secret. Record its name in `status.tokenSecretRef`.
+4. Retrieve the tunnel token (D4) through the coordinator and create/update the token Secret. Record its name in `status.tokenSecretRef`.
 5. Create or update the cloudflared DaemonSet (D7) in `spec.cloudflared.namespace`. Stamp a token-checksum annotation on the pod template so token rotations roll the workload.
-6. List all `CloudflareExposure` resources referencing this tunnel; compute desired ingress doc; PUT it.
-7. Write per-Exposure route hashes into Tunnel `status.routes[]` keyed by Exposure UID.
+6. Validate each referencing Exposure, plan the complete document and stage immutable CA copies. Wait for the connector rollout before publishing new CA paths. Persist the pending hash before any PUT.
+7. Record the accepted document hash and per-Exposure snapshots in Tunnel `status.routes[]` in the same status update that clears the pending hash. Retire obsolete CA copies once their mounts are gone.
 8. Set `Ready=True` once tunnel exists, token Secret exists, DaemonSet has at least one ready pod, and the latest ingress write succeeded.
 
 ### CloudflareExposure (namespaced)
@@ -369,7 +371,9 @@ spec:
   failover:                          # optional; Slice 6 (D26). Cross-cluster active-passive DR.
     group: jellyfin-dr               # required when failover present; logical-exposure identity
     leaseSeconds: 60                 # optional; default 60, min 30, max 600
-    promotionPolicy: Automatic       # optional; Automatic (default) | Manual
+    promotionPolicy: Automatic       # optional; Automatic (default) | Manual | HealthAware
+    configurationPolicy: Observe     # optional, Observe (default) or RequireMatch
+    readinessGates: []               # optional, up to eight local condition checks
 status:
   cloudflare:
     accessApplications: []           # Slice 7 (D27); Access app IDs, keyed by name
@@ -448,14 +452,16 @@ Kubebuilder markers:
    - Before any create/update/delete, list the relevant remote Access apps without `Exact=true`, canonicalize every remote and desired target, and validate every desired target for foreign ownership. If any target conflicts, surface `HostnameConflict` before mutating so a partially-created app set is not left behind.
    - Delete owned Access applications that are no longer desired by discovering owned live apps under `spec.hostname`, not only by trusting status-tracked IDs. For failover Primary cleanup, also discover group-owned apps under `spec.hostname` because a newly-promoted site may not have the former Primary's `status.cloudflare.accessApplications[]` entries. Never delete or mutate foreign-tagged apps.
 4. Ensure the proxied DNS CNAME exists for `spec.hostname` → `<tunnelId>.cfargotunnel.com` when the tunnel has `dns.manage: true`.
-5. Enqueue the referenced `CloudflareTunnel` so the tunnel reconciler updates the ingress doc (D11).
+5. The Tunnel controller watches the Exposure independently and publishes the shared ingress document (D11).
 6. Read back the route placement from the tunnel's `status.routes[]` and record `publicHostnameRouteHash` in this Exposure's status.
 7. Set `Ready=True` once Access (if enabled), DNS (if managed), and the published route are all in their desired state. For failover Exposures, this applies to the Primary path; a Standby reports `Ready=True, Reason=Standby` when the live lease names another site and this site's own tunnel/connector is warm enough to take over, without requiring local Access app status entries.
 8. On deletion, run a finalizer (`cfzt.reid.ee/finalizer`) that removes DNS record + every owned Access app, then enqueues the tunnel for ingress-doc update.
 
 `access.enabled: false` skips Access application creation and removes owned live Access apps under the hostname if Access is disabled after previously being enabled; the hostname is reachable without auth.
 
-When `spec.failover` is set (Slice 6, D26), the controller first reads the DNS TXT lease and determines its role **before** steps 3–4. A **Standby** writes `status.failover` and returns without touching the Access application set or public DNS CNAME; a **Primary** proceeds through steps 3–4, using the failover-group ID as the `source-uid` on every Access app and the DNS record, and runs a lease-renewal loop. Promotion validates the full desired Access application set before the CNAME is changed; if policy refs are not ready or any Access target conflicts, the controller fails closed and leaves the public CNAME unchanged. Promotion, demotion, and split-brain handling are specified in `## DR failover`.
+For HTTPS, advanced origin options or an existing route change, require the desired route hash in Tunnel status before steps 3 and 4. A pending ingress write blocks new promotions and public mutations. A valid primary waiting for publication may renew a live lease without acquiring a new one. A warm standby requires its accepted route.
+
+For failover, obtain a live role decision before performing shared Access and DNS operations. See [DR failover](#dr-failover).
 
 ### CloudflareAccessPolicy (cluster-scoped)
 
@@ -472,7 +478,7 @@ spec:
     namespace: cfzt-system          # required; cluster-scoped CR has no implicit namespace
     keys:
       accountId: accountId          # default "accountId"
-      apiToken: apiToken            # default "apiToken"
+      coordinatorToken: coordinatorToken            # default "coordinatorToken"
   policyName: family-only           # base name; Cloudflare name becomes "family-only-cfzt"
   decision: allow                   # allow | deny | bypass | non_identity
   rules:
@@ -521,7 +527,7 @@ Kubebuilder markers:
 
 `CloudflareAccessPolicy` controller responsibilities:
 
-1. Resolve Cloudflare credentials from the referenced Secret (same shape as Tunnel; namespace stored on the field).
+1. Resolve coordinator credentials from the referenced Secret (same shape as Tunnel; namespace stored on the field).
 2. Reconcile policy identity by ID-record: if `status.policyId` is set, `Get(id)` and verify name matches desired Cloudflare name (`<spec.policyName | metadata.name>-cfzt`); if unset, zero same-name hits → create, one same-name exact rule-shape match → recover into status, any mismatch → `Ready=False, Reason=ForeignPolicy`, no mutation.
 3. Compare desired rules JSON against `status.observedRulesHash`; on mismatch, `Update` the CF policy and rewrite the hash.
 4. List `CloudflareExposure` CRs referencing this Policy CR by `spec.access.applications[].policies[].policyRef.name`; populate `status.referencedBy[]` and `status.referencedByCount`.
@@ -576,11 +582,13 @@ CRD fields are validated by `+kubebuilder:validation:*` markers and `x-kubernete
 
 `CloudflareExposure`:
 
-- `spec.hostname`: required, pattern matching RFC 1123 subdomain (`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$`).
+- `spec.hostname`: required unless derived from a Gateway API source with Access disabled. Native modes need a concrete hostname. The hostname must be an RFC 1123 subdomain (`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$`).
 - `spec.tunnelRef.name`: required, minLength 1.
-- `spec.origin`: required in MVP (CEL rule asserts presence; Slice 3 relaxes when `sourceRef` is set).
+- `spec.profileRef.name` optionally selects a CloudflareExposureProfile in the same namespace. See D29.
+- `spec.origin` is required unless a Service source provides defaults.
 - `spec.origin.protocol`: enum `http|https`.
-- `spec.origin.host`: required when `spec.origin` present, minLength 1.
+- `spec.origin.host` is a DNS name or IP address after source resolution.
+- `spec.origin.routingMode` selects `Gateway` or `Backend`. See D10 for validation, including `spec.sourceRef.sectionName` and protocol requirements.
 - `spec.origin.port`: int, 1–65535.
 - `spec.access.enabled`: bool, default `false`.
 - `spec.access.policyRef`: removed in D27. If retained temporarily in the schema for migration messaging, any presence is rejected with `access.policyRef was removed in v1alpha1; use access.applications[]`.
@@ -595,7 +603,10 @@ CRD fields are validated by `+kubebuilder:validation:*` markers and `x-kubernete
 
 - `spec.failover.group` (Slice 6, D26): required when `spec.failover` is present; RFC 1123 label pattern (`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`); minLength 3, maxLength 63.
 - `spec.failover.leaseSeconds` (Slice 6, D26): optional int, default 60, minimum 30, maximum 600.
-- `spec.failover.promotionPolicy` (Slice 6, D26): optional enum `Automatic|Manual`, default `Automatic`. `Manual` suppresses every automatic lease acquire (expiry and day-1 absent alike); promotion then requires the `cfzt.reid.ee/force-promote` token. No cross-resource read, so it is a plain enum/default — no CEL.
+- `spec.failover.promotionPolicy` (Slice 6, D26): optional enum `Automatic|Manual|HealthAware`, default `Automatic`. `Manual` suppresses every automatic lease acquire (expiry and day-1 absent alike); promotion then requires the `cfzt.reid.ee/force-promote` token. HealthAware requires an inline or inherited `healthCheck` and enforces matching regardless of the configuration policy default.
+- `spec.failover.health` requires an inline or inherited `healthCheck`. Under Automatic or Manual it enables local observation only. `healthyFor` and `unhealthyFor` default to 30s and 60s. HealthAware also supports per-site `priority` (0–1000), `maintenance` (default false), `failback.policy` (Manual only) and `cooldown` (default 10m). Hold durations and cooldown accept whole seconds from 1s through 24h.
+- `spec.failover.configurationPolicy` defaults to `Observe`. Selecting `RequireMatch` on a primary makes enforcement persistent for the group. New strict groups need authorized bootstrap. A protected takeover requires matching confirmed evidence even with a force token.
+- `spec.failover.readinessGates` requires all listed conditions on acquisition. Each gate specifies `apiVersion`, `kind`, `name` and `condition`. The expected `status` defaults to `"True"` and may be `"False"`. The assessment age limit `maxAge` defaults to 5m (1s through 24h). Optional `maxDataAge` limits the age of verified data (1s through 720h). Administrators grant get-only access for specific resources and namespaces.
 - The requirement that `spec.failover` needs the referenced `CloudflareTunnel` to have `dns.manage: true` is **not** expressible in CEL (cross-resource read) and is enforced in the controller: a failover Exposure on an unmanaged-DNS tunnel goes `Ready=False, Reason=FailoverRequiresManagedDNS` and does not write a lease.
 
 `CloudflareTunnel`:
@@ -603,7 +614,7 @@ CRD fields are validated by `+kubebuilder:validation:*` markers and `x-kubernete
 - `spec.tunnelName`: required, minLength 1, maxLength 106. Effective Cloudflare tunnel name is `<spec.tunnelName>-cfzt-<hash8(metadata.uid)>`, capped to the existing 120-character budget.
 - `spec.credentialsSecretRef.name`: required.
 - `spec.credentialsSecretRef.keys.accountId`: optional, default `accountId`, maxLength 253.
-- `spec.credentialsSecretRef.keys.apiToken`: optional, default `apiToken`, maxLength 253.
+- `spec.credentialsSecretRef.keys.coordinatorToken`: optional, default `coordinatorToken`, maxLength 253.
 - Credentials Secret namespace is always `spec.cloudflared.namespace` (default `cfzt-system`); the API intentionally stores that namespace once.
 - `spec.dns.manage`: bool, default `true`.
 - `spec.cloudflared.image`: image-reference pattern allows an optional registry port, not allowed to end `:latest`.
@@ -613,7 +624,7 @@ CRD fields are validated by `+kubebuilder:validation:*` markers and `x-kubernete
 - `spec.credentialsSecretRef.name`: required.
 - `spec.credentialsSecretRef.namespace`: required, RFC 1123 subdomain (cluster-scoped CR — namespace is stored on the field, not inherited).
 - `spec.credentialsSecretRef.keys.accountId`: optional, default `accountId`, maxLength 253.
-- `spec.credentialsSecretRef.keys.apiToken`: optional, default `apiToken`, maxLength 253.
+- `spec.credentialsSecretRef.keys.coordinatorToken`: optional, default `coordinatorToken`, maxLength 253.
 - `spec.policyName`: optional base name; Cloudflare policy name is always `<spec.policyName | metadata.name>-cfzt`; allowed charset matches CF Access policy name rules; maxLength 120.
 - `spec.decision`: required, enum `allow|deny|bypass|non_identity`.
 - `spec.rules.include`, `spec.rules.exclude`, `spec.rules.require`: optional lists of rule items (default `[]`).
@@ -630,7 +641,7 @@ CRD fields are validated by `+kubebuilder:validation:*` markers and `x-kubernete
   - IPv4 CIDR pattern `^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$`
   - IPv6 CIDR pattern (compressed form accepted) `^([0-9a-fA-F:]+)/([0-9]|[1-9][0-9]|1[0-1][0-9]|12[0-8])$`
 - Controller validation MUST parse the CIDR with `net/netip.ParsePrefix` for both IPv4 and IPv6, reject non-canonical-invalid addresses missed by regex (for example IPv4 octets >255), and compare routes using the masked canonical CIDR string.
-- `spec.virtualNetworkId`: optional, general UUID pattern when set. Explicit empty string is accepted as unset. When unset, the operator omits `virtual_network_id` from Cloudflare route SDK params. Clearing a previously set value is rejected; delete and recreate the route to return to the account default VNet.
+- `spec.virtualNetworkId`: optional, general UUID pattern when set. Explicit empty string is accepted as unset. When unset, the operator omits `virtual_network_id` from Cloudflare route requests. Clearing a previously set value is rejected; delete and recreate the route to return to the account default VNet.
 - `spec.comment`: optional, maxLength 34. Cloudflare route comments are max 100 chars; the compact ownership prefix `managed-by=cfzt source-uid=<36-char uid>` plus ` | ` leaves 34 chars for user text.
 - Immutability CEL: `spec.tunnelRef.name` is immutable post-creation (routes do not migrate between tunnels via spec edit; delete + recreate). `spec.network` and non-empty `spec.virtualNetworkId` changes are mutable; the controller preflights target CIDR/VNet conflicts before `Edit`. Clearing `spec.virtualNetworkId` after it has been set is rejected because Slice 5 deliberately omits `virtual_network_id` when unset and does not send an API null to move a route back to the account default VNet.
 
@@ -647,9 +658,11 @@ CloudflareExposure controller
 
 CloudflareTunnel controller
   lists all CloudflareExposures with spec.tunnelRef.name == this tunnel's name,
-  computes the desired ingress[] array (deterministic ordering by hostname),
-  PUTs the new doc (last-write-wins; safe due to D11+D12+D19),
-  writes per-Exposure route hashes back to its own status.routes[].
+  plans validated rules and same-identity fallback snapshots in specificity order,
+  stages immutable trust bundles and checks the connector rollout,
+  records the pending document hash before submitting a changed document,
+  records accepted rules and hashes together after success,
+  retires superseded CA projections and their owned ConfigMaps.
 ```
 
 The Exposure controller MUST NOT call the tunnel-configurations endpoint. The Tunnel controller MUST NOT directly modify Exposure CRs (writes its own status only; Exposure reconciles re-read via D20 watch).
@@ -667,142 +680,14 @@ Cross-controller watches (D20):
 
 ## DR failover
 
-D26 adds active-passive disaster-recovery across two (or more) clusters that run cfzt-operator against the **same Cloudflare account** with **identical GitOps state**. The goal: when the cluster currently serving a hostname fails, a standby cluster takes over the public surface; when the failed cluster recovers, it learns it is no longer the authoritative writer and stands down without thrashing Cloudflare state.
+The coordinator stores an owner, site-bound tunnel ID, expiry and increasing generation for each failover group. Deploy one coordinator per account. All participating sites use that same endpoint with distinct authenticated site IDs. The operator still enforces one Exposure per group per cluster and keeps the standby connector and ingress ready. Group members share a single hostname, a proxied CNAME and a set of Access applications bearing the group's ownership marker.
 
-This is **opt-in per Exposure** and changes nothing for Exposures without `spec.failover`.
+The [coordinator contract](docs/coordinator.md) defines the operations. A site checks local evidence and calls DecideV2 for Automatic or Manual and DecideV3 for HealthAware before shared resource reconciliation. Confirmation follows successful ingress, Access and DNS publication. Replacing a proposal advances the generation to reject delayed requests. The coordinator uses its own time to renew a live owner at half the lease interval. Automatic permits acquisition when the group has no live owner and all required evidence passes. Manual waits for an authorized, fresh `cfzt.reid.ee/force-promote` token, including on first deployment. Operators report the decision in status. The primary supplies its current generation on shared changes and the coordinator checks authority again before execution. A former owner has no permission to mutate shared resources.
 
-### Site identity
+Deletion inspects current authority before cleanup. The current owner cleans owned DNS and Access before relinquishment. A standby leaves shared resources alone. Credential failure or uncertain ownership blocks destructive cleanup. On coordinator loss the operators retry. Existing connector pods and public routing continue independently. Cloudflare mutations and object storage cannot commit atomically, so inspect the actual resource after an uncertain outcome. Expiry and promotion do not terminate old connections or fence application writers.
 
-Every operator process is started with a **mandatory `--site-id=<stable string>`** (for example `homelab-primary`, `homelab-dr`). It is surfaced via Helm `values.site.id`, which carries a sane default so existing single-site installs upgrade cleanly without a values change. The site ID is the identity a cluster writes into the lease record and compares against on every reconcile. It is validated as non-empty at manager boot; an empty value is a fatal start-up error (there is no per-Exposure `SiteIDMissing` reason — identity is a process-level invariant).
+The Durable Object replaces the former DNS TXT mechanism completely. Use the coordinated cutover in the README. Simultaneous legacy and new deployments can each elect an owner and must be avoided.
 
-### Per-cluster tunnels (warm standby)
-
-Each cluster owns its **own** `CloudflareTunnel`: distinct `metadata.uid` → distinct generated Cloudflare name → distinct tunnel ID → distinct cloudflared DaemonSet. The per-tunnel single-writer invariants (D11+D12+D19) are therefore untouched inside each cluster — no cluster ever writes another cluster's tunnel-config doc.
-
-Standby clusters keep their tunnel and cloudflared DaemonSet **running and connected to the Cloudflare edge** (warm). Failover is then a DNS CNAME swap, not a connector cold-start; RTO is bounded by Cloudflare edge propagation rather than pod scheduling.
-
-### `CloudflareExposure.spec.failover`
-
-```yaml
-spec:
-  failover:
-    group: jellyfin-dr         # required when the block is present; logical-exposure identity
-    leaseSeconds: 60           # optional; default 60, min 30, max 600
-    promotionPolicy: Automatic # optional; Automatic (default) | Manual
-```
-
-`group` is an explicit, user-supplied identifier. Exposures sharing the same `group` across clusters are treated as **one logical exposure**. It is deliberately **not** derived from `spec.hostname` so that renaming a hostname does not silently break the failover relationship. Two failover-enabled Exposures in the **same cluster** MUST NOT share a `group` (controller surfaces `Reason=FailoverGroupConflict`, no CF write). The guard is cluster-wide, not per-namespace: the lease name carries no namespace and all Exposures in a cluster share one `--site-id`, so two same-group members in one cluster would resolve to the same lease record and each read it as self-owned with no mutual exclusion. The legitimate cross-cluster pair lives in separate apiservers, so each operator only ever lists its own cluster and never trips this guard.
-
-Failover requires the referenced `CloudflareTunnel` to have `dns.manage: true`. With `dns.manage: false` the operator creates no DNS records and has no lease substrate, so the Exposure goes `Ready=False, Reason=FailoverRequiresManagedDNS` and writes no lease (see `## CRD validation`). `access.enabled: false` is allowed: there is no Access application set to coordinate, but the lease still arbitrates which cluster owns the public DNS CNAME.
-
-`promotionPolicy` selects the promotion trigger and is orthogonal to the (future) coordination-substrate `mode` axis (see `### Non-goals`):
-
-- **`Automatic`** (default; empty ⇒ Automatic) — the liveness-driven behaviour: a Standby auto-acquires an expired or absent lease. Correct for stateless / warm-replica services that can serve the instant the primary stops renewing.
-- **`Manual`** — the Standby **never** auto-acquires, on lease expiry **or** on an absent day-1 lease. The sole promotion trigger, including the first election, is the `cfzt.reid.ee/force-promote` token. The lease read/write, renewal of a self-held lease, split-brain demotion, and duplicate-lease resolution are all unchanged — only the two automatic acquire transitions are gated off.
-
-`Manual` exists because the operator's failover is a single control-plane act — a CNAME + Access-app swap to the standby's already-warm tunnel — and knows nothing about the app-plane underneath. For a warm-infra/cold-app stateful service (app `replicas=0` over an async-streaming CNPG replica) an automatic, liveness-only cutover on a missed lease renewal would point the public hostname at a cold origin (502s) and an unpromoted, read-only database — and would do so on a transient WAN blip with no operator decision and no recovery tasks run. With `Manual`, the recovery runbook (promote CNPG replica → primary, scale the app `0→N`, wait ready) **ends** with applying the force-promote token, which becomes the single, last, deliberate switch. The operator stays in its lane (DNS / Access / tunnel) and never probes origins, so this works for external / LAN origins too. While a `Manual` Standby is declining to auto-promote (expired peer lease, or absent un-elected lease) it reports `Ready=False, Reason=AwaitingPromotion`: unlike a normal Standby — where the peer is serving — here no site is serving and this one will not act, so the hostname is **down** until the operator force-promotes. It also raises a Warning `AwaitingManualPromotion` Event and sets `cfzt_failover_promotion_pending=1`; alert off any of the three. (`Ready=False` is deliberate: this path returns before the Access/DNS reconcile, so it neither serves nor proves publishability — the force-promote that follows revalidates the full Access set and fails closed on bad policy refs.)
-
-### Lease record
-
-The lease lives in a Cloudflare **DNS TXT record** so it needs no infrastructure beyond the DNS access the operator already holds (D2 / `Zone:DNS:Edit`). Location:
-
-```text
-_cfzt-lease.<hash8(failover.group)>.<zone>
-```
-
-`<zone>` is resolved by the same longest-suffix zone match used for the public hostname (`## DNS management`). `hash8(failover.group)` keeps the record name bounded and avoids leaking the group string into DNS. Payload (single TXT string):
-
-```text
-v=1 site=<site-id> tunnel=<tunnelId> exp=<unix-epoch> renewed=<unix-epoch>
-```
-
-- `site` — the lease holder's `--site-id`.
-- `tunnel` — the holder's Cloudflare tunnel ID. Lets a standby observer know which tunnel ID the public CNAME currently targets (split-brain diagnostics).
-- `exp` — lease expiry, `renewed + leaseSeconds`.
-- `renewed` — last successful renewal time.
-
-### Lease write protocol (best-effort, not atomic)
-
-**Cloudflare DNS provides no conditional-write precondition and no TXT-uniqueness guarantee.** There is no `record_id`-conditioned update and no "create if absent". The lease is therefore an *optimistic* coordination record, not a compare-and-swap lock; the protocol is designed to **converge** and to **fail closed**, not to be linearizable. Each reconcile:
-
-1. **List** the lease TXT records at the lease name and filter to group-owned ones (`MatchesComment` with the failover-group ID).
-2. **Count**:
-   - `0` records → no lease. Acquire path: `Create` the lease, then **read back** (step 4).
-   - `1` record → the normal case. Feed it to the role state machine; on a write (acquire/renew) `Update` by its `record_id`, then read back (step 4).
-   - `>1` records → a create race produced duplicates. **Resolve deterministically** (see `### Duplicate-lease resolution`).
-3. **Renew / acquire** writes the desired payload. Because the write is not conditional, two sites racing from an absent lease can both `Create`; that is expected and handled by steps 2/4, not prevented.
-4. **Read-back verification**: after any acquire/renew write, re-list. If `>1` group-owned record now exists, resolve (step 2 `>1`). If the surviving single record is not this site's, this site lost the race → demote to Standby. This bounds the dual-writer window to roughly one reconcile.
-
-`record_id` is used only as the address for `Update`/`Delete` of a record this site has just observed; it is **not** a precondition and confers no atomicity. The `MatchesComment` ownership check is the guard that keeps the controller from ever touching a foreign (non-group) TXT record at the lease name.
-
-### Duplicate-lease resolution
-
-When `>1` group-owned lease records exist at the lease name, every site computes the **same** winner from the record set, so resolution is deterministic and needs no coordination:
-
-1. Among **unexpired** records, the winner is the one with the lexicographically-lowest `site`; if all are expired, the lowest `site` across all records wins; ties on `site` break on lowest `record_id`.
-2. If this site is the winner, it **deletes the other** group-owned duplicates by `record_id` and keeps its own.
-3. If this site is not the winner, it **deletes only its own** duplicate (if present) and demotes to Standby; it never touches the winner's record.
-
-Both sites perform idempotent deletes (`ErrNotFound` tolerated), so the set converges to a single record within a reconcile or two. If duplicates persist beyond resolution (e.g. a record cannot be parsed), the controller **fails closed**: `Ready=False, Reason=LeaseConflict`, no shared Access/DNS write, requeue 30s. This race only arises from simultaneous acquisition of an *absent* lease (a cold start); renewals operate on the single owned record and never create duplicates.
-
-### Role state machine
-
-```text
-Unknown ──read lease──▶ Standby ──acquire (expiry or force token)──▶ Primary
-                          ▲                                           │
-                          └──────── lease lost / observed foreign ────┘
-```
-
-- **Unknown** — initial, before the first lease read.
-- **Standby** — lease held by another unexpired site. The controller writes status (`role`, `leaseOwner`, `leaseExpiresAt`, `observedPrimaryTunnelId`) and **returns without touching the shared Access application set or public DNS CNAME**. It continues to reconcile its own tunnel + connector (warm).
-- **Primary** — this site holds the lease. It writes the public DNS CNAME (pointing at its own `<tunnelId>.cfargotunnel.com`) and the full Access application set, and runs a renewal loop renewing at `leaseSeconds/2`.
-
-**Promotion (auto):** *Only under `promotionPolicy: Automatic` (the default).* A Standby that observes `now > leaseExpiresAt + jitter` attempts an acquire (`Create` if absent / `Update` of the expired record), then read-back verifies. Under `promotionPolicy: Manual` this transition is gated off entirely — the Standby stays Standby (`Reason=AwaitingPromotion`) until a force-promote token arrives, including for the day-1 absent-lease election. Success means the site is allowed to write the shared surface, not that it can skip normal desired-state validation: it resolves every Access policy ref, discovers every relevant Access app, validates the full desired app set for foreign conflicts, then writes Access + DNS, sets `role=Primary`, emits `PromotedToPrimary`, and renews at `leaseSeconds/2`. If Access validation fails, it leaves the public CNAME unchanged and reports the specific blocking reason.
-
-**Promotion (manual):** the `cfzt.reid.ee/force-promote` annotation carries a caller-chosen **token** (timestamp, nonce, UUID — any non-empty value). A Standby attempts an acquire **regardless of expiry** only when the annotation token differs from `status.failover.lastForcePromoteToken`. On a successful acquire the controller records the token in `status.failover.lastForcePromoteToken` and emits `ForcePromoted`; it **does not modify the annotation**. A GitOps reconcile that re-applies the same token is therefore ignored (no replay). To force again, change the token. This is an emergency tool; the split-brain risk is the operator's responsibility.
-
-**Demotion (returning primary):** a recovered former primary reconciles and reads the lease **before writing anything**. If `leaseOwner != my site-id`, it emits `DemotedToStandby`, sets `role=Standby`, and performs **no** Cloudflare writes for the shared hostname. It never auto-steals the lease back; the current holder keeps it until its own TTL lapses. Role decisions are driven by the **live lease read every reconcile**, never by the persisted `status.failover.role` alone — including in the finalizer (see `### Deletion`).
-
-### Deletion
-
-Failover deletion proves **current** ownership, not persisted role. On finalizer:
-
-- Re-read the live lease. Delete the shared public CNAME + Access application set **only if** `lease.Site == r.SiteID` at read time. A site whose persisted `status.failover.role` is stale `Primary` (a peer has since acquired) must **not** tear down the surface the peer is now serving.
-- When this site does hold the live lease, deletion discovers group-owned Access apps under `spec.hostname`; it does not rely solely on this cluster's `status.cloudflare.accessApplications[]`, because a promoted standby may not have inherited the former Primary's status entries.
-- Always remove **this site's own** lease record if it owns it (idempotent); never delete a peer's lease.
-- Otherwise (Standby, or peer-held) drop the finalizer without touching shared resources.
-
-### Ownership tagging for failover Exposures
-
-For a failover-enabled Exposure, every shared Access application and the public DNS CNAME carry the **failover-group ID** as their `source-uid` instead of the per-CR `metadata.uid`. Both clusters compute the same group ID, so the mutation guard (`## Ownership and deletion semantics`) accepts the resource from either site. The `MatchesComment` / `MatchesTags` checks accept **either** a matching per-CR uid (non-failover Exposures) **or** a matching failover-group ID (failover Exposures). Promotion validates the full desired Access app set for foreign conflicts before mutating; Standby mutates none of the set. Failover app-set drift and cleanup compare desired apps against live group-owned remote apps, not just local status, so a newly-promoted site can converge and clean up the shared set safely.
-
-### Split-brain bounding
-
-The lease is best-effort, so a brief dual-writer window is possible; it is bounded by lease TTL + acquire jitter and made harmless by the data plane. Defaults: `leaseSeconds: 60`, `±5s` jitter. What keeps the exposure small:
-
-- A genuinely partitioned primary loses its cloudflared connection to the Cloudflare edge within seconds of a real outage, so Cloudflare stops routing traffic to the old tunnel ID regardless of who holds the lease. This — not the lease — is the actual safety mechanism.
-- There is one CNAME with one target at a time, so two sites can never serve divergent origins; the worst control-plane symptom is transient CNAME flapping, which the single-writer election + read-back + duplicate resolution converge away within a reconcile or two.
-
-If a Primary reads the lease during renewal and finds `leaseOwner != my site-id` (it was promoted away while it believed itself Primary), it emits `SplitBrainDetected`, demotes to Standby, and stops writing.
-
-### Operator behaviour matrix
-
-| Role | Lease state | Public DNS CNAME | Access app set | Own tunnel + connector | Lease record |
-|---|---|---|---|---|---|
-| Primary | held by self, unexpired | write/maintain | write/maintain | reconcile | renew at `leaseSeconds/2` |
-| Standby | held by other, unexpired | leave alone | leave alone | reconcile (warm) | read only |
-| Standby (Automatic) | expired (or force-promote token) | — (after acquire → Primary) | — (after acquire → Primary) | reconcile | acquire + read-back |
-| Standby (Manual) | expired / absent, no force token | leave alone | leave alone | reconcile (warm) | read only; `Ready=False, Reason=AwaitingPromotion` + Warning Event + pending metric |
-| Standby (Manual) | force-promote token | — (after acquire → Primary) | — (after acquire → Primary) | reconcile | acquire + read-back |
-| any | duplicate records | resolve, then act on winner | resolve, then act on winner | reconcile | deterministic resolution |
-| any | unresolvable ambiguity | leave alone | leave alone | reconcile | `Ready=False, Reason=LeaseConflict`, requeue |
-
-### Non-goals
-
-- **Active-active.** Exactly one Primary per group at a time.
-- **Automatic primary auto-restoration.** A recovered primary stays Standby until it legitimately re-acquires an expired lease.
-- **Cross-zone failover.** The lease and the hostname live in the same zone.
-- **More than DNS-mediated coordination.** No Workers KV, no Cloudflare Load Balancer dependency, no external coordination service in this design (a future `spec.failover.mode: loadBalancer` could add LB-based failover for accounts on that plan without invalidating this lease design).
 
 ## Ownership and deletion semantics
 
@@ -810,20 +695,20 @@ The operator is conservative. It only mutates Cloudflare resources whose ownersh
 
 **Ownership rules** (see D9 for rationale on tunnels):
 
-- **Tunnels: generated name + status ID.** Desired Cloudflare name is `<spec.tunnelName>-cfzt-<hash8(metadata.uid)>`. `CloudflareTunnel.status.tunnelId` is the authoritative ownership record once present. On reconcile: if `status.tunnelId` is set, `Get(id)` confirms the tunnel exists and the name is either desired or legacy `spec.tunnelName`; legacy names are renamed in place to the generated name, preserving tunnel ID and token. If `status.tunnelId` is unset, exactly one generated-name tunnel is recovered into status; legacy unsuffixed matches remain `Ready=False, Reason=ForeignTunnel`. Pre-existing generated-name collisions are unlikely but still treated conservatively if ambiguous. cloudflare-go/v4 v4.6.0 does not surface a tunnel `comment` field, so no CF-side tag is written for tunnels.
+- **Tunnels** require a durable site and UID binding matching the remote tunnel ID. A generated name and `status.tunnelId` support lookup. Import existing resources explicitly before managing them.
 - **Access applications**: `tags` field carries `managed-by=cfzt-operator` and chunked `source-uid-<n>=...` values for `CloudflareExposure.uid` or failover group ID (D26). D27 app-list names are derived from `<displayName-or-metadata.name>-<applications[].name>-cfzt`; exact truncation/hash behavior is frozen by the D27 verification spike and documented with the confirmed Cloudflare app-name length limit.
 - **DNS records**: `comment` field carries `managed-by=cfzt-operator source-uid=<CloudflareExposure.uid>`.
 - **Ingress rules: not tagged.** The entire doc is overwritten each reconcile from K8s desired state.
-- **Access policies** (Slice 4, D24): `CloudflareAccessPolicy.status.policyId` is the authoritative ownership record. Before mutation or deletion, the controller verifies the tracked Cloudflare policy name still matches `<spec.policyName | metadata.name>-cfzt`; the suffix is always appended for collision protection. If status is empty and a same-name policy already exists, the operator recovers it only when the full Cloudflare policy shape exactly matches the CR; mismatches remain `Reason=ForeignPolicy`.
-- **Tunnel routes** (Slice 5, D25): `CloudflareTunnelRoute.status.routeId` is the authoritative ownership record. CF-side `comment` carries compact ownership text `managed-by=cfzt source-uid=<CloudflareTunnelRoute.uid>`; the installed `cloudflare-go/v4` route API exposes `comment`, so Slice 5 requires this guard. Pre-existing active routes with the same target CIDR/VNet and no matching source-uid are NOT auto-adopted: `Ready=False, Reason=ForeignRoute`.
+- **Access policies** require a durable binding, matching remote name and ID and an authorized administration site. Resolve all local references before deletion.
+- **Tunnel routes** (Slice 5, D25) require a tunnel bound to the authenticated site and a live route comment containing `managed-by=cfzt source-uid=<CloudflareTunnelRoute.uid>`. Use the status route ID for lookup. A foreign active route at the same CIDR and virtual network blocks adoption.
 
-**Mutation rule.** Before update or delete of an Access app, DNS record, or TunnelRoute, the operator MUST verify the resource's `source-uid` matches a current local CR of the expected kind. Mismatch or missing tag → `Ready=False, Reason=ForeignResource` or route-specific `ForeignRoute`, no destructive action. Tunnels and Access policies follow the ID-based rules above instead.
+**Mutation rule.** Before update or delete of an Access app, DNS record, or TunnelRoute, the operator MUST verify the resource's `source-uid` matches a current local CR of the expected kind or the authorized failover group for shared DNS and Access. Group mutations also require the current ownership generation. Mismatch or missing tag → `Ready=False, Reason=ForeignResource` or route-specific `ForeignRoute`, no destructive action. Tunnels and Access policies follow the ID-based rules above instead.
 
-**Hostname / Access target conflict rule.** If a DNS record already exists for the hostname, or an Access app already exists for any desired `self_hosted_domains` target, and its `source-uid` does not match the reconciling Exposure → `Ready=False, Reason=HostnameConflict`. Do not touch the conflicting resource. Requeue after 30 seconds. For Access apps, the controller performs one remote list pass, canonicalizes all desired and relevant remote targets, validates the full desired set for foreign ownership, and only then mutates. Exact listing/filtering strategy is frozen by the D27 verification spike; default to list-all/list-broad and client-side filtering rather than `List(domain, Exact=true)` if that exact filter cannot see path apps. `<host>` and `<host>/*` are the same canonical target, while `<host>/alerts-*` and `<host>/v1/health` are separate targets. (Ingress-rule conflicts inside the doc are resolved at build time: builder errors if two Exposures claim the same hostname, surfacing on both as `HostnameConflict`.)
+**Hostname / Access target conflict rule.** If a DNS record already exists for the hostname, or an Access app already exists for any desired `self_hosted_domains` target, and its `source-uid` does not match the reconciling Exposure → `Ready=False, Reason=HostnameConflict`. Do not touch the conflicting resource. Requeue after 30 seconds. For Access apps, the controller performs one remote list pass, canonicalizes all desired and relevant remote targets, validates the full desired set for foreign ownership, and only then mutates. Exact listing/filtering strategy is frozen by the D27 verification spike; default to list-all/list-broad and client-side filtering rather than `List(domain, Exact=true)` if that exact filter cannot see path apps. `<host>` and `<host>/*` are the same canonical target, while `<host>/alerts-*` and `<host>/v1/health` are separate targets. (For an ingress conflict the planner retains only the matching, previously accepted rule and allows unrelated changes to proceed, surfacing on both as `HostnameConflict`.)
 
 **Tunnel deletion rule.** A `CloudflareTunnel` with ≥1 referencing `CloudflareExposure` cannot complete deletion. The tunnel finalizer holds, sets `Ready=False, Reason=BlockedByExposures`. A `CloudflareTunnel` with ≥1 referencing `CloudflareTunnelRoute` (Slice 5, D25) is similarly blocked with `Ready=False, Reason=BlockedByRoutes`. Both blocks must clear before deletion completes.
 
-**Tunnel generated-name migration rule.** Existing statusful `CloudflareTunnel` CRs created before generated names are migrated automatically: the controller reads `status.tunnelId`, renames the same Cloudflare tunnel from legacy `spec.tunnelName` to `<spec.tunnelName>-cfzt-<hash8(metadata.uid)>`, and keeps the same tunnel ID. Existing DNS CNAMEs, Access applications, tunnel routes, tokens, and published hostname routes continue to point at the same tunnel ID. If `status.tunnelId` has already been lost and only a legacy unsuffixed tunnel remains, the operator does not auto-adopt; patch `status.tunnelId` manually or delete the remote tunnel and let the controller recreate it.
+**Migration.** Inventory pre-existing IDs and exact site, UID and name bindings before starting any controller. See [cutover](README.md#migration-from-the-dns-lease-release).
 
 If an old statusful CR has `spec.tunnelName` longer than 106 characters, the generated name would exceed the 120-character budget. The controller must not rename or create in that case; it reports `Ready=False, Reason=TunnelNameInvalid`. Because `spec.tunnelName` is immutable, replace the `CloudflareTunnel` with a shorter base name and repoint dependants.
 
@@ -835,38 +720,42 @@ If an old statusful CR has `spec.tunnelName` longer than 106 characters, the gen
 
 ## Status and conditions
 
-Every CRD exposes exactly two conditions:
+Every CRD exposes these baseline conditions.
 
 - `Ready` — desired state fully realised. `Status: True/False/Unknown`. `Reason` and `Message` carry detail.
 - `Progressing` — at least one reconcile step is in flight or backing off.
 
-`status.cloudflare.*` carries CF resource IDs and route hashes. Slice 7 (D27) uses `status.cloudflare.accessApplications[]` as the sole Access app status shape: a map list keyed by `name`, with each entry carrying the Access app ID plus canonical domain and policy hashes. For non-failover Exposures and failover Primaries, Ready gating requires every desired app to have a matching status entry and live owned Cloudflare app. For a failover Standby **with a live peer** (`Reason=Standby`), Ready means the site has a valid Standby role and warm local tunnel state; it must not require local Access app status entries for the shared app set that only the Primary writes. A `Manual`-policy Standby that is *declining to promote* (`Reason=AwaitingPromotion`) is the exception: it reports `Ready=False` because no site is serving and the hostname is down pending an operator force-promote. There is no scalar `accessApplicationId` after D27. `CloudflareTunnel.status.ingressDocHash` records the last desired tunnel-config document hash so no-op reconciles can skip redundant writes. IDs are authoritative for ownership in the operator's local view, but failover Primary cleanup must also discover live group-owned apps under the hostname because status is per-cluster while the Access app set is shared. CF-side `source-uid` tags are the defence-in-depth check before mutation.
+A health-enabled Exposure preserves the local publication result as `PublicationReady`. The separate health reconciler maintains `status.healthCheck`, diagnostic conditions and overall readiness. Only successful publication, a ready tunnel and fresh healthy evidence for the current route can make the Exposure Ready. Health observations cannot trigger any remote mutation or change a role. See [application health](docs/health-checks.md) for the aggregation contract.
+
+`status.cloudflare.*` carries CF resource IDs and route hashes. Slice 7 (D27) uses `status.cloudflare.accessApplications[]` as the sole Access app status shape: a map list keyed by `name`, with each entry carrying the Access app ID plus canonical domain and policy hashes. For non-failover Exposures and failover Primaries, Ready gating requires every desired app to have a matching status entry and live owned Cloudflare app. For a failover Standby **with a live peer** (`Reason=Standby`), Ready means the site has a valid Standby role and warm local tunnel state; it must not require local Access app status entries for the shared app set that only the Primary writes. A `Manual`-policy Standby that is *declining to promote* (`Reason=AwaitingPromotion`) is the exception: it reports `Ready=False` because there is no confirmed active owner. Existing routing may continue until an operator forces promotion. There is no scalar `accessApplicationId` after D27. `CloudflareTunnel.status.ingressDocHash` records the last desired tunnel-config document hash so no-op reconciles can skip redundant writes. IDs are authoritative for ownership in the operator's local view, but failover Primary cleanup must also discover live group-owned apps under the hostname because status is per-cluster while the Access app set is shared. CF-side `source-uid` tags are the defence-in-depth check before mutation.
 
 `Reason` values (non-exhaustive):
 
 - `CredentialsMissing`
 - `TunnelCreating`, `TunnelNameInvalid`, `TokenFetchFailed`, `WorkloadNotReady`
-- `OriginInvalid`, `NetworkInvalid`, `HostnameConflict`, `ForeignResource`, `ForeignTunnel`, `ForeignPolicy`, `ForeignRoute`
+- `OriginInvalid`, `ProfileInvalid`, `ProfileValidationPending`, `NetworkInvalid`, `HostnameConflict`, `ForeignResource`, `ForeignTunnel`, `ForeignPolicy`, `ForeignRoute`
 - `AccessAppPending`, `PolicyNotFound`, `PolicyNotReady`, `DNSWriteFailed`, `RouteWriteFailed`
 - `TunnelNotReady`
 - `BlockedByExposures`, `BlockedByRoutes`
-- `Standby`, `AwaitingPromotion`, `LeaseConflict`, `FailoverRequiresManagedDNS`, `FailoverRequiresDistinctSiteID`, `FailoverGroupConflict` (Slice 6, D26)
+- `Standby`, `AwaitingPromotion`, `LeaseConflict`, `FailoverUnavailable`, `FailoverRequiresManagedDNS`, `FailoverRequiresDistinctSiteID`, `FailoverGroupConflict` (Slice 6, D26)
 - `UnsupportedDrift`, `Reconciled`
 
 ## Credentials
 
-Cloudflare credentials live in a single Kubernetes Secret per `CloudflareTunnel`, referenced by `spec.credentialsSecretRef`. Two keys (defaults `accountId` and `apiToken`, override via `keys`).
+Coordinator site credentials live in a single Kubernetes Secret per `CloudflareTunnel`, referenced by `spec.credentialsSecretRef`. Two keys (defaults `accountId` and `coordinatorToken`, override via `keys`).
 
 Secret MUST live in the same namespace as the cloudflared workload (default `cfzt-system`). Enforced by API shape: `credentialsSecretRef` names only the Secret, and the namespace is always `spec.cloudflared.namespace`.
 
-API token MVP scopes:
+For tunnels with health checks, the operator manages a separate per-tunnel mutual TLS identity. The probe container receives the server certificate, its key and the probe CA certificate. Only the manager uses the client identity. No Cloudflare credential is mounted in the probe container.
+
+The Worker holds the management token. Grant these scopes as needed.
 
 - `Account:Cloudflare Tunnel:Edit`
 - `Access: Apps and Policies:Edit`
 - `Zone:Zone:Read` on every zone covered by managed hostnames — **only** when any referenced `CloudflareTunnel` has `dns.manage: true`.
 - `Zone:DNS:Edit` on every zone covered by managed hostnames — **only** when any referenced `CloudflareTunnel` has `dns.manage: true`.
 
-DR failover (Slice 6, D26) requires `dns.manage: true`; its TXT lease record lives in the same managed zone and reuses the `Zone:DNS:Edit` / `Zone:Zone:Read` scopes above — no additional token scope.
+DR failover requires managed DNS for public CNAME routing.
 
 ## RBAC (operator ServiceAccount)
 
@@ -875,6 +764,8 @@ DR failover (Slice 6, D26) requires `dns.manage: true`; its TXT lease record liv
 | `cfzt.reid.ee` | `cloudflaretunnels`, `cloudflareexposures` | `get,list,watch,create,update,patch,delete` | cluster |
 | `cfzt.reid.ee` | `cloudflaretunnels/status`, `cloudflareexposures/status` | `get,update,patch` | cluster |
 | `cfzt.reid.ee` | `cloudflaretunnels/finalizers`, `cloudflareexposures/finalizers` | `update` | cluster |
+| `cfzt.reid.ee` | `cloudflareexposureprofiles` | `get,list,watch` | cluster |
+| `cfzt.reid.ee` | `cloudflareexposureprofiles/status` | `get,update,patch` | cluster |
 | `cfzt.reid.ee` | `cloudflareaccesspolicies` | `get,list,watch,create,update,patch,delete` | cluster (Slice 4) |
 | `cfzt.reid.ee` | `cloudflareaccesspolicies/status` | `get,update,patch` | cluster (Slice 4) |
 | `cfzt.reid.ee` | `cloudflareaccesspolicies/finalizers` | `update` | cluster (Slice 4) |
@@ -882,27 +773,29 @@ DR failover (Slice 6, D26) requires `dns.manage: true`; its TXT lease record liv
 | `cfzt.reid.ee` | `cloudflaretunnelroutes/status` | `get,update,patch` | cluster (Slice 5) |
 | `cfzt.reid.ee` | `cloudflaretunnelroutes/finalizers` | `update` | cluster (Slice 5) |
 | `""` | `secrets` | `get,list,watch` | cluster (read credentials Secrets + own token Secrets) |
-| `""` | `secrets` | `create,update,patch,delete` | cluster — **operator contract**: only writes Secrets whose name matches `<CloudflareTunnel.metadata.name>-token` in `cloudflared.namespace`. Audit trail via Events. (K8s RBAC cannot pattern-match `resourceNames` so contract is enforced in code, not RBAC.) |
+| `""` | `secrets` | `create,update,patch,delete` | cluster — **operator contract**: writes tunnel token Secrets named `<CloudflareTunnel.metadata.name>-token` and owned probe credentials named `<CloudflareTunnel.metadata.name>-origin-probe` in `cloudflared.namespace`. (K8s RBAC cannot pattern-match `resourceNames` so contract is enforced in code, not RBAC.) |
 | `apps` | `daemonsets` | `get,list,watch,create,update,patch,delete` | cluster — operator contract: only writes DaemonSets named `cloudflared-<CloudflareTunnel.metadata.name>` in `cloudflared.namespace`. |
+| `""` | `configmaps` | `get,list,watch,create,delete` | Watch source bundles and manage immutable replicas owned by the Tunnel in its connector namespace. |
 | `""` | `services` | `get,list,watch` | cluster (Slice 3) |
-| `gateway.networking.k8s.io` | `httproutes` | `get,list,watch` | cluster (Slice 3, conditional on CRD presence) |
+| `gateway.networking.k8s.io` | `gateways`, `gatewayclasses`, `httproutes`, `tlsroutes` | `get,list,watch` | cluster, watches conditional on served v1 CRDs |
+| `""` | `namespaces` | `get` | cluster, for `allowedRoutes` namespace selectors |
 | `coordination.k8s.io` | `leases` | `get,list,watch,create,update,patch,delete` | namespaced (leader election in operator namespace) |
 | `""` | `events` | `create,patch` | cluster |
-| `apiextensions.k8s.io` | `customresourcedefinitions` | `get,list,watch` | cluster (HTTPRoute CRD detection at startup) |
+| `apiextensions.k8s.io` | `customresourcedefinitions` | `get,list,watch` | cluster (Gateway API v1 discovery at startup) |
 
-DR failover (Slice 6, D26) adds **no** Kubernetes RBAC rows: the lease is a Cloudflare DNS record (governed by the Cloudflare API token scope, not K8s RBAC), and `--site-id` is a process flag. The existing `cloudflareexposures` / `cloudflareexposures/status` rows cover the new `spec.failover` / `status.failover` fields.
+Failover requires no additional Kubernetes privileges.
 
 ## DNS management
 
 When `CloudflareTunnel.spec.dns.manage: true` (default), operator creates a proxied CNAME for `spec.hostname` → `<tunnelId>.cfargotunnel.com` for each Exposure. Records tagged per ownership rules.
 
-**Zone resolution.** Operator lists zones the API token can see at startup and on cache miss, then matches the longest zone-name suffix of `spec.hostname`. Tokens used with managed DNS need zone read access for those zones. No PSL parsing.
+**Zone resolution.** The coordinator lists authorized zones, then matches the longest zone-name suffix of `spec.hostname`. Tokens used with managed DNS need zone read access for those zones. No PSL parsing.
 
 **External-dns coexistence.** Operator never emits external-dns annotations. With `dns.manage: true`, users running external-dns on the same zone with overlapping hostnames must scope external-dns to other zones or filter records out. With `dns.manage: false`, operator creates no records and external-dns (or any other tool) is free to manage them. `CloudflareTunnel.status.dnsMode` reports `"managed"` or `"external"`.
 
 ## Origin resolution
 
-MVP: `spec.origin` is always explicit and used verbatim:
+The dial target is built after Service defaulting. Use a bare IPv6 address in the API. The builder adds brackets for the URI.
 
 ```text
 <protocol>://<host>:<port>
@@ -910,10 +803,12 @@ MVP: `spec.origin` is always explicit and used verbatim:
 
 Origin host may be in-cluster (`<service>.<namespace>.svc.cluster.local`), LAN (D16), or public IP — anything reachable from cloudflared pods.
 
-Slice 3, when `spec.sourceRef` is set:
+For HTTPS, certificate verification defaults to enabled. `origin.tls.serverName` configures SNI and certificate identity. The optional `origin.tls.caBundleRef` selects an additional PEM trust bundle from the Exposure namespace. Only a content-addressed local file path is sent to Cloudflare. `origin.http.hostHeader` controls the HTTP authority independently, and `origin.http.http2` requires TLS. Both timeouts accept whole seconds from 1 to 3600. See the [origin contract](docs/https-origins.md) for validation, rotation and recovery.
+
+When `spec.sourceRef` is set, preserve these options while filling omitted values.
 
 - For `Service` sources, missing `origin.host` defaults to `<service>.<namespace>.svc.cluster.local`. Missing `origin.port` defaults to the source Service's single port (error if zero or multiple ports).
-- For `HTTPRoute` sources, missing `spec.hostname` defaults to the HTTPRoute's single `spec.hostnames` entry (error if zero or multiple). Origin is not auto-derived from parentRefs in MVP — `spec.origin` remains required for HTTPRoute sources.
+- Without a routing mode, `HTTPRoute` supplies a single missing hostname and requires a fully explicit origin. With a routing mode, follow the [Gateway API resolution contract](docs/gateway-api.md). Gateway and TLSRoute require a mode.
 
 ## Reconcile idempotency
 
@@ -931,40 +826,9 @@ Every reconcile must be safe to run repeatedly. Pattern:
 
 The Cloudflare client wrapper enforces a per-token rate limit (single shared token bucket) and exponential backoff on `429` and `5xx`.
 
-## Cloudflare SDK method mapping
+## Cloudflare integration
 
-Reference `cloudflare-go/v4` types and methods, not raw URLs. Use the [Cloudflare MCP server](https://github.com/cloudflare/mcp-server-cloudflare) to look up exact method signatures during implementation. Expected mapping (verify against current SDK at code time):
-
-| Operation | SDK path |
-|---|---|
-| List tunnels | `client.ZeroTrust.Tunnels.List(ctx, ...)` |
-| Create tunnel | `client.ZeroTrust.Tunnels.New(ctx, ...)` |
-| Get tunnel | `client.ZeroTrust.Tunnels.Get(ctx, id, ...)` |
-| Delete tunnel | `client.ZeroTrust.Tunnels.Delete(ctx, id, ...)` |
-| Get tunnel token | `client.ZeroTrust.Tunnels.Token.Get(ctx, id, ...)` |
-| Get tunnel config | `client.ZeroTrust.Tunnels.Configurations.Get(ctx, id, ...)` |
-| Put tunnel config | `client.ZeroTrust.Tunnels.Configurations.Update(ctx, id, ...)` |
-| List zones | `client.Zones.List(ctx, ...)` |
-| Create DNS record | `client.DNS.Records.New(ctx, ...)` |
-| Update DNS record | `client.DNS.Records.Update(ctx, id, ...)` |
-| Delete DNS record | `client.DNS.Records.Delete(ctx, id, ...)` |
-| List Access apps | `client.ZeroTrust.Access.Applications.List(ctx, ...)` |
-| Create Access app | `client.ZeroTrust.Access.Applications.New(ctx, ...)` (`domain`, `self_hosted_domains`, and ordered policy links in the request body) |
-| Update / bind policies to Access app | `client.ZeroTrust.Access.Applications.Update(ctx, id, ...)` (D27 extends the existing body-based policy-link shape from one policy to ordered `policies[]`) |
-| List Access policies (account-level) | `client.ZeroTrust.Access.Policies.List(ctx, ...)` (Slice 4) |
-| Get Access policy | `client.ZeroTrust.Access.Policies.Get(ctx, id, ...)` (Slice 4) |
-| Create Access policy | `client.ZeroTrust.Access.Policies.New(ctx, ...)` (Slice 4) |
-| Update Access policy | `client.ZeroTrust.Access.Policies.Update(ctx, id, ...)` (Slice 4) |
-| Delete Access policy | `client.ZeroTrust.Access.Policies.Delete(ctx, id, ...)` (Slice 4) |
-| List tunnel routes | `client.ZeroTrust.Networks.Routes.List(ctx, ...)` (Slice 5) |
-| Create tunnel route | `client.ZeroTrust.Networks.Routes.New(ctx, ...)` (Slice 5) |
-| Get tunnel route | `client.ZeroTrust.Networks.Routes.Get(ctx, id, ...)` (Slice 5) |
-| Edit tunnel route | `client.ZeroTrust.Networks.Routes.Edit(ctx, id, ...)` (Slice 5) |
-| Delete tunnel route | `client.ZeroTrust.Networks.Routes.Delete(ctx, id, ...)` (Slice 5) |
-
-For routes, use the non-deprecated route-ID endpoints above, not the deprecated CIDR-path `Routes.Networks.*` endpoints. `NetworkRouteListParams` does not have an exact `network` filter; use `network_subset` / `network_superset` plus in-code canonical exact matching, `tun_types=cfd_tunnel`, `is_deleted=false`, optional `tunnel_id`, and optional `virtual_network_id` only when `spec.virtualNetworkId` is set.
-
-Exact field names and pagination shape: confirm via MCP at implementation time. Wrap all calls behind the `internal/cloudflare` interface so the fake implementation in tests does not depend on the SDK shape.
+The Worker implements the Cloudflare API boundary described by [coordinator v1](docs/coordinator.md). Keep Go controller calls typed and test them against the same representations as the Worker.
 
 ## Distribution
 
@@ -1008,7 +872,7 @@ logLevel: info
 namespace: cfzt-system             # operator namespace
 ```
 
-CRDs in `crds/` are install-only per Helm 3 native behaviour. Matches D15 delete-and-recreate upgrade policy.
+CRDs in `crds/` are install-only per Helm 3 native behaviour. Apply CRD updates explicitly during the D15 migration.
 
 ## CI / CD (D18)
 
@@ -1019,10 +883,11 @@ GitHub Actions workflows live in `.github/workflows/`:
   - `make lint` (builds the custom golangci-lint binary with module plugins, clears its cache, then runs it)
   - `make manifests generate` and `make helm-sync-crds`, then `git diff --exit-code` (fail if generated drift)
   - `make test` (unit + envtest via `setup-envtest`)
-  - `helm lint charts/cfzt-operator`
+  - `go test -mod=readonly -count=1 ./...` in `test/connector`
+  - `make helm-lint`
   - `make security` (Go module/source checks and dependency advisories)
 - `security.yaml` — scan both operator image architectures on PR/push and weekly; repeat source checks weekly and report upstream connector advisories separately. Connector findings remain visible without blocking the clean operator gates.
-- `live-smoke.yaml` — manually triggered live Cloudflare smoke against the current checkout and local chart.
+- `live-smoke.yaml` — live Cloudflare smoke on trusted same-repository pull requests and manual dispatch. It uses a fresh kind cluster, the local chart and image, and a disposable coordinator Worker.
 - `release.yaml` — manually triggered with a semver input:
   - Run lint, generated-drift, unit/envtest, Helm lint, dependency/image security checks, chart smoke, and live Cloudflare smoke before publishing.
   - Build multi-arch image, push to `ghcr.io/andrewreid/cfzt-operator:<tag>` and `:latest` (latest only on non-prerelease releases).
@@ -1039,12 +904,14 @@ The release workflow uses `GITHUB_TOKEN` with `packages: write`; CI and live-smo
   - `cfzt_cloudflare_api_total{endpoint, status}`
   - `cfzt_cloudflare_api_duration_seconds{endpoint}`
   - `cfzt_resource_ready{kind, namespace}` (gauge; intentionally no `name` label — avoid cardinality blow-up)
+  - `cfzt_failover_lease_expiry_timestamp_seconds{namespace, exposure}` and `cfzt_failover_last_transition_timestamp_seconds{namespace, exposure}` report lease expiry and local role change times. `cfzt_failover_draining{namespace, exposure}` reports a draining HealthAware primary.
+  - `cfzt_failover_configuration_match{namespace, exposure}` and `cfzt_failover_eligible{namespace, exposure}` report 1 for true, 0 for false and −1 for unknown.
   - `cfzt_failover_role{namespace, name, group, site_id}` (gauge; `0`=Unknown, `1`=Standby, `2`=Primary — the role is the **value**, not a label; Slice 6, D26)
   - `cfzt_failover_lease_renew_total{namespace, name, group, site_id}` (counter; successful lease renewals by this site; Slice 6, D26)
   - `cfzt_failover_promotion_total{namespace, name, group, site_id}` (counter; promotions to Primary by this site; Slice 6, D26)
   - `cfzt_failover_promotion_pending{namespace, name, group, site_id}` (gauge 0/1; `1` while a `promotionPolicy: Manual` Standby is declining to auto-promote and awaiting a deliberate force-promote; Slice 6, D26)
 - **Logs** (logr/zap, structured). Every line carries `controller`; where relevant also `namespace`, `name`, `tunnelId`, `hostname`, and for failover Exposures `siteId`, `failoverGroup`, `role`. Log level from `--zap-log-level` (default `info`).
-- **Events**: emit Kubernetes Events for state transitions and Cloudflare mutations: `CreatedTunnel`, `UpdatedTunnelConfig`, `DeletedTunnel`, `CreatedAccessApp`, `UpdatedAccessApp`, `DeletedAccessApp`, `CreatedDNSRecord`, `UpdatedDNSRecord`, `DeletedDNSRecord`, `CreatedAccessPolicy`, `UpdatedAccessPolicy`, `DeletedAccessPolicy`, `HostnameConflict`, `TokenRotated`, `BlockedByExposures`, `CreatedRoute`, `UpdatedRoute`, `DeletedRoute`, `ForeignRoute`, `BlockedByRoutes`, `PromotedToPrimary`, `DemotedToStandby`, `LeaseAcquired`, `LeaseRenewed`, `LeaseLost`, `LeaseConflict`, `SplitBrainDetected`, `ForcePromoted`, `AwaitingManualPromotion` (the last nine: Slice 6, D26).
+- **Events**: emit Kubernetes Events for state transitions and Cloudflare mutations: `CreatedTunnel`, `UpdatedTunnelConfig`, `DeletedTunnel`, `CreatedAccessApp`, `UpdatedAccessApp`, `DeletedAccessApp`, `CreatedDNSRecord`, `UpdatedDNSRecord`, `DeletedDNSRecord`, `CreatedAccessPolicy`, `UpdatedAccessPolicy`, `DeletedAccessPolicy`, `HostnameConflict`, `TokenRotated`, `BlockedByExposures`, `CreatedRoute`, `UpdatedRoute`, `DeletedRoute`, `ForeignRoute`, `BlockedByRoutes`, `PromotedToPrimary`, `DemotedToStandby`, `LeaseAcquired`, `LeaseRenewed`, `LeaseLost`, `LeaseConflict`, `ForcePromoted`, `AwaitingManualPromotion` (the last nine: Slice 6, D26).
 
 ## Suggested package layout
 
@@ -1073,8 +940,8 @@ internal/tunnelconfig/
   builder.go            # builds desired ingress[] from list of Exposures
 
 internal/cloudflare/
-  client.go             # interface wrapping cloudflare-go/v4
-  real.go               # SDK implementation
+  client.go             # typed Cloudflare operations
+  real.go               # live inspection SDK implementation
   fake.go               # in-memory fake for tests
   tunnels.go
   configurations.go
@@ -1102,11 +969,7 @@ internal/workload/
   daemonset.go          # cloudflared DaemonSet construction
   token_secret.go
 
-internal/dr/            # Slice 6 (D26) — DR failover
-  lease.go              # TXT lease parse / serialise
-  jitter.go             # symmetric acquire jitter
-  resolve.go            # deterministic duplicate-lease resolution (best-effort, fail-closed)
-  role.go               # role state machine (Unknown/Standby/Primary)
+coordinator/            # Worker and Durable Object
 
 cmd/
   main.go               # kubebuilder-generated manager entrypoint; --site-id flag (Slice 6, D26)
@@ -1140,7 +1003,7 @@ docs/
 - DaemonSet name: `cloudflared-<CloudflareTunnel.metadata.name>`.
 - DNS record `comment`: `managed-by=cfzt-operator source-uid=<exposure-uid>`.
 - Access app `tags`: `managed-by=cfzt-operator`, chunked `source-uid-<n>=...` values.
-- Tunnel Cloudflare name: `<spec.tunnelName>-cfzt-<hash8(metadata.uid)>`; ownership is then tracked via `CloudflareTunnel.status.tunnelId` (no CF-side comment/tag — see D9).
+- Tunnel Cloudflare name: `<spec.tunnelName>-cfzt-<hash8(metadata.uid)>`; ownership is tracked via a coordinator binding and `CloudflareTunnel.status.tunnelId` (no CF-side comment/tag — see D9).
 - Access policy name in Cloudflare (Slice 4, D24): `<spec.policyName | metadata.name>-cfzt`; the suffix is always appended.
 - Access policy ownership (Slice 4): tracked via `CloudflareAccessPolicy.status.policyId`; the controller verifies the tracked Cloudflare policy name before mutation or deletion.
 - `CloudflareTunnelRoute` `metadata.name`: user-chosen. No CF-side name (routes are identified by CIDR + VNet + ID).
@@ -1221,7 +1084,7 @@ The implementer ships in slices. Each slice has a measurable definition of done.
 - `kubectl apply` of a `CloudflareTunnel` against an empty Cloudflare account creates the tunnel, populates `status.tunnelId`, creates Secret `<name>-token`, creates DaemonSet `cloudflared-<name>`.
 - `Ready=True` once DaemonSet has ≥1 ready pod.
 - Reapply is a no-op.
-- A pre-existing generated-name tunnel is recovered into `status.tunnelId`; a pre-existing legacy `spec.tunnelName` tunnel with no local status remains `Ready=False, Reason=ForeignTunnel`.
+- A bound generated-name tunnel is recovered into `status.tunnelId`; a pre-existing legacy `spec.tunnelName` tunnel with no local status remains `Ready=False, Reason=ForeignTunnel`.
 - envtest tests pass: `TestTunnelCreate`, `TestTunnelGeneratedNameOrphanRecovery`, `TestTunnelStatusfulLegacyRenamed`, `TestTunnelForeignTunnelRefuses`, `TestTunnelTokenRotation`, `TestTunnelFinalizerNoop`, `TestTunnelConditionsTransition`.
 - `ci.yaml` green.
 - `helm install` against a fresh cluster works.
@@ -1322,34 +1185,7 @@ The implementer ships in slices. Each slice has a measurable definition of done.
 
 ### Slice 6 — DR failover
 
-**Outcome**: `CloudflareExposure.spec.failover` lets the same Exposure, applied to two clusters (each with its own `--site-id` and its own `CloudflareTunnel`), cooperate over one hostname via a Cloudflare DNS TXT lease. Exactly one cluster is Primary and serves traffic; the standby auto-promotes on lease expiry; a recovered former primary stands down. See `## DR failover` and D26.
-
-**Steps**:
-
-1. `--site-id` flag on the manager (mandatory, non-empty validated at boot); Helm `values.site.id` with a sane default; plumb the site ID into the Exposure controller. (`cmd/main.go`, chart Deployment template + `values.yaml`.)
-2. `CloudflareExposure` `spec.failover { group, leaseSeconds }` + `status.failover { role, siteId, leaseOwner, leaseExpiresAt, leaseRenewedAt, lastRoleTransitionAt, observedPrimaryTunnelId }` types; CEL/validation markers; `Role` printcolumn. Regenerate manifests + deepcopy; sync Helm CRDs.
-3. `internal/cloudflare` DNS interface: `Create` / `Update` support TXT records (not only CNAME). No conditional-write or CAS primitive — the API has none; the fake models real semantics (`Create` is non-atomic and can yield duplicate TXT records). Coordination lives in the controller + `internal/dr`, not the client.
-4. `internal/dr/` package: lease parse/serialise (`v=1 site=… tunnel=… exp=… renewed=…`), symmetric acquire jitter, deterministic duplicate-lease resolution (`Resolve`), role state machine (renew at `leaseSeconds/2`). No CAS retry loop.
-5. `internal/ownership`: `FromFailoverGroup(groupID)` constructor; `MatchesComment` / `MatchesTags` accept either a per-CR uid OR a failover-group ID.
-6. `internal/naming`: `FailoverLeaseTXTName(groupID, zone)` helper.
-7. Exposure controller: reject `spec.failover` when `--site-id` is the chart default (`FailoverRequiresDistinctSiteID`) and reject same-cluster duplicate `group` (`FailoverGroupConflict`, cluster-wide); read lease + determine role at the top of reconcile (before Access/DNS); on `>1` group-owned record resolve deterministically; Standby early-returns after writing `status.failover`; Primary writes the full Access application set and DNS with the group-ID `source-uid`, renews the lease, and read-back verifies; promotion (auto on expiry / `cfzt.reid.ee/force-promote` **token** vs `status.lastForcePromoteToken`, no annotation mutation); demotion + `SplitBrainDetected`; `FailoverRequiresManagedDNS` on unmanaged-DNS tunnels; deletion proves **live** lease ownership before tearing down shared resources; emit the Slice 6 events; update the Slice 6 metrics (labelled with `site_id`).
-8. envtest coverage using a two-manager-in-process pattern (two managers with distinct `--site-id`, one shared fake CF client), including duplicate-lease resolution, force-promote token replay, group conflict, default-site rejection, and delete-ownership.
-9. Live smoke extension: a failover lifecycle scenario in `test/live/` (peer simulated via the CF API when only one operator runs in the local cluster).
-
-**Definition of done**:
-
-- Two clusters apply an identical `CloudflareExposure` with matching `spec.failover.group` and distinct `--site-id` → exactly one reports `status.failover.role == Primary`; the other reports `Standby` with `leaseOwner` set to the primary's site ID.
-- Stopping the primary's lease renewer for `leaseSeconds + jitter` → the standby auto-promotes; every CF Access app `source-uid` remains the failover-group ID; the public DNS CNAME flips to the new tunnel ID; `PromotedToPrimary` / `LeaseAcquired` events emit.
-- A returning former primary self-demotes (`DemotedToStandby`) on its first reconcile and performs no Cloudflare writes for the shared hostname.
-- A new `cfzt.reid.ee/force-promote` **token** on a standby Exposure causes an immediate acquire regardless of expiry; the controller records the token in `status.failover.lastForcePromoteToken` and emits `ForcePromoted`. Re-applying the same token (GitOps) is a no-op; the annotation is never mutated by the controller.
-- A failover Exposure on a `dns.manage: false` tunnel goes `Ready=False, Reason=FailoverRequiresManagedDNS` and writes no lease.
-- A failover Exposure on a process running the chart-default `site.id` goes `Ready=False, Reason=FailoverRequiresDistinctSiteID` and writes no lease.
-- Two same-cluster failover Exposures sharing a `group` both go `Ready=False, Reason=FailoverGroupConflict` with no Cloudflare write.
-- Duplicate group-owned lease TXT records converge to one via deterministic resolution; a returning primary's deletion only tears down shared resources when it holds the live lease.
-- Empty `--site-id` is a fatal manager start-up error.
-- envtest tests pass: `TestFailoverLeaseAcquire`, `TestFailoverLeaseRenew`, `TestFailoverAutoPromoteOnExpiry`, `TestFailoverReturnedPrimaryStandsDown`, `TestFailoverDuplicateLeaseResolves`, `TestFailoverForcePromoteTokenReplayIgnored`, `TestFailoverGroupConflict`, `TestFailoverRequiresDistinctSiteID`, `TestFailoverDeleteRequiresLiveOwnership`, `TestFailoverOwnershipTagAcceptsGroupID`, `TestFailoverDNSManagedRequired`, `TestFailoverSiteIDMandatoryAtBoot`.
-- Live smoke (`TestFailoverLifecycle`): one operator + a peer simulated via the CF API asserts one Primary, returning-primary self-demote on peer takeover, and auto-promote on peer-lease expiry.
-- `ci.yaml` green; `helm lint` clean; manual: `dig TXT _cfzt-lease.<hash>.<zone> @1.1.1.1` shows the current lease owner and TTL.
+See [DR failover](#dr-failover) and the [coordination contract](docs/coordinator.md) for the revised implementation. Exercise acquisition, renewal, expiry, Manual, authorization, replay, generation changes, outage and finalizer safety.
 
 ### Slice 7a — Access application API foundation
 
@@ -1401,7 +1237,7 @@ The implementer ships in slices. Each slice has a measurable definition of done.
 
 ### Post-MVP
 
-Annotation→Exposure convenience controller, parentRefs-based Gateway origin auto-resolution, Ingress source, additional Access rule types (groups, IdP claims, certificate, mTLS, posture), WARP client-side routing for private networks.
+Annotation→Exposure convenience controller, Ingress source, additional Access rule types (groups, IdP claims, certificate, mTLS, posture), WARP client-side routing for private networks.
 
 ## Non-goals for early implementation
 

@@ -93,6 +93,8 @@ type smokeConfig struct {
 	overlapConcreteHostname string
 	failoverGroup           string
 	siteID                  string
+	coordinatorURL          string
+	coordinatorToken        string
 	tunnelRouteCIDR         string
 	tunnelRouteConflictCIDR string
 	chartRef                string
@@ -145,15 +147,17 @@ func loadSmokeConfig(t *testing.T) smokeConfig {
 		publicHostname:          "public-" + runSuffix + "." + testZone,
 		accessHostname:          "access-" + runSuffix + "." + testZone,
 		conflictHostname:        "conflict-" + runSuffix + "." + testZone,
-		failoverHostname:        "failover-" + runSuffix + "." + testZone,
+		failoverHostname:        os.Getenv("CF_SMOKE_FAILOVER_HOSTNAME"),
 		wildcardDNSHostname:     "*.wildcard-" + runSuffix + "." + testZone,
 		wildcardDNSConcrete:     "foo.wildcard-" + runSuffix + "." + testZone,
 		wildcardAccessHostname:  "*.access-wc-" + runSuffix + "." + testZone,
 		wildcardAccessConcrete:  "foo.access-wc-" + runSuffix + "." + testZone,
 		overlapWildcardHostname: "*.overlap-wc-" + runSuffix + "." + testZone,
 		overlapConcreteHostname: "foo.overlap-wc-" + runSuffix + "." + testZone,
-		failoverGroup:           "cfzt-smoke-fo-" + runSuffix,
-		siteID:                  envDefault("SITE_ID", "cfzt-smoke-"+runSuffix),
+		failoverGroup:           os.Getenv("CF_SMOKE_FAILOVER_GROUP"),
+		siteID:                  requiredEnv(t, "CF_COORDINATOR_SITE_ID"),
+		coordinatorURL:          requiredEnv(t, "CF_COORDINATOR_URL"),
+		coordinatorToken:        requiredEnv(t, "CF_COORDINATOR_TOKEN"),
 		tunnelRouteCIDR:         routeCIDR,
 		tunnelRouteConflictCIDR: routeConflictCIDR,
 		chartRef:                envDefault("CHART_REF", "oci://ghcr.io/andrewreid/charts/cfzt-operator"),
@@ -166,6 +170,7 @@ func loadSmokeConfig(t *testing.T) smokeConfig {
 	}
 	maskSecret(cfg.accountID)
 	maskSecret(cfg.apiToken)
+	maskSecret(cfg.coordinatorToken)
 	maskSecret(cfg.zoneID)
 	return cfg
 }
@@ -186,6 +191,13 @@ func newCloudflareClient(t *testing.T, cfg smokeConfig) cloudflare.Client {
 		t.Fatalf("create Cloudflare client: %v", err)
 	}
 	return cfClient
+}
+
+func newCoordinatorClient(t *testing.T, cfg smokeConfig, siteID, token string) cloudflare.Client {
+	t.Helper()
+	coordinator, err := cloudflare.NewCoordinator(cfg.coordinatorURL, cfg.accountID, siteID, token)
+	must(t, err, "create coordinator client")
+	return coordinator
 }
 
 func newKubeClient(t *testing.T) client.Client {
@@ -231,7 +243,8 @@ func (h *smokeHarness) installOperator() {
 		"--set", "image.tag=" + h.cfg.imageTag,
 		"--set", "image.pullPolicy=Never",
 		"--set", "replicaCount=1",
-		"--set", "site.id=" + h.cfg.siteID,
+		"--set-string", "site.id=" + h.cfg.siteID,
+		"--set-string", "coordinator.url=" + h.cfg.coordinatorURL,
 		"--wait",
 		"--timeout", "2m"}
 	if !isLocalChartRef(h.cfg.chartRef) {
@@ -1052,12 +1065,7 @@ func (h *smokeHarness) waitDNSAbsent(ctx context.Context, description, hostname 
 //
 // More than one CNAME, however, fails fast (not "keep polling"): the
 // shared-surface invariant is one hostname → at most one tunnel. The operator
-// adopts/updates the group-owned record in place (see envtest
-// TestFailoverPrimaryAdoptsPeerGroupCNAME) and never creates parallel records,
-// and the smoke hostname is unique per run, so >1 means a real leak, duplicate
-// create, or foreign/API anomaly — a stronger failure signal than a timeout.
-// (Duplicate TXT *leases* are a modeled DR transient; duplicate public CNAMEs
-// are not.)
+// adopts or updates the group-owned record in place.
 func (h *smokeHarness) waitDNSCNAME(ctx context.Context, description, hostname, expectedContent string, timeout time.Duration) cloudflare.DNSRecord {
 	var record cloudflare.DNSRecord
 	h.waitForContext(ctx, description+" ready", timeout, func() (bool, error) {
@@ -1171,8 +1179,8 @@ func (h *smokeHarness) ensureCredentialsSecret() {
 	h.createOrUpdate(secret, func() {
 		secret.Type = corev1.SecretTypeOpaque
 		secret.StringData = map[string]string{
-			"accountId": h.cfg.accountID,
-			"apiToken":  h.cfg.apiToken,
+			"accountId":        h.cfg.accountID,
+			"coordinatorToken": h.cfg.coordinatorToken,
 		}
 		secret.Data = nil
 	})

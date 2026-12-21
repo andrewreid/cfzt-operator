@@ -153,49 +153,270 @@ spec:
                 type: string
               failover:
                 description: |-
-                  FailoverSpec opts a CloudflareExposure into D26 active-passive multi-cluster
-                  DR. Two Exposures applied to two clusters with matching spec.failover.group
-                  and distinct --site-id cooperate over one hostname via a Cloudflare DNS TXT
-                  lease record; exactly one cluster is Primary and writes the shared CNAME +
-                  Access app, the other warms its tunnel and waits.
+                  Failover configures shared ownership through the coordinator. Set group
+                  membership when creating the Exposure.
                 properties:
+                  configurationPolicy:
+                    default: Observe
+                    description: |-
+                      ConfigurationPolicy controls whether promotion requires matching the
+                      cross-site configuration recorded by the coordinator. HealthAware
+                      always requires a match.
+                    enum:
+                    - Observe
+                    - RequireMatch
+                    type: string
+                  cooldown:
+                    description: |-
+                      Cooldown is how long a site waits before it can acquire again after
+                      draining. Defaults to 10 minutes when omitted.
+                    maxLength: 64
+                    type: string
+                    x-kubernetes-validations:
+                    - message: cooldown must be a whole number of seconds between
+                        1 and 86400
+                      rule: '[duration(self)].all(d, d >= duration(''1s'') && d <=
+                        duration(''24h'') && (d - duration(''1ns'')).getSeconds()
+                        < d.getSeconds())'
+                  failback:
+                    description: Failback configures HealthAware recovery after a
+                      site loses the lease.
+                    properties:
+                      policy:
+                        default: Manual
+                        description: Policy controls failback. Manual leaves a healthy
+                          incumbent in place.
+                        enum:
+                        - Manual
+                        type: string
+                    type: object
                   group:
                     description: |-
                       Group is the cross-cluster identity for this logical exposure. It is
-                      explicitly user-supplied (not derived from hostname) so renaming a
-                      hostname does not silently break the failover relationship. RFC 1123
-                      label, min 3 / max 63 chars.
+                      an immutable RFC 1123 label of 3 to 63 characters.
                     maxLength: 63
                     minLength: 3
                     pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                     type: string
+                  health:
+                    description: |-
+                      Health configures sustained health windows. For Automatic and Manual,
+                      it enables local health promotion observations.
+                    properties:
+                      healthyFor:
+                        default: 30s
+                        description: HealthyFor is how long the origin must remain
+                          healthy before promotion.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: healthyFor must be a whole number of seconds between
+                            1 and 86400
+                          rule: '[duration(self)].all(d, d >= duration(''1s'') &&
+                            d <= duration(''24h'') && (d - duration(''1ns'')).getSeconds()
+                            < d.getSeconds())'
+                      unhealthyFor:
+                        default: 60s
+                        description: UnhealthyFor is how long the origin must remain
+                          unhealthy before the primary stops renewing.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: unhealthyFor must be a whole number of seconds
+                            between 1 and 86400
+                          rule: '[duration(self)].all(d, d >= duration(''1s'') &&
+                            d <= duration(''24h'') && (d - duration(''1ns'')).getSeconds()
+                            < d.getSeconds())'
+                    type: object
                   leaseSeconds:
                     default: 60
                     description: |-
-                      LeaseSeconds is the TTL of the DNS TXT lease record. The Primary
-                      renews at leaseSeconds/2. Default 60s; min 30s (Cloudflare DNS TTL
-                      floor + safe renewer headroom); max 600s (caps split-brain window).
+                      LeaseSeconds is the coordinator lease duration. The primary renews
+                      after half the interval. Defaults to 60 seconds, with a range of 30 to 600.
                     format: int32
                     maximum: 600
                     minimum: 30
                     type: integer
+                  maintenance:
+                    description: Maintenance excludes this site from HealthAware elections.
+                    type: boolean
+                  priority:
+                    description: |-
+                      Priority prefers sites with higher values in HealthAware elections.
+                      An omitted priority is zero.
+                    format: int32
+                    maximum: 1000
+                    minimum: 0
+                    type: integer
                   promotionPolicy:
                     default: Automatic
                     description: |-
-                      PromotionPolicy controls how this site becomes Primary. Automatic
-                      (default) auto-acquires the lease on TTL expiry — the liveness-driven
-                      D26 behaviour. Manual never auto-acquires (on expiry or on an absent
-                      day-1 lease); the only promotion trigger, including the first election,
-                      is the cfzt.reid.ee/force-promote token. Use Manual for stateful
-                      services whose failover must follow out-of-band recovery and be
-                      deliberate.
+                      PromotionPolicy controls how this site becomes primary. Automatic
+                      (the default) acquires a lease when one is absent or expired. Manual
+                      requires a fresh cfzt.reid.ee/force-promote annotation token for every
+                      promotion, including the initial election. HealthAware uses sustained
+                      health evidence to decide when to acquire or stop renewing a lease.
                     enum:
                     - Automatic
                     - Manual
+                    - HealthAware
                     type: string
+                  readinessGates:
+                    description: |-
+                      ReadinessGates require current evidence from administrator-allowlisted
+                      Kubernetes objects in the exposure's namespace before acquiring the lease.
+                    items:
+                      description: ReadinessGate names one condition on a same-namespace
+                        Kubernetes object.
+                      properties:
+                        apiVersion:
+                          description: APIVersion is the non-core API group and version
+                            of the referenced object.
+                          maxLength: 317
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/[a-z]([-a-z0-9]{0,61}[a-z0-9])?$
+                          type: string
+                          x-kubernetes-validations:
+                          - message: apiVersion group must be at most 253 characters
+                            rule: self.indexOf('/') <= 253
+                        condition:
+                          description: Condition is the exact type to match in status.conditions.
+                          maxLength: 316
+                          pattern: ^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$
+                          type: string
+                          x-kubernetes-validations:
+                          - message: condition prefix must be at most 253 characters
+                            rule: self.indexOf('/') <= 253
+                        kind:
+                          maxLength: 63
+                          pattern: ^[A-Z][A-Za-z0-9]*$
+                          type: string
+                        maxAge:
+                          default: 5m
+                          description: MaxAge bounds the age of the condition's probe
+                            or heartbeat timestamp.
+                          maxLength: 64
+                          type: string
+                          x-kubernetes-validations:
+                          - message: maxAge must be a duration between 1s and 24h
+                            rule: '[duration(self)].all(d, d >= duration(''1s'') &&
+                              d <= duration(''24h''))'
+                        maxDataAge:
+                          description: |-
+                            MaxDataAge, when set, also bounds the age of the condition's last
+                            verified synchronization timestamp. The maximum is 720h (30 days).
+                          maxLength: 64
+                          type: string
+                          x-kubernetes-validations:
+                          - message: maxDataAge must be a duration between 1s and
+                              720h
+                            rule: '[duration(self)].all(d, d >= duration(''1s'') &&
+                              d <= duration(''720h''))'
+                        name:
+                          maxLength: 253
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                          type: string
+                        status:
+                          default: "True"
+                          description: Status is the required condition status. Defaults
+                            to True.
+                          enum:
+                          - "True"
+                          - "False"
+                          type: string
+                      required:
+                      - apiVersion
+                      - condition
+                      - kind
+                      - name
+                      type: object
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-type: atomic
                 required:
                 - group
                 type: object
+                x-kubernetes-validations:
+                - message: 'priority, failback, cooldown, and maintenance require
+                    promotionPolicy: HealthAware'
+                  rule: (has(self.promotionPolicy) && self.promotionPolicy == 'HealthAware')
+                    || (!has(self.priority) && !has(self.failback) && !has(self.cooldown)
+                    && !has(self.maintenance))
+              healthCheck:
+                description: HealthCheck enables origin health observations from the
+                  tunnel's connectors.
+                properties:
+                  failureThreshold:
+                    default: 3
+                    description: FailureThreshold is the number of consecutive failed
+                      rounds required to report an unhealthy origin.
+                    format: int32
+                    maximum: 20
+                    minimum: 1
+                    type: integer
+                  httpGet:
+                    description: HTTPGet checks that the origin returns one of the
+                      expected status codes.
+                    properties:
+                      expectedStatusCodes:
+                        default:
+                        - 200
+                        description: ExpectedStatusCodes is the set of HTTP status
+                          codes that count as success.
+                        items:
+                          format: int32
+                          maximum: 599
+                          minimum: 100
+                          type: integer
+                        maxItems: 32
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
+                      path:
+                        default: /
+                        description: Path is an absolute URL path without an authority,
+                          query string or fragment.
+                        maxLength: 2048
+                        pattern: ^(/|/(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)$
+                        type: string
+                    type: object
+                  interval:
+                    default: 15s
+                    description: Interval is the time between probe rounds, in whole
+                      seconds from 5s to 1h.
+                    maxLength: 64
+                    type: string
+                    x-kubernetes-validations:
+                    - message: interval must be a whole number of seconds between
+                        5s and 1h
+                      rule: '[duration(self)].all(d, d >= duration(''5s'') && d <=
+                        duration(''1h'') && (d - duration(''1ns'')).getSeconds() <
+                        d.getSeconds())'
+                  successThreshold:
+                    default: 3
+                    description: SuccessThreshold is the number of consecutive successful
+                      rounds required to report a healthy origin.
+                    format: int32
+                    maximum: 20
+                    minimum: 1
+                    type: integer
+                  timeout:
+                    default: 5s
+                    description: Timeout bounds a probe round, in whole seconds from
+                      1s to 30s.
+                    maxLength: 64
+                    type: string
+                    x-kubernetes-validations:
+                    - message: timeout must be a whole number of seconds between 1s
+                        and 30s
+                      rule: '[duration(self)].all(d, d >= duration(''1s'') && d <=
+                        duration(''30s'') && (d - duration(''1ns'')).getSeconds()
+                        < d.getSeconds())'
+                required:
+                - httpGet
+                type: object
+                x-kubernetes-validations:
+                - message: timeout must not exceed interval
+                  rule: duration(self.timeout) <= duration(self.interval)
               hostname:
                 description: |-
                   Hostname is the public hostname published through the tunnel. It accepts a
@@ -212,8 +433,25 @@ spec:
                   to.
                 properties:
                   host:
+                    description: Host is a DNS hostname or bare IP address. Use no
+                      brackets around IPv6.
+                    maxLength: 254
                     minLength: 1
+                    pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*)$
                     type: string
+                  http:
+                    description: OriginHTTP configures HTTP requests sent to the origin.
+                    properties:
+                      hostHeader:
+                        description: HostHeader overrides the HTTP Host header, with
+                          an optional port.
+                        maxLength: 260
+                        pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|\[[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*\])(:[0-9]{1,5})?$
+                        type: string
+                      http2:
+                        description: HTTP2 enables HTTP/2 for an HTTPS origin.
+                        type: boolean
+                    type: object
                   port:
                     format: int32
                     maximum: 65535
@@ -224,21 +462,122 @@ spec:
                     - http
                     - https
                     type: string
+                  routingMode:
+                    description: RoutingMode selects how to resolve a Gateway API
+                      origin.
+                    enum:
+                    - Gateway
+                    - Backend
+                    type: string
+                  timeouts:
+                    description: |-
+                      OriginTimeouts configures connection and TLS handshake limits. A supplied
+                      timeout must be a whole number of seconds from 1 to 3600.
+                    properties:
+                      connect:
+                        maxLength: 64
+                        type: string
+                      tlsHandshake:
+                        maxLength: 64
+                        type: string
+                    type: object
+                  tls:
+                    description: OriginTLS configures TLS for an HTTPS origin.
+                    properties:
+                      caBundleRef:
+                        description: CABundleRef identifies the CA bundle used to
+                          verify the HTTPS origin.
+                        properties:
+                          key:
+                            default: ca.crt
+                            description: Key is the ConfigMap key containing the bundle.
+                              Defaults to ca.crt.
+                            maxLength: 253
+                            pattern: ^[-._a-zA-Z0-9]+$
+                            type: string
+                          name:
+                            maxLength: 253
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                            type: string
+                        required:
+                        - name
+                        type: object
+                      serverName:
+                        description: ServerName is the DNS name to send as SNI and
+                          verify on the certificate.
+                        maxLength: 253
+                        pattern: ^[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*$
+                        type: string
+                      verify:
+                        description: Verify controls certificate and hostname verification.
+                          Defaults to true.
+                        type: boolean
+                    type: object
+                type: object
+                x-kubernetes-validations:
+                - message: origin.protocol is required with origin.routingMode
+                  rule: '!has(self.routingMode) || has(self.protocol)'
+                - message: origin.routingMode Backend requires both origin.host and
+                    origin.port when overriding the backend
+                  rule: '!has(self.routingMode) || self.routingMode != ''Backend''
+                    || has(self.host) == has(self.port)'
+                - message: origin.tls, origin.http.http2, and origin.timeouts.tlsHandshake
+                    require HTTPS
+                  rule: (has(self.protocol) && self.protocol == 'https') || (!has(self.tls)
+                    && (!has(self.http) || !has(self.http.http2) || !self.http.http2)
+                    && (!has(self.timeouts) || !has(self.timeouts.tlsHandshake)))
+                - message: origin.tls.caBundleRef requires TLS verification
+                  rule: '!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.verify)
+                    || self.tls.verify'
+                - message: origin.tls.serverName must be a DNS hostname
+                  rule: '!has(self.tls) || !has(self.tls.serverName) || self.tls.serverName.matches(''[a-zA-Z]'')'
+                - message: origin.tls.caBundleRef.key must be a valid ConfigMap key
+                  rule: '!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.caBundleRef.key)
+                    || (self.tls.caBundleRef.key != ''.'' && !self.tls.caBundleRef.key.startsWith(''..''))'
+                - message: origin.timeouts.connect must be a whole number of seconds
+                    between 1 and 3600
+                  rule: '!has(self.timeouts) || !has(self.timeouts.connect) || [duration(self.timeouts.connect)].all(d,
+                    d >= duration(''1s'') && d <= duration(''1h'') && (d - duration(''1ns'')).getSeconds()
+                    < d.getSeconds())'
+                - message: origin.timeouts.tlsHandshake must be a whole number of
+                    seconds between 1 and 3600
+                  rule: '!has(self.timeouts) || !has(self.timeouts.tlsHandshake) ||
+                    [duration(self.timeouts.tlsHandshake)].all(d, d >= duration(''1s'')
+                    && d <= duration(''1h'') && (d - duration(''1ns'')).getSeconds()
+                    < d.getSeconds())'
+              profileRef:
+                description: ProfileRef names a CloudflareExposureProfile in this
+                  namespace.
+                properties:
+                  name:
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                required:
+                - name
                 type: object
               sourceRef:
                 description: SourceRef identifies a same-namespace source object used
-                  for defaulting.
+                  for origin resolution.
                 properties:
                   apiVersion:
                     type: string
                   kind:
                     enum:
                     - Service
+                    - Gateway
                     - HTTPRoute
+                    - TLSRoute
                     minLength: 1
                     type: string
                   name:
                     minLength: 1
+                    type: string
+                  sectionName:
+                    description: SectionName selects a Gateway listener when using
+                      a routing mode.
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                     type: string
                 required:
                 - kind
@@ -246,10 +585,9 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: sourceRef.apiVersion must be v1 for Service and gateway.networking.k8s.io/v1
-                    for HTTPRoute
-                  rule: (self.kind == 'Service' && has(self.apiVersion) && self.apiVersion
-                    == 'v1') || (self.kind == 'HTTPRoute' && has(self.apiVersion)
-                    && self.apiVersion == 'gateway.networking.k8s.io/v1')
+                    for Gateway, HTTPRoute, and TLSRoute
+                  rule: 'has(self.apiVersion) && (self.kind == ''Service'' ? self.apiVersion
+                    == ''v1'' : self.apiVersion == ''gateway.networking.k8s.io/v1'')'
               tunnelRef:
                 description: TunnelRef identifies the CloudflareTunnel that publishes
                   this exposure.
@@ -265,13 +603,35 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: origin protocol, host, and port are required unless sourceRef.kind
-                is Service
+                is Service or origin.routingMode is set
               rule: (has(self.sourceRef) && self.sourceRef.kind == 'Service') || (has(self.origin)
-                && has(self.origin.protocol) && has(self.origin.host) && has(self.origin.port))
-            - message: hostname is required unless sourceRef.kind is HTTPRoute and
-                access is disabled
+                && (has(self.origin.routingMode) || (has(self.origin.protocol) &&
+                has(self.origin.host) && has(self.origin.port))))
+            - message: origin.routingMode requires a Gateway, HTTPRoute, or TLSRoute
+                sourceRef
+              rule: '!has(self.origin) || !has(self.origin.routingMode) || (has(self.sourceRef)
+                && self.sourceRef.kind in [''Gateway'', ''HTTPRoute'', ''TLSRoute''])'
+            - message: Gateway and TLSRoute sources and sourceRef.sectionName require
+                origin.routingMode
+              rule: '!has(self.sourceRef) || (!(self.sourceRef.kind in [''Gateway'',
+                ''TLSRoute'']) && !has(self.sourceRef.sectionName)) || (has(self.origin)
+                && has(self.origin.routingMode))'
+            - message: origin.routingMode Backend requires an HTTPRoute or TLSRoute
+                sourceRef
+              rule: '!has(self.origin) || !has(self.origin.routingMode) || self.origin.routingMode
+                != ''Backend'' || (has(self.sourceRef) && self.sourceRef.kind in [''HTTPRoute'',
+                ''TLSRoute''])'
+            - message: TLSRoute sources require origin.protocol https
+              rule: '!has(self.sourceRef) || self.sourceRef.kind != ''TLSRoute'' ||
+                (has(self.origin) && has(self.origin.protocol) && self.origin.protocol
+                == ''https'')'
+            - message: hostname is required unless sourceRef references a Gateway
+                API resource and access is disabled
               rule: has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind
-                == 'HTTPRoute' && (!has(self.access) || !self.access.enabled))
+                in ['Gateway', 'HTTPRoute', 'TLSRoute'] && (!has(self.access) || !self.access.enabled))
+            - message: origin.routingMode requires a concrete hostname
+              rule: '!has(self.origin) || !has(self.origin.routingMode) || !has(self.hostname)
+                || !self.hostname.startsWith(''*.'')'
             - message: access.enabled=true requires spec.hostname and access.applications[]
               rule: '!has(self.access) || !self.access.enabled || (has(self.hostname)
                 && size(self.hostname) > 0 && has(self.access.applications) && size(self.access.applications)
@@ -283,16 +643,24 @@ spec:
               rule: '!has(self.access) || !self.access.enabled || self.access.applications.all(app,
                 app.domains.all(domain, domain == self.hostname || domain.startsWith(self.hostname
                 + ''/'')))'
-            - message: hostname is immutable except when initially derived from an
-                HTTPRoute sourceRef
+            - message: hostname is immutable except when initially derived from a
+                Gateway API sourceRef
               rule: 'has(oldSelf.hostname) ? (has(self.hostname) && self.hostname
                 == oldSelf.hostname) : (!has(self.hostname) || (has(self.sourceRef)
-                && self.sourceRef.kind == ''HTTPRoute''))'
+                && self.sourceRef.kind in [''Gateway'', ''HTTPRoute'', ''TLSRoute'']))'
             - message: tunnelRef.name is immutable
               rule: self.tunnelRef.name == oldSelf.tunnelRef.name
             - message: sourceRef is immutable
               rule: has(self.sourceRef) == has(oldSelf.sourceRef) && (!has(self.sourceRef)
                 || self.sourceRef == oldSelf.sourceRef)
+            - message: failover membership is immutable
+              rule: has(self.failover) == has(oldSelf.failover) && (!has(self.failover)
+                || self.failover.group == oldSelf.failover.group)
+            - message: HealthAware and failover.health require spec.healthCheck or
+                spec.profileRef
+              rule: has(self.healthCheck) || has(self.profileRef) || !has(self.failover)
+                || (!has(self.failover.health) && (!has(self.failover.promotionPolicy)
+                || self.failover.promotionPolicy != 'HealthAware'))
           status:
             description: CloudflareExposureStatus defines the observed state of CloudflareExposure.
             properties:
@@ -388,15 +756,23 @@ spec:
                 x-kubernetes-list-type: map
               failover:
                 description: |-
-                  Failover is this site's view of the D26 failover lease. Empty
-                  (zero-valued) when spec.failover is unset.
+                  Failover is this site's last observation of the coordinator lease.
+                  Empty when spec.failover is unset.
                 properties:
+                  cooldownUntil:
+                    description: CooldownUntil is the earliest time this site can
+                      acquire after draining.
+                    format: date-time
+                    type: string
+                  healthDecision:
+                    description: HealthDecision is the last observed HealthAware promotion
+                      decision.
+                    type: string
                   lastForcePromoteToken:
                     description: |-
                       LastForcePromoteToken is the most recent cfzt.reid.ee/force-promote
-                      annotation value this site has honored. A force-promote fires only
-                      when the annotation token differs from this, so a GitOps re-apply of
-                      the same token does not replay the emergency promotion (D26).
+                      annotation value the coordinator honored for this site. The
+                      coordinator deduplicates force-promote tokens per site.
                     type: string
                   lastRoleTransitionAt:
                     description: |-
@@ -405,9 +781,8 @@ spec:
                     format: date-time
                     type: string
                   leaseExpiresAt:
-                    description: |-
-                      LeaseExpiresAt is the lease expiry read from / written to the
-                      lease TXT record.
+                    description: LeaseExpiresAt is the lease expiry reported by the
+                      coordinator.
                     format: date-time
                     type: string
                   leaseOwner:
@@ -424,7 +799,7 @@ spec:
                   observedPrimaryTunnelId:
                     description: |-
                       ObservedPrimaryTunnelID is the Cloudflare tunnel ID the current
-                      Primary published in the lease record (split-brain diagnostic).
+                      primary registered with the coordinator.
                     type: string
                   role:
                     description: Role is this site's current failover role.
@@ -438,6 +813,122 @@ spec:
                       SiteID is this operator process's --site-id, recorded on every
                       status write so external operators can correlate role + identity.
                     type: string
+                type: object
+              healthCheck:
+                description: HealthCheck records the last origin health observation,
+                  when enabled.
+                properties:
+                  assessmentTime:
+                    description: AssessmentTime records the most recent geographic
+                      health assessment.
+                    format: date-time
+                    type: string
+                  consecutiveFailures:
+                    format: int32
+                    type: integer
+                  consecutiveSuccesses:
+                    format: int32
+                    type: integer
+                  durationMillis:
+                    format: int64
+                    type: integer
+                  healthyConnectors:
+                    format: int32
+                    type: integer
+                  healthySince:
+                    description: HealthySince is the start of the current continuous
+                      healthy hold.
+                    format: date-time
+                    type: string
+                  lastProbeTime:
+                    format: date-time
+                    type: string
+                  observedGeneration:
+                    format: int64
+                    type: integer
+                  readyConnectors:
+                    format: int32
+                    type: integer
+                  respondingConnectors:
+                    format: int32
+                    type: integer
+                  routeHash:
+                    type: string
+                  tlsExpiryTime:
+                    format: date-time
+                    type: string
+                  unhealthySince:
+                    description: UnhealthySince is the start of the current continuous
+                      unhealthy hold.
+                    format: date-time
+                    type: string
+                type: object
+              promotion:
+                description: Promotion records the last promotion evaluation, when
+                  failover is configured.
+                properties:
+                  configurationFingerprint:
+                    description: ConfigurationFingerprint represents the effective
+                      local configuration.
+                    type: string
+                  configurationMatch:
+                    description: |-
+                      ConfigurationMatch records the coordinator's comparison against the
+                      configuration confirmed by the primary.
+                    enum:
+                    - "True"
+                    - "False"
+                    - Unknown
+                    type: string
+                  configurationReason:
+                    type: string
+                  evaluatedAt:
+                    format: date-time
+                    type: string
+                  observedGeneration:
+                    format: int64
+                    type: integer
+                  readinessGates:
+                    items:
+                      description: ReadinessGateStatus records the evaluation of one
+                        configured gate.
+                      properties:
+                        index:
+                          description: Index is the zero-based position of the gate
+                            in spec.failover.readinessGates.
+                          format: int32
+                          maximum: 7
+                          minimum: 0
+                          type: integer
+                        lastVerifiedTime:
+                          description: LastVerifiedTime is the condition's last verified
+                            synchronization time.
+                          format: date-time
+                          type: string
+                        observedAt:
+                          description: ObservedAt is the condition's probe or heartbeat
+                            time.
+                          format: date-time
+                          type: string
+                        reason:
+                          type: string
+                        status:
+                          description: Status is True when the evidence satisfies
+                            the gate's requirements.
+                          enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                          type: string
+                      required:
+                      - index
+                      - status
+                      type: object
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - index
+                    x-kubernetes-list-type: map
                 type: object
             type: object
         required:

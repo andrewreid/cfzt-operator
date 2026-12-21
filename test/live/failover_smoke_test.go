@@ -10,9 +10,8 @@ import (
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
-	"github.com/andrewreid/cfzt-operator/internal/dr"
-	"github.com/andrewreid/cfzt-operator/internal/naming"
 	"github.com/andrewreid/cfzt-operator/internal/ownership"
+	"github.com/google/uuid"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,117 +22,126 @@ import (
 
 const (
 	failoverExposure         = "failover-smoke"
-	failoverLeaseSeconds     = 600
+	failoverLeaseSeconds     = 60
 	failoverRoleTimeout      = 3 * time.Minute
-	peerSiteID               = "cfzt-smoke-peer"
 	failoverCleanupTimeout   = 4 * time.Minute
 	failoverCleanupWaitLimit = 2 * time.Minute
 )
 
-// TestFailoverLifecycle exercises the D26 failover lease lifecycle against a
-// real Cloudflare account through one operator process and a single test
-// hostname. A single kind cluster hosts exactly one operator, so the peer
-// site is simulated by writing the lease TXT record directly via the
-// Cloudflare API — the operator under test sees a real cross-site lease and
-// reacts. This validates the CF-side lease + DNS lifecycle (one Primary,
-// returning-primary self-demote, auto-promote on peer expiry, then under
-// promotionPolicy=Manual a refusal to auto-promote on an expired peer lease
-// — Ready=False/Reason=AwaitingPromotion with the peer lease left untouched —
-// and a force-promote token driving promotion, then clean teardown); packet
-// routing is out of scope per the slice plan.
+// TestFailoverLifecycle uses the operator for one site and an independently
+// authenticated coordinator client with its own tunnel for the peer site.
 func TestFailoverLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
 	defer cancel()
 
 	cfg := loadSmokeConfig(t)
+	cfg.failoverGroup = requiredEnv(t, "CF_SMOKE_FAILOVER_GROUP")
+	cfg.failoverHostname = requiredEnv(t, "CF_SMOKE_FAILOVER_HOSTNAME")
+	peerSiteID := requiredEnv(t, "CF_COORDINATOR_PEER_SITE_ID")
+	peerToken := requiredEnv(t, "CF_COORDINATOR_PEER_TOKEN")
+	maskSecret(peerToken)
+	if peerSiteID == cfg.siteID {
+		t.Fatal("the failover smoke requires two distinct coordinator sites")
+	}
+	mainSite := newCoordinatorClient(t, cfg, cfg.siteID, cfg.coordinatorToken)
+	peer := newCoordinatorClient(t, cfg, peerSiteID, peerToken)
 	h := &smokeHarness{
-		t:   t,
-		ctx: ctx,
-		cfg: cfg,
-		cf:  newCloudflareClient(t, cfg),
-		k8s: newKubeClient(t),
+		t: t, ctx: ctx, cfg: cfg,
+		cf: newCloudflareClient(t, cfg), k8s: newKubeClient(t),
 	}
 	h.cfg.zoneID = resolveZoneID(t, ctx, h.cf, cfg)
-	t.Cleanup(h.cleanupFailover)
+
+	peerTunnelScope := cloudflare.Scope{Kind: "Tunnel", UID: uuid.NewString()}
+	peerTunnel, err := peer.Tunnels().Create(cloudflare.WithScope(ctx, peerTunnelScope), cloudflare.CreateTunnelInput{
+		Name: cfg.tunnelName + "-peer", ConfigSrc: "cloudflare",
+	})
+	must(t, err, "create peer tunnel through coordinator")
+	peerScope := cloudflare.Scope{
+		Kind: "Exposure", UID: uuid.NewString(), Hostname: cfg.failoverHostname,
+		Group: cfg.failoverGroup, TunnelID: peerTunnel.ID,
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), failoverCleanupTimeout)
+		defer cancel()
+		deleteErr := peer.Tunnels().Delete(cloudflare.WithScope(cleanupCtx, peerTunnelScope), peerTunnel.ID)
+		if deleteErr != nil && !errors.Is(deleteErr, cloudflare.ErrNotFound) {
+			t.Errorf("delete peer tunnel through coordinator: %v", deleteErr)
+		}
+	})
+	t.Cleanup(func() { h.cleanupFailover(peer, peerScope) })
 
 	h.installOperator()
 	h.deployEcho()
-
-	t.Log("creating tunnel")
 	h.createTunnel()
 	tunnel := h.waitTunnelReady(resourceReadyTimeout)
 	h.waitDaemonSetReady("cloudflared-"+h.cfg.tunnelName, daemonSetReadyTimeout)
 	tunnelID := tunnel.Status.TunnelId
 	tunnelCNAME := tunnelID + ".cfargotunnel.com"
 
-	t.Log("creating failover exposure; operator should acquire the lease as Primary")
+	t.Log("creating failover exposure and waiting for the operator to acquire the lease")
 	h.createFailoverExposure()
-	h.waitExposureFailoverRole(string(dr.RolePrimary), failoverRoleTimeout)
-
-	// The operator owns the lease: TXT names this site + this tunnel.
-	lease, record := h.readFailoverLease()
-	if record == nil {
-		t.Fatalf("expected failover lease record %s to exist", h.failoverLeaseName())
+	exposure := h.waitExposureFailoverRole("Primary", failoverRoleTimeout)
+	mainCtx := cloudflare.WithScope(ctx, cloudflare.Scope{
+		Kind: "Exposure", UID: string(exposure.UID), Hostname: cfg.failoverHostname,
+		Group: cfg.failoverGroup, TunnelID: tunnelID,
+	})
+	assertOwner := func(siteID, tunnelID string) cloudflare.FailoverState {
+		t.Helper()
+		state, err := mainSite.Failover().Inspect(mainCtx, cloudflare.FailoverInput{})
+		must(t, err, "inspect failover lease")
+		assertEqual(t, "lease site", siteID, state.Owner)
+		assertEqual(t, "lease tunnel", tunnelID, state.TunnelID)
+		return *state
 	}
-	assertEqual(t, "lease site", h.cfg.siteID, lease.Site)
-	assertEqual(t, "lease tunnel", tunnelID, lease.Tunnel)
-	// Public CNAME points at this site's tunnel.
-	h.waitDNSCNAME(ctx, "failover CNAME", h.cfg.failoverHostname, tunnelCNAME, failoverRoleTimeout)
+	first := assertOwner(cfg.siteID, tunnelID)
+	h.waitDNSCNAME(ctx, "failover CNAME", cfg.failoverHostname, tunnelCNAME, failoverRoleTimeout)
 
-	t.Log("simulating a peer site taking the lease; operator should self-demote to Standby")
-	h.writePeerLease(peerSiteID, "peer-tunnel-id", h.now().Add(failoverLeaseSeconds*time.Second))
-	h.updateFailoverExposureNoop()
-	h.waitExposureFailoverRole(string(dr.RoleStandby), failoverRoleTimeout)
-	// Returning-primary self-demote performed no write: lease still owned by peer.
-	lease, _ = h.readFailoverLease()
-	assertEqual(t, "lease site after demote", peerSiteID, lease.Site)
+	promotePeer := func(token string) cloudflare.FailoverState {
+		t.Helper()
+		state, err := peer.Failover().Decide(cloudflare.WithScope(ctx, peerScope), cloudflare.FailoverInput{
+			Policy: "Automatic", LeaseSeconds: 30, ForceToken: token,
+		})
+		must(t, err, "promote authenticated peer through coordinator")
+		assertEqual(t, "peer decision", cloudflare.FailoverAcquire, state.Action)
+		assertEqual(t, "peer lease site", peerSiteID, state.Owner)
+		h.nudgeFailoverReconcile()
+		h.waitExposureFailoverRole("Standby", failoverRoleTimeout)
+		assertOwner(peerSiteID, peerTunnel.ID)
+		return *state
+	}
 
-	t.Log("expiring the peer lease; operator should auto-promote back to Primary")
-	h.writePeerLease(peerSiteID, "peer-tunnel-id", h.now().Add(-1*time.Minute))
-	h.updateFailoverExposureNoop()
-	h.waitExposureFailoverRole(string(dr.RolePrimary), failoverRoleTimeout)
-	lease, _ = h.readFailoverLease()
-	assertEqual(t, "lease site after auto-promote", h.cfg.siteID, lease.Site)
-	assertEqual(t, "lease tunnel after auto-promote", tunnelID, lease.Tunnel)
-	h.waitDNSCNAME(ctx, "failover CNAME after auto-promote", h.cfg.failoverHostname, tunnelCNAME, failoverRoleTimeout)
+	t.Log("forcing peer acquisition and waiting for automatic recovery after the peer lease expires")
+	peerLease := promotePeer("automatic-" + uuid.NewString())
+	staleScope := cloudflare.Scope{
+		Kind: "Exposure", UID: string(exposure.UID), Hostname: cfg.failoverHostname,
+		Group: cfg.failoverGroup, TunnelID: tunnelID, Generation: first.Generation,
+	}
+	_, err = mainSite.DNSRecords().Create(cloudflare.WithScope(ctx, staleScope), cloudflare.DNSRecordInput{
+		ZoneID: h.cfg.zoneID, Name: cfg.failoverHostname, Type: "CNAME", Content: tunnelCNAME, Proxied: true,
+		Comment: ownership.FromFailoverGroup(cfg.failoverGroup).Comment(),
+	})
+	if !errors.Is(err, cloudflare.ErrConflict) {
+		t.Fatalf("expected coordinator to reject stale epoch %d after takeover at %d, got %v", first.Generation, peerLease.Generation, err)
+	}
+	h.waitExposureFailoverRole("Primary", failoverRoleTimeout)
+	recovered := assertOwner(cfg.siteID, tunnelID)
+	if recovered.Generation <= peerLease.Generation {
+		t.Fatalf("automatic recovery epoch %d must be newer than peer epoch %d", recovered.Generation, peerLease.Generation)
+	}
+	h.waitDNSCNAME(ctx, "failover CNAME after automatic recovery", cfg.failoverHostname, tunnelCNAME, failoverRoleTimeout)
 
-	t.Log("switching to promotionPolicy=Manual; operator holds the lease so stays Primary")
+	t.Log("checking that Manual waits on an expired peer lease before an explicit force promotion")
 	h.setFailoverPromotionPolicy(cfztv1alpha1.PromotionManual)
-	h.waitExposureFailoverRole(string(dr.RolePrimary), failoverRoleTimeout)
-
-	t.Log("peer takes the lease; returning-primary self-demote is policy-independent")
-	h.writePeerLease(peerSiteID, "peer-tunnel-id", h.now().Add(failoverLeaseSeconds*time.Second))
-	h.updateFailoverExposureNoop()
-	h.waitExposureFailoverRole(string(dr.RoleStandby), failoverRoleTimeout)
-
-	t.Log("expiring the peer lease; Manual policy must NOT auto-promote (AwaitingPromotion)")
-	h.writePeerLease(peerSiteID, "peer-tunnel-id", h.now().Add(-1*time.Minute))
-	h.updateFailoverExposureNoop()
+	promotePeer("manual-" + uuid.NewString())
 	awaiting := h.waitExposureFailoverReason(reasonAwaitingPromotion, failoverRoleTimeout)
-	ready := metav1.ConditionTrue
-	if c := meta.FindStatusCondition(awaiting.Status.Conditions, conditionReady); c != nil {
-		ready = c.Status
-	}
-	assertEqual(t, "Ready=False while awaiting manual promotion (hostname down)", string(metav1.ConditionFalse), string(ready))
-	// Operator left the expired peer lease alone — it did not steal it.
-	lease, _ = h.readFailoverLease()
-	assertEqual(t, "lease site while awaiting promotion", peerSiteID, lease.Site)
+	ready := meta.FindStatusCondition(awaiting.Status.Conditions, conditionReady)
+	assertEqual(t, "Ready while awaiting manual promotion", string(metav1.ConditionFalse), string(ready.Status))
+	assertOwner(peerSiteID, peerTunnel.ID)
 
-	t.Log("force-promote token; operator must promote to Primary under Manual policy")
-	h.setForcePromoteToken("cfzt-smoke-force-1")
-	h.waitExposureFailoverRole(string(dr.RolePrimary), failoverRoleTimeout)
-	lease, _ = h.readFailoverLease()
-	assertEqual(t, "lease site after force-promote", h.cfg.siteID, lease.Site)
-	assertEqual(t, "lease tunnel after force-promote", tunnelID, lease.Tunnel)
-	h.waitDNSCNAME(ctx, "failover CNAME after force-promote", h.cfg.failoverHostname, tunnelCNAME, failoverRoleTimeout)
-
-	t.Log("live Cloudflare failover smoke passed")
-}
-
-func (h *smokeHarness) now() time.Time { return time.Now().UTC() }
-
-func (h *smokeHarness) failoverLeaseName() string {
-	return naming.FailoverLeaseTXTName(h.cfg.failoverGroup, h.cfg.testZone)
+	h.setForcePromoteToken("manual-recovery-" + uuid.NewString())
+	h.waitExposureFailoverRole("Primary", failoverRoleTimeout)
+	assertOwner(cfg.siteID, tunnelID)
+	h.waitDNSCNAME(ctx, "failover CNAME after force promotion", cfg.failoverHostname, tunnelCNAME, failoverRoleTimeout)
 }
 
 func (h *smokeHarness) failoverExposureObject() *cfztv1alpha1.CloudflareExposure {
@@ -188,7 +196,7 @@ func (h *smokeHarness) waitExposureFailoverReason(reason string, timeout time.Du
 		if ready == nil {
 			return false, nil
 		}
-		return exposure.Status.Failover.Role == string(dr.RoleStandby) && ready.Reason == reason, nil
+		return exposure.Status.Failover.Role == "Standby" && ready.Reason == reason, nil
 	})
 	return exposure
 }
@@ -216,7 +224,23 @@ func (h *smokeHarness) updateFailoverExposureNoop() {
 	must(h.t, err, "update failover CloudflareExposure")
 }
 
-func (h *smokeHarness) waitExposureFailoverRole(role string, timeout time.Duration) {
+func (h *smokeHarness) nudgeFailoverReconcile() {
+	key := types.NamespacedName{Namespace: h.cfg.smokeNamespace, Name: failoverExposure}
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var exposure cfztv1alpha1.CloudflareExposure
+		if err := h.k8s.Get(h.ctx, key, &exposure); err != nil {
+			return err
+		}
+		if exposure.Annotations == nil {
+			exposure.Annotations = map[string]string{}
+		}
+		exposure.Annotations["cfzt-smoke.reid.ee/refresh"] = uuid.NewString()
+		return h.k8s.Update(h.ctx, &exposure)
+	})
+	must(h.t, err, "nudge exposure reconcile after peer takeover")
+}
+
+func (h *smokeHarness) waitExposureFailoverRole(role string, timeout time.Duration) cfztv1alpha1.CloudflareExposure {
 	var exposure cfztv1alpha1.CloudflareExposure
 	h.waitFor("failover exposure role "+role, timeout, func() (bool, error) {
 		if err := h.k8s.Get(h.ctx, types.NamespacedName{Namespace: h.cfg.smokeNamespace, Name: failoverExposure}, &exposure); err != nil {
@@ -224,62 +248,36 @@ func (h *smokeHarness) waitExposureFailoverRole(role string, timeout time.Durati
 		}
 		return exposure.Status.Failover.Role == role, nil
 	})
+	return exposure
 }
 
-func (h *smokeHarness) readFailoverLease() (dr.Lease, *cloudflare.DNSRecord) {
-	return h.readFailoverLeaseWithContext(h.ctx)
-}
-
-func (h *smokeHarness) readFailoverLeaseWithContext(ctx context.Context) (dr.Lease, *cloudflare.DNSRecord) {
-	records, err := h.cf.DNSRecords().List(ctx, h.cfg.zoneID, h.failoverLeaseName(), "TXT")
-	if err != nil {
-		h.t.Fatalf("list failover lease TXT: %v", err)
-	}
-	if len(records) == 0 {
-		return dr.Lease{}, nil
-	}
-	lease, perr := dr.ParseLease(records[0].Content)
-	if perr != nil {
-		h.t.Fatalf("parse failover lease %q: %v", records[0].Content, perr)
-	}
-	record := records[0]
-	return lease, &record
-}
-
-// writePeerLease overwrites (or creates) the lease TXT record as if a peer
-// site holds it. It stamps the same failover-group ownership comment the
-// operator expects so the operator treats it as a legitimate group lease, not
-// a foreign record.
-func (h *smokeHarness) writePeerLease(site, tunnelID string, expires time.Time) {
-	lease := dr.Lease{
-		Version: dr.LeaseSchemaVersion,
-		Site:    site,
-		Tunnel:  tunnelID,
-		Renewed: expires.Add(-failoverLeaseSeconds * time.Second),
-		Expires: expires,
-	}
-	input := cloudflare.DNSRecordInput{
-		ZoneID:  h.cfg.zoneID,
-		Name:    h.failoverLeaseName(),
-		Type:    "TXT",
-		Content: lease.Serialize(),
-		Comment: ownership.FromFailoverGroup(h.cfg.failoverGroup).Comment(),
-	}
-	_, record := h.readFailoverLease()
-	if record == nil {
-		if _, err := h.cf.DNSRecords().Create(h.ctx, input); err != nil {
-			h.t.Fatalf("create peer lease: %v", err)
-		}
-		return
-	}
-	if _, err := h.cf.DNSRecords().Update(h.ctx, record.ID, input); err != nil {
-		h.t.Fatalf("update peer lease: %v", err)
-	}
-}
-
-func (h *smokeHarness) cleanupFailover() {
+func (h *smokeHarness) cleanupFailover(peer cloudflare.Client, peerScope cloudflare.Scope) {
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), failoverCleanupTimeout)
 	defer cancel()
+
+	peerCtx := cloudflare.WithScope(cleanupCtx, peerScope)
+	state, err := peer.Failover().Inspect(peerCtx, cloudflare.FailoverInput{})
+	if err != nil {
+		h.t.Errorf("cleanup: inspect peer lease: %v", err)
+	} else if state.Action == cloudflare.FailoverHold {
+		// On a failed test, the peer may still own the last epoch.
+		peerScope.Generation = state.Generation
+		peerCtx = cloudflare.WithScope(cleanupCtx, peerScope)
+		records, listErr := peer.DNSRecords().List(peerCtx, h.cfg.zoneID, h.cfg.failoverHostname, "CNAME")
+		if listErr != nil {
+			h.t.Errorf("cleanup: list peer DNS records: %v", listErr)
+		}
+		for _, record := range records {
+			if ownership.FromFailoverGroup(h.cfg.failoverGroup).MatchesComment(record.Comment) {
+				if err := peer.DNSRecords().Delete(peerCtx, h.cfg.zoneID, record.ID); err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
+					h.t.Errorf("cleanup: delete peer CNAME: %v", err)
+				}
+			}
+		}
+		if _, err := peer.Failover().Release(peerCtx, cloudflare.FailoverInput{CheckDNS: true}); err != nil {
+			h.t.Errorf("cleanup: release peer lease: %v", err)
+		}
+	}
 
 	h.t.Log("cleanup: deleting failover CloudflareExposure")
 	h.deleteObject(cleanupCtx, &cfztv1alpha1.CloudflareExposure{ObjectMeta: metav1.ObjectMeta{Name: failoverExposure, Namespace: h.cfg.smokeNamespace}})
@@ -289,28 +287,6 @@ func (h *smokeHarness) cleanupFailover() {
 	h.deleteObject(cleanupCtx, &cfztv1alpha1.CloudflareTunnel{ObjectMeta: metav1.ObjectMeta{Name: h.cfg.tunnelName}})
 	h.waitObjectAbsent(cleanupCtx, &cfztv1alpha1.CloudflareTunnel{}, types.NamespacedName{Name: h.cfg.tunnelName}, failoverCleanupWaitLimit)
 
-	// The operator removes the lease TXT + CNAME when it owned them; if a
-	// simulated peer lease is the last writer, remove it directly.
-	if _, record := h.readFailoverLeaseWithContext(cleanupCtx); record != nil {
-		if err := h.cf.DNSRecords().Delete(cleanupCtx, h.cfg.zoneID, record.ID); err != nil {
-			h.t.Errorf("cleanup: delete failover lease TXT: %v", err)
-		}
-	}
-	// The Exposure finalizer only deletes the shared CNAME when THIS site holds
-	// the live lease. If the run failed during the deliberately peer-owned
-	// window, the finalizer correctly left the CNAME alone — so remove any
-	// remaining CNAME at the per-run failover hostname directly (it is unique to
-	// this run, so anything there is ours), otherwise shared DNS leaks.
-	if records, err := h.cf.DNSRecords().List(cleanupCtx, h.cfg.zoneID, h.cfg.failoverHostname, "CNAME"); err != nil {
-		h.t.Errorf("cleanup: list failover CNAME: %v", err)
-	} else {
-		for _, record := range records {
-			if err := h.cf.DNSRecords().Delete(cleanupCtx, h.cfg.zoneID, record.ID); err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
-				h.t.Errorf("cleanup: delete failover CNAME %s: %v", record.ID, err)
-			}
-		}
-	}
 	h.waitDNSAbsent(cleanupCtx, "failover CNAME", h.cfg.failoverHostname, failoverCleanupWaitLimit)
-	h.deleteTunnelsByNamePrefix(cleanupCtx, h.cfg.tunnelName+"-cfzt-")
 	h.waitTunnelAbsent(cleanupCtx, failoverCleanupWaitLimit)
 }

@@ -40,7 +40,12 @@ spec:
             - --metrics-secure={{ .Values.metrics.secure }}
             {{- end }}
             - --leader-elect=true
-            - --site-id={{ required "site.id is required (D26: every operator process must carry a stable site identity)" .Values.site.id }}
+            - {{ printf "--probe-image=%s" (include "cfzt-operator.image" .) | quote }}
+            - {{ printf "--site-id=%s" (required "site.id must identify a site registered with the coordinator" .Values.site.id | toString) | quote }}
+            - {{ printf "--coordinator-url=%s" (required "coordinator.url must be the HTTPS URL of the coordinator" .Values.coordinator.url) | quote }}
+            {{- range $target := include "cfzt-operator.readinessGateResources" . | fromJsonArray }}
+            - {{ printf "--readiness-gate-resource=%s,%s,%s,%s" $target.apiVersion $target.kind $target.resource $target.namespace | quote }}
+            {{- end }}
             - --zap-log-level={{ .Values.logLevel }}
           ports:
             {{- if .Values.metrics.enabled }}

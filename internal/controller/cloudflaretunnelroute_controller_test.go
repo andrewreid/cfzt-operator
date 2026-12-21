@@ -215,6 +215,30 @@ var _ = Describe("CloudflareTunnelRoute Controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 	})
 
+	It("retains the route finalizer when coordinator ownership is uncertain", func() {
+		tunnel := createReadyTunnel(ctx, "route-conflict-tunnel", "cf-tunnel-conflict")
+		route := createTunnelRoute(ctx, "route-conflict-delete", tunnel.Name, "172.16.14.0/24")
+		reconcileRoute(ctx, reconciler, route.Name)
+		ready := fetchTunnelRoute(ctx, route.Name)
+
+		Expect(k8sClient.Delete(ctx, ready)).To(Succeed())
+		reconciler.NewCloudflareClient = func(context.Context, CredentialsRef) (cloudflare.Client, error) {
+			return routeConflictClient{Client: fakeCF}, nil
+		}
+		reconcileRoute(ctx, reconciler, route.Name)
+
+		blocked := fetchTunnelRoute(ctx, route.Name)
+		Expect(blocked.Finalizers).To(ContainElement(naming.Finalizer))
+		Expect(meta.FindStatusCondition(blocked.Status.Conditions, ConditionReady).Reason).To(Equal(ReasonForeignRoute))
+		_, err := fakeCF.TunnelRoutes().Get(ctx, ready.Status.RouteId)
+		Expect(err).NotTo(HaveOccurred())
+
+		reconciler.NewCloudflareClient = newFakeCloudflareClient(indexedClient, fakeCF)
+		reconcileRoute(ctx, reconciler, route.Name)
+		_, err = fakeCF.TunnelRoutes().Get(ctx, ready.Status.RouteId)
+		Expect(err).To(MatchError(cloudflare.ErrNotFound))
+	})
+
 	It("TestRouteConditionsTransition", func() {
 		tunnel := createTunnel(ctx, "route-condition-tunnel", "cf-tunnel-condition")
 		route := createTunnelRoute(ctx, "route-condition", tunnel.Name, "172.16.12.0/24")
@@ -251,6 +275,22 @@ var _ = Describe("CloudflareTunnelRoute Controller", func() {
 		}).Should(ContainElement(reconcile.Request{Name: route.Name}))
 	})
 })
+
+type routeConflictClient struct {
+	cloudflare.Client
+}
+
+func (c routeConflictClient) TunnelRoutes() cloudflare.TunnelRoutes {
+	return conflictingRouteReader{TunnelRoutes: c.Client.TunnelRoutes()}
+}
+
+type conflictingRouteReader struct {
+	cloudflare.TunnelRoutes
+}
+
+func (conflictingRouteReader) Get(context.Context, string) (*cloudflare.TunnelRoute, error) {
+	return nil, cloudflare.ErrConflict
+}
 
 func createReadyTunnel(ctx context.Context, name, tunnelID string) *cfztv1alpha1.CloudflareTunnel {
 	tunnel := createTunnel(ctx, name, name+"-cf")

@@ -30,6 +30,7 @@ import (
 )
 
 const exposureTestNamespace = "media"
+const testCNAMERecordType = "CNAME"
 
 var _ = Describe("CloudflareExposure Controller", func() {
 	const namespace = exposureTestNamespace
@@ -597,7 +598,7 @@ var _ = Describe("CloudflareExposure Controller", func() {
 		_, err := fakeCF.DNSRecords().Create(ctx, cloudflare.DNSRecordInput{
 			ZoneID:  "zone-example",
 			Name:    "foreign-dns.example.com",
-			Type:    "CNAME",
+			Type:    testCNAMERecordType,
 			Content: "manual.example.com",
 			Proxied: true,
 			Comment: "managed-by=cfzt-operator source-uid=other-exposure",
@@ -703,7 +704,7 @@ var _ = Describe("CloudflareExposure Controller", func() {
 		}).Should(Succeed())
 	})
 
-	It("TestExposureFinalizerFastPathWithoutTrackedAccessOrDNSDoesNotNeedCredentials", func() {
+	It("checks coordinator ownership before finalizing with empty Cloudflare status", func() {
 		tunnel := readyTunnel(ctx, tunnelReconciler, "delete-fast-path", "delete-fast-path")
 		tunnel.Spec.Dns.Manage = false
 		Expect(k8sClient.Update(ctx, tunnel)).To(Succeed())
@@ -717,12 +718,40 @@ var _ = Describe("CloudflareExposure Controller", func() {
 		Expect(k8sClient.Delete(ctx, &corev1.Secret{Name: testCredsSecretName, Namespace: testCredsNamespace})).To(Succeed())
 
 		Expect(k8sClient.Delete(ctx, current)).To(Succeed())
-		reconcileExposure(ctx, exposureReconciler, current)
+		reconcileExposureExpectRequeueAfter30(ctx, exposureReconciler, current)
+		blocked := fetchExposure(ctx, exposure.Name)
+		Expect(meta.FindStatusCondition(blocked.Status.Conditions, ConditionReady).Reason).To(Equal(ReasonCredentialsMissing))
+		createCredentials(ctx)
+		exposureReconciler.NewCloudflareClient = func(context.Context, CredentialsRef) (cloudflare.Client, error) {
+			return exposureClientWithoutPublicAPIs{Client: fakeCF}, nil
+		}
+		reconcileExposure(ctx, exposureReconciler, blocked)
 
 		Eventually(func(g Gomega) {
 			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: exposure.Name}, &cfztv1alpha1.CloudflareExposure{})
 			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
 		}).Should(Succeed())
+	})
+
+	It("cleans an untracked standalone CNAME after DNS management is disabled", func() {
+		tunnel := readyTunnel(ctx, tunnelReconciler, "delete-managed-dns", "delete-managed-dns")
+		exposure := createExposure(ctx, "delete-managed-dns", tunnel.Name, "delete-managed-dns.example.com", false)
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		current := fetchExposure(ctx, exposure.Name)
+		Expect(current.Status.Cloudflare.DnsRecordId).NotTo(BeEmpty())
+		current.Status.Cloudflare.DnsRecordId = ""
+		Expect(k8sClient.Status().Update(ctx, current)).To(Succeed())
+		tunnel.Spec.Dns.Manage = false
+		Expect(k8sClient.Update(ctx, tunnel)).To(Succeed())
+
+		Expect(k8sClient.Delete(ctx, current)).To(Succeed())
+		reconcileExposure(ctx, exposureReconciler, current)
+
+		err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: exposure.Name}, &cfztv1alpha1.CloudflareExposure{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		records, err := fakeCF.DNSRecords().List(ctx, "zone-example", exposure.Spec.Hostname, "CNAME")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(records).To(BeEmpty())
 	})
 
 	It("TestTunnelBlockedByExposures", func() {
@@ -1161,10 +1190,11 @@ var _ = Describe("CloudflareExposure Controller", func() {
 		localClient := fakeclient.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(exposure, route).Build()
 		localReconciler := &CloudflareExposureReconciler{Client: localClient, Scheme: k8sClient.Scheme(), HTTPRouteSourceEnabled: true}
 
-		defaulted, err := localReconciler.defaultFromSourceRef(ctx, exposure)
+		_, sourceHash, defaulted, err := localReconciler.defaultFromSourceRef(ctx, exposure)
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(defaulted).To(BeTrue())
+		Expect(sourceHash).To(BeEmpty())
 		current := &cfztv1alpha1.CloudflareExposure{}
 		Expect(localClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: exposure.Name}, current)).To(Succeed())
 		Expect(current.Spec.Hostname).To(Equal("route.example.com"))
@@ -1400,6 +1430,18 @@ func reconcileExposureExpectRequeueAfter30(ctx context.Context, reconciler *Clou
 	result, err := reconciler.Reconcile(ctx, reconcile.Request{Namespace: exposure.Namespace, Name: exposure.Name})
 	Expect(result).To(Equal(reconcile.Result{RequeueAfter: 30 * time.Second}))
 	Expect(err).NotTo(HaveOccurred())
+}
+
+type exposureClientWithoutPublicAPIs struct {
+	cloudflare.Client
+}
+
+func (exposureClientWithoutPublicAPIs) Zones() cloudflare.Zones {
+	panic("public DNS API called for an exposure that did not publish DNS")
+}
+
+func (exposureClientWithoutPublicAPIs) AccessApplications() cloudflare.AccessApplications {
+	panic("Access API called for an exposure that did not publish Access")
 }
 
 type dnsCreateErrorClient struct {

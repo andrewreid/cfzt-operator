@@ -1097,20 +1097,21 @@ spec:
                   rule: '!has(self.image) || !self.image.endsWith('':latest'')'
               credentialsSecretRef:
                 description: |-
-                  CredentialsSecretRef identifies the Secret holding Cloudflare credentials in
+                  CredentialsSecretRef identifies the Secret holding coordinator credentials in
                   the cloudflared namespace.
                 properties:
                   keys:
                     default: {}
-                    description: CredentialsSecretKeys configures which keys within
-                      the referenced Secret hold credentials.
+                    description: |-
+                      CredentialsSecretKeys selects the account ID and the coordinator site token
+                      from the referenced Secret.
                     properties:
                       accountId:
                         default: accountId
                         maxLength: 253
                         type: string
-                      apiToken:
-                        default: apiToken
+                      coordinatorToken:
+                        default: coordinatorToken
                         maxLength: 253
                         type: string
                     type: object
@@ -1205,11 +1206,20 @@ spec:
                 type: string
               ingressDocHash:
                 type: string
+              pendingIngressDocHash:
+                description: PendingIngressDocHash marks an ingress configuration
+                  write awaiting confirmation.
+                type: string
               routes:
                 items:
                   description: RouteStatus records the last-written ingress rule for
                     one CloudflareExposure.
                   properties:
+                    caHash:
+                      description: CAHash is the lowercase SHA-256 hex digest of the
+                        CA bundle bytes used for this rule.
+                      pattern: ^[0-9a-f]{64}$
+                      type: string
                     exposureUid:
                       description: |-
                         UID is a type that holds unique ID values, including UUIDs.  Because we
@@ -1220,12 +1230,106 @@ spec:
                       type: string
                     hostname:
                       type: string
+                    lastAppliedOrigin:
+                      description: LastAppliedOrigin records the resolved origin used
+                        by the last successful ingress write.
+                      properties:
+                        host:
+                          description: Host is a DNS hostname or bare IP address.
+                            Use no brackets around IPv6.
+                          maxLength: 254
+                          minLength: 1
+                          pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*)$
+                          type: string
+                        http:
+                          description: OriginHTTP configures HTTP requests sent to
+                            the origin.
+                          properties:
+                            hostHeader:
+                              description: HostHeader overrides the HTTP Host header,
+                                with an optional port.
+                              maxLength: 260
+                              pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|\[[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*\])(:[0-9]{1,5})?$
+                              type: string
+                            http2:
+                              description: HTTP2 enables HTTP/2 for an HTTPS origin.
+                              type: boolean
+                          type: object
+                        port:
+                          format: int32
+                          maximum: 65535
+                          minimum: 1
+                          type: integer
+                        protocol:
+                          enum:
+                          - http
+                          - https
+                          type: string
+                        routingMode:
+                          description: RoutingMode selects how to resolve a Gateway
+                            API origin.
+                          enum:
+                          - Gateway
+                          - Backend
+                          type: string
+                        timeouts:
+                          description: |-
+                            OriginTimeouts configures connection and TLS handshake limits. A supplied
+                            timeout must be a whole number of seconds from 1 to 3600.
+                          properties:
+                            connect:
+                              maxLength: 64
+                              type: string
+                            tlsHandshake:
+                              maxLength: 64
+                              type: string
+                          type: object
+                        tls:
+                          description: OriginTLS configures TLS for an HTTPS origin.
+                          properties:
+                            caBundleRef:
+                              description: CABundleRef identifies the CA bundle used
+                                to verify the HTTPS origin.
+                              properties:
+                                key:
+                                  default: ca.crt
+                                  description: Key is the ConfigMap key containing
+                                    the bundle. Defaults to ca.crt.
+                                  maxLength: 253
+                                  pattern: ^[-._a-zA-Z0-9]+$
+                                  type: string
+                                name:
+                                  maxLength: 253
+                                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            serverName:
+                              description: ServerName is the DNS name to send as SNI
+                                and verify on the certificate.
+                              maxLength: 253
+                              pattern: ^[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*$
+                              type: string
+                            verify:
+                              description: Verify controls certificate and hostname
+                                verification. Defaults to true.
+                              type: boolean
+                          type: object
+                      type: object
                     lastWrittenAt:
                       format: date-time
                       type: string
                     name:
                       type: string
                     namespace:
+                      type: string
+                    sourceHash:
+                      description: |-
+                        SourceHash binds health evidence to the Gateway API dependencies and the
+                        exposure profile's UID and generation, when present. It is a lowercase
+                        SHA-256 hex digest independent of the ingress rule hash.
+                      pattern: ^[0-9a-f]{64}$
                       type: string
                   required:
                   - exposureUid

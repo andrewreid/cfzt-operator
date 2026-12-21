@@ -7,6 +7,22 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - configmaps
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
   - pods
   - services
   verbs:
@@ -73,6 +89,7 @@ rules:
   resources:
   - cloudflareaccesspolicies/finalizers
   - cloudflareexposures/finalizers
+  - cloudflarefailoverrequests/finalizers
   - cloudflaretunnelroutes/finalizers
   - cloudflaretunnels/finalizers
   verbs:
@@ -81,7 +98,9 @@ rules:
   - cfzt.reid.ee
   resources:
   - cloudflareaccesspolicies/status
+  - cloudflareexposureprofiles/status
   - cloudflareexposures/status
+  - cloudflarefailoverrequests/status
   - cloudflaretunnelroutes/status
   - cloudflaretunnels/status
   verbs:
@@ -89,9 +108,30 @@ rules:
   - patch
   - update
 - apiGroups:
+  - cfzt.reid.ee
+  resources:
+  - cloudflareexposureprofiles
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - cfzt.reid.ee
+  resources:
+  - cloudflarefailoverrequests
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - gateway.networking.k8s.io
   resources:
+  - gatewayclasses
+  - gateways
   - httproutes
+  - tlsroutes
   verbs:
   - get
   - list

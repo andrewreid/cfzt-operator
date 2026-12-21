@@ -40,13 +40,28 @@ metrics:
   enabled: false
   bindAddress: ":8443"
   secure: true
+  # Requires an installed Prometheus Operator and a scrape of the metrics endpoint.
+  prometheusRule:
+    enabled: false
+    labels: {}
 
 healthProbe:
   bindAddress: ":8081"
 
-# D26: stable identity this operator process uses to arbitrate DR failover
-# leases for CloudflareExposures with spec.failover set. Required; the
-# default keeps single-site installs upgrading cleanly without a values
-# change. Override per-cluster on multi-site installs.
+# Register a stable site identity with the coordinator for each cluster.
 site:
-  id: cfzt-default-site
+  id: ""
+
+# HTTPS URL of the coordinator Worker.
+coordinator:
+  url: ""
+
+# Trust only administrator-approved, namespaced producers of promotion evidence.
+# Each entry grants get on the exact API group and resource in the listed namespaces.
+# The operator checks the exact API version, kind, and namespace scope through discovery.
+readinessGates:
+  allowedResources: []
+  # - apiVersion: replication.example.org/v1
+  #   kind: ReplicationStatus
+  #   resource: replicationstatuses
+  #   namespaces: [applications]

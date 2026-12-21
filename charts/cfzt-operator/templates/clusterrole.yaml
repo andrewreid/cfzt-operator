@@ -24,12 +24,31 @@ rules:
   - apiGroups: ["cfzt.reid.ee"]
     resources: ["cloudflareaccesspolicies/finalizers", "cloudflaretunnelroutes/finalizers"]
     verbs: ["update"]
+  - apiGroups: ["cfzt.reid.ee"]
+    resources: ["cloudflarefailoverrequests"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["cfzt.reid.ee"]
+    resources: ["cloudflarefailoverrequests/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["cfzt.reid.ee"]
+    resources: ["cloudflarefailoverrequests/finalizers"]
+    verbs: ["update"]
+  - apiGroups: ["cfzt.reid.ee"]
+    resources: ["cloudflareexposureprofiles"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["cfzt.reid.ee"]
+    resources: ["cloudflareexposureprofiles/status"]
+    verbs: ["get", "update", "patch"]
   # Credentials Secrets + operator-managed token Secrets.
   # Contract enforced in code: only writes Secrets named
   # `<CloudflareTunnel.metadata.name>-token` in cloudflared.namespace.
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Origin CA references and immutable bundles mounted by cloudflared.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "delete"]
   # cloudflared Pod termination checks during tunnel finalization.
   - apiGroups: [""]
     resources: ["pods"]
@@ -38,15 +57,19 @@ rules:
   - apiGroups: ["apps"]
     resources: ["daemonsets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Slice 3 sourceRef derivation.
+  # Service sources and Gateway API destinations.
   - apiGroups: [""]
     resources: ["services"]
     verbs: ["get", "list", "watch"]
-  # HTTPRoute is optional at runtime. This grant is unconditional because RBAC
+  # Namespace labels for Gateway listener allowedRoutes selectors.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+  # Gateway API is optional at runtime. This grant is unconditional because RBAC
   # rules can safely reference resources whose CRDs are absent, while templating
   # it conditionally would make install behaviour depend on cluster discovery.
   - apiGroups: ["gateway.networking.k8s.io"]
-    resources: ["httproutes"]
+    resources: ["gatewayclasses", "gateways", "httproutes", "tlsroutes"]
     verbs: ["get", "list", "watch"]
   # Kubernetes Events.
   - apiGroups: [""]
@@ -55,7 +78,7 @@ rules:
   - apiGroups: ["events.k8s.io"]
     resources: ["events"]
     verbs: ["create", "patch"]
-  # HTTPRoute CRD detection at startup (Slice 3).
+  # Gateway API CRD detection at startup.
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
     verbs: ["get", "list", "watch"]

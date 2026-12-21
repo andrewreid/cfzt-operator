@@ -2,9 +2,11 @@ package controller
 
 import (
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -12,7 +14,13 @@ import (
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 )
 
+const testHTTPSProtocol = "https"
+
 var _ = Describe("CRD admission", func() {
+	const initialFailoverGroup = "original"
+	const immutableFailoverMembership = "failover membership is immutable"
+	const httpsRequired = "require HTTPS"
+
 	BeforeEach(func() {
 		ensureNamespace(ctx, testDefaultNamespace)
 	})
@@ -36,16 +44,16 @@ var _ = Describe("CRD admission", func() {
 			t := obj.(*cfztv1alpha1.CloudflareTunnel)
 			Expect(t.Spec.Cloudflared.Namespace).To(Equal(testCredsNamespace))
 			Expect(t.Spec.Dns.Manage).To(BeTrue())
-			Expect(t.Spec.CredentialsSecretRef.Keys.AccountId).To(Equal("accountId"))
-			Expect(t.Spec.CredentialsSecretRef.Keys.ApiToken).To(Equal("apiToken"))
+			Expect(t.Spec.CredentialsSecretRef.Keys.AccountId).To(Equal(testAccountIDKey))
+			Expect(t.Spec.CredentialsSecretRef.Keys.CoordinatorToken).To(Equal(testCoordinatorTokenKey))
 		}},
 		{"defaults YAML-shaped CloudflareTunnel nested settings", yamlDefaultedTunnel("yaml-defaulted-tunnel"), "", func(client.Object) {
 			created := &cfztv1alpha1.CloudflareTunnel{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "yaml-defaulted-tunnel"}, created)).To(Succeed())
 			Expect(created.Spec.Cloudflared.Namespace).To(Equal(testCredsNamespace))
 			Expect(created.Spec.Dns.Manage).To(BeTrue())
-			Expect(created.Spec.CredentialsSecretRef.Keys.AccountId).To(Equal("accountId"))
-			Expect(created.Spec.CredentialsSecretRef.Keys.ApiToken).To(Equal("apiToken"))
+			Expect(created.Spec.CredentialsSecretRef.Keys.AccountId).To(Equal(testAccountIDKey))
+			Expect(created.Spec.CredentialsSecretRef.Keys.CoordinatorToken).To(Equal(testCoordinatorTokenKey))
 		}},
 		{"accepts a valid CloudflareExposure", validAdmissionExposure("valid-exposure"), "", nil},
 		{"rejects invalid exposure hostname", exposureWith("bad-hostname", func(e *cfztv1alpha1.CloudflareExposure) {
@@ -69,6 +77,62 @@ var _ = Describe("CRD admission", func() {
 		{"rejects exposure origin port out of range", exposureWith("bad-port", func(e *cfztv1alpha1.CloudflareExposure) {
 			e.Spec.Origin.Port = 70000
 		}), "spec.origin.port", nil},
+		{"accepts HTTPS origin settings and defaults the CA bundle key", exposureWith("https-origin-settings", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Origin = &cfztv1alpha1.OriginSpec{
+				Protocol: testHTTPSProtocol, Host: "2001:db8::10", Port: 443,
+				TLS: &cfztv1alpha1.OriginTLS{
+					ServerName: "gateway.internal", CABundleRef: &cfztv1alpha1.CABundleRef{Name: "origin-roots"},
+				},
+				HTTP: &cfztv1alpha1.OriginHTTP{HostHeader: "[2001:db8::10]:443", HTTP2: true},
+				Timeouts: &cfztv1alpha1.OriginTimeouts{
+					Connect: &metav1.Duration{Duration: time.Second}, TLSHandshake: &metav1.Duration{Duration: time.Hour},
+				},
+			}
+		}), "", func(obj client.Object) {
+			created := obj.(*cfztv1alpha1.CloudflareExposure)
+			Expect(created.Spec.Origin.TLS.CABundleRef.Key).To(Equal("ca.crt"))
+			Expect(created.Spec.Origin.TLS.Verify).To(BeNil())
+		}},
+		{"accepts origin options on a Service exposure with missing defaults", exposureWith("service-origin-options", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.SourceRef = &cfztv1alpha1.SourceRef{ApiVersion: "v1", Kind: testKindService, Name: testJellyfinName}
+			e.Spec.Origin = &cfztv1alpha1.OriginSpec{
+				HTTP:     &cfztv1alpha1.OriginHTTP{HostHeader: "backend.internal:8080"},
+				Timeouts: &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: 3 * time.Second}},
+			}
+		}), "", nil},
+		{"rejects TLS settings when the Service origin protocol defaults to HTTP", exposureWith("service-implicit-http-tls", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.SourceRef = &cfztv1alpha1.SourceRef{ApiVersion: "v1", Kind: testKindService, Name: testJellyfinName}
+			e.Spec.Origin = &cfztv1alpha1.OriginSpec{TLS: &cfztv1alpha1.OriginTLS{ServerName: "backend.internal"}}
+		}), httpsRequired, nil},
+		{"rejects a URL in origin.host", exposureWith("origin-url", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Origin.Host = "http://backend.internal"
+		}), "spec.origin.host", nil},
+		{"rejects a hostname with a port in origin.host", exposureWith("origin-host-port", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Origin.Host = "backend.internal:443"
+		}), "spec.origin.host", nil},
+		{"rejects HTTP2 for an HTTP origin", exposureWith("http2-over-http", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Origin.HTTP = &cfztv1alpha1.OriginHTTP{HTTP2: true}
+		}), httpsRequired, nil},
+		{"rejects a TLS handshake timeout for an HTTP origin", exposureWith("tls-handshake-over-http", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Origin.Timeouts = &cfztv1alpha1.OriginTimeouts{TLSHandshake: &metav1.Duration{Duration: time.Second}}
+		}), httpsRequired, nil},
+		{"rejects a CA reference with verification disabled", exposureWith("ca-without-verification", func(e *cfztv1alpha1.CloudflareExposure) {
+			verify := false
+			e.Spec.Origin.Protocol = testHTTPSProtocol
+			e.Spec.Origin.TLS = &cfztv1alpha1.OriginTLS{
+				Verify: &verify, CABundleRef: &cfztv1alpha1.CABundleRef{Name: "origin-roots"},
+			}
+		}), "origin.tls.caBundleRef requires TLS verification", nil},
+		{"rejects an IP address as TLS server name", exposureWith("origin-sni-ip", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Origin.Protocol = testHTTPSProtocol
+			e.Spec.Origin.TLS = &cfztv1alpha1.OriginTLS{ServerName: "192.0.2.1"}
+		}), "origin.tls.serverName must be a DNS hostname", nil},
+		{"rejects a fractional origin timeout", exposureWith("fractional-origin-timeout", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Origin.Timeouts = &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: time.Second + time.Nanosecond}}
+		}), "origin.timeouts.connect must be a whole number", nil},
+		{"rejects an origin timeout exceeding one hour", exposureWith("long-origin-timeout", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Origin.Timeouts = &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: time.Hour + time.Second}}
+		}), "origin.timeouts.connect must be a whole number", nil},
 		{"rejects access enabled without applications", exposureWith("missing-apps", func(e *cfztv1alpha1.CloudflareExposure) {
 			e.Spec.Access.Applications = nil
 		}), "access.enabled=true requires spec.hostname and access.applications[]", nil},
@@ -237,6 +301,26 @@ var _ = Describe("CRD admission", func() {
 		{"rejects CloudflareExposure hostname update", validAdmissionExposure("immutable-hostname"), func(obj client.Object) {
 			obj.(*cfztv1alpha1.CloudflareExposure).Spec.Hostname = testChangedHostname
 		}, "hostname is immutable"},
+		{"rejects adding failover membership", validAdmissionExposure("immutable-failover-add"), func(obj client.Object) {
+			obj.(*cfztv1alpha1.CloudflareExposure).Spec.Failover = &cfztv1alpha1.FailoverSpec{Group: initialFailoverGroup}
+		}, immutableFailoverMembership},
+		{"rejects removing failover membership", exposureWith("immutable-failover-remove", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Failover = &cfztv1alpha1.FailoverSpec{Group: initialFailoverGroup}
+		}), func(obj client.Object) {
+			obj.(*cfztv1alpha1.CloudflareExposure).Spec.Failover = nil
+		}, immutableFailoverMembership},
+		{"rejects changing failover group", exposureWith("immutable-failover-group", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Failover = &cfztv1alpha1.FailoverSpec{Group: initialFailoverGroup}
+		}), func(obj client.Object) {
+			obj.(*cfztv1alpha1.CloudflareExposure).Spec.Failover.Group = "updated"
+		}, immutableFailoverMembership},
+		{"allows changes to failover lease and policy", exposureWith("mutable-failover-settings", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Failover = &cfztv1alpha1.FailoverSpec{Group: initialFailoverGroup, LeaseSeconds: 60}
+		}), func(obj client.Object) {
+			settings := obj.(*cfztv1alpha1.CloudflareExposure).Spec.Failover
+			settings.LeaseSeconds = 90
+			settings.PromotionPolicy = cfztv1alpha1.PromotionManual
+		}, ""},
 		{"rejects CloudflareExposure tunnelRef update", validAdmissionExposure("immutable-tunnelref"), func(obj client.Object) {
 			obj.(*cfztv1alpha1.CloudflareExposure).Spec.TunnelRef.Name = "other-tunnel"
 		}, "tunnelRef.name is immutable"},

@@ -9,13 +9,27 @@ const (
 	ConditionReady       = "Ready"
 	ConditionProgressing = "Progressing"
 
+	ConditionPublicationReady    = "PublicationReady"
+	ConditionTunnelReady         = "TunnelReady"
+	ConditionOriginResolved      = "OriginResolved"
+	ConditionOriginReachable     = "OriginReachable"
+	ConditionOriginTLSValid      = "OriginTLSValid"
+	ConditionOriginHealthy       = "OriginHealthy"
+	ConditionDNSReady            = "DNSReady"
+	ConditionServing             = "Serving"
+	ConditionFailoverEligible    = "FailoverEligible"
+	ConditionReadinessGatesReady = "ReadinessGatesReady"
+	ConditionConfigurationMatch  = "ConfigurationMatch"
+
 	ReasonCredentialsMissing            = "CredentialsMissing"
 	ReasonTunnelCreating                = "TunnelCreating"
 	ReasonTunnelNameInvalid             = "TunnelNameInvalid"
 	ReasonForeignTunnel                 = "ForeignTunnel"
 	ReasonTokenFetchFailed              = "TokenFetchFailed"
+	ReasonIngressWritePending           = "IngressWritePending"
 	ReasonWorkloadNotReady              = "WorkloadNotReady"
 	ReasonOriginInvalid                 = "OriginInvalid"
+	ReasonProfileInvalid                = "ProfileInvalid"
 	ReasonHostnameConflict              = "HostnameConflict"
 	ReasonForeignResource               = "ForeignResource"
 	ReasonAccessAppPending              = "AccessAppPending"
@@ -33,13 +47,23 @@ const (
 	ReasonUnsupportedDrift              = "UnsupportedDrift"
 	ReasonReconciled                    = "Reconciled"
 
-	// D26 failover reasons.
+	// Failover reasons.
 	ReasonStandby                        = "Standby"
 	ReasonAwaitingPromotion              = "AwaitingPromotion"
 	ReasonLeaseConflict                  = "LeaseConflict"
+	ReasonFailoverUnavailable            = "FailoverUnavailable"
 	ReasonFailoverRequiresManagedDNS     = "FailoverRequiresManagedDNS"
 	ReasonFailoverRequiresDistinctSiteID = "FailoverRequiresDistinctSiteID"
 	ReasonFailoverGroupConflict          = "FailoverGroupConflict"
+	ReasonConfigurationMatch             = "ConfigurationMatch"
+	ReasonConfigurationMismatch          = "ConfigurationMismatch"
+	ReasonConfigurationPending           = "ConfigurationPending"
+	ReasonConfigurationBootstrapRequired = "ConfigurationBootstrapRequired"
+	ReasonConfigurationUnknown           = "ConfigurationUnknown"
+	ReasonConfigurationUnresolved        = "ConfigurationUnresolved"
+	ReasonReadinessGatesReady            = "ReadinessGatesReady"
+	ReasonReadinessGatesNotReady         = "ReadinessGatesNotReady"
+	ReasonReadinessGatesUnknown          = "ReadinessGatesUnknown"
 
 	EventCreatedTunnel         = "CreatedTunnel"
 	EventRecoveredTunnel       = "RecoveredTunnel"
@@ -57,6 +81,7 @@ const (
 	EventUpdatedAccessPolicy   = "UpdatedAccessPolicy"
 	EventDeletedAccessPolicy   = "DeletedAccessPolicy"
 	EventHostnameConflict      = "HostnameConflict"
+	EventOriginInvalid         = "OriginInvalid"
 	EventTokenRotated          = "TokenRotated"
 	EventBlockedByExposures    = "BlockedByExposures"
 	EventCreatedRoute          = "CreatedRoute"
@@ -65,15 +90,13 @@ const (
 	EventForeignRoute          = "ForeignRoute"
 	EventBlockedByRoutes       = "BlockedByRoutes"
 
-	// D26 failover events.
-	EventPromotedToPrimary  = "PromotedToPrimary"
-	EventDemotedToStandby   = "DemotedToStandby"
-	EventLeaseAcquired      = "LeaseAcquired"
-	EventLeaseRenewed       = "LeaseRenewed"
-	EventLeaseLost          = "LeaseLost"
-	EventLeaseConflict      = "LeaseConflict"
-	EventSplitBrainDetected = "SplitBrainDetected"
-	EventForcePromoted      = "ForcePromoted"
+	// Failover events.
+	EventPromotedToPrimary = "PromotedToPrimary"
+	EventDemotedToStandby  = "DemotedToStandby"
+	EventLeaseAcquired     = "LeaseAcquired"
+	EventLeaseRenewed      = "LeaseRenewed"
+	EventLeaseConflict     = "LeaseConflict"
+	EventForcePromoted     = "ForcePromoted"
 	// EventAwaitingManualPromotion fires when a Manual-policy Standby declines
 	// to auto-promote (expired peer lease, or absent day-1 lease). Warning so
 	// monitoring can alert that a deliberate force-promote is required.
@@ -88,4 +111,13 @@ func setCondition(conditions *[]metav1.Condition, conditionType string, status m
 		Message:            message,
 		ObservedGeneration: observedGeneration,
 	})
+}
+
+func setReadinessConditions(conditions *[]metav1.Condition, generation int64, ready bool, reason, message string) {
+	readyStatus, progressingStatus := metav1.ConditionFalse, metav1.ConditionTrue
+	if ready {
+		readyStatus, progressingStatus = metav1.ConditionTrue, metav1.ConditionFalse
+	}
+	setCondition(conditions, ConditionReady, readyStatus, reason, message, generation)
+	setCondition(conditions, ConditionProgressing, progressingStatus, reason, message, generation)
 }

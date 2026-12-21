@@ -264,71 +264,6 @@ func TestFakeDNSRecordIdempotent(t *testing.T) {
 	}
 }
 
-func TestFakeDNSRecordIDStable(t *testing.T) {
-	ctx := context.Background()
-	fake := cloudflare.NewFake()
-	created, err := fake.DNSRecords().Create(ctx, cloudflare.DNSRecordInput{
-		ZoneID:  testZoneID,
-		Name:    testLeaseRecordName,
-		Type:    testRecordTypeTXT,
-		Content: "v=1 site=primary tunnel=t-1 exp=200 renewed=100",
-	})
-	if err != nil {
-		t.Fatalf("Create returned error: %v", err)
-	}
-	updated, err := fake.DNSRecords().Update(ctx, created.ID, cloudflare.DNSRecordInput{
-		ZoneID:  testZoneID,
-		Name:    testLeaseRecordName,
-		Type:    testRecordTypeTXT,
-		Content: "v=1 site=primary tunnel=t-1 exp=260 renewed=130",
-	})
-	if err != nil {
-		t.Fatalf("Update returned error: %v", err)
-	}
-	if updated.ID != created.ID {
-		t.Fatalf("Update rotated record id: got %q, want stable %q", updated.ID, created.ID)
-	}
-	listed, err := fake.DNSRecords().List(ctx, testZoneID, testLeaseRecordName, testRecordTypeTXT)
-	if err != nil {
-		t.Fatalf("List returned error: %v", err)
-	}
-	if len(listed) != 1 || listed[0].ID != created.ID {
-		t.Fatalf("List = %#v, want single record with id %q", listed, created.ID)
-	}
-}
-
-// TestFakeDNSCreateAllowsDuplicateTXT documents that the fake models real
-// Cloudflare semantics: TXT records are not unique at (zone,name,type), so two
-// Create calls produce two distinct records. The D26 failover controller must
-// therefore detect and resolve duplicate leases itself — the client offers no
-// create-if-absent guarantee.
-func TestFakeDNSCreateAllowsDuplicateTXT(t *testing.T) {
-	ctx := context.Background()
-	fake := cloudflare.NewFake()
-	in := cloudflare.DNSRecordInput{
-		ZoneID:  testZoneID,
-		Name:    testLeaseRecordName,
-		Type:    testRecordTypeTXT,
-		Content: "v=1 site=primary tunnel=t-1 exp=200 renewed=100",
-	}
-	first, err := fake.DNSRecords().Create(ctx, in)
-	if err != nil {
-		t.Fatalf("first Create returned error: %v", err)
-	}
-	in.Content = "v=1 site=standby tunnel=t-2 exp=300 renewed=150"
-	second, err := fake.DNSRecords().Create(ctx, in)
-	if err != nil {
-		t.Fatalf("second Create returned error: %v", err)
-	}
-	if first.ID == second.ID {
-		t.Fatalf("expected distinct record IDs, got %q twice", first.ID)
-	}
-	listed, _ := fake.DNSRecords().List(ctx, testZoneID, testLeaseRecordName, testRecordTypeTXT)
-	if len(listed) != 2 {
-		t.Fatalf("List len = %d, want 2 (duplicate TXT allowed, mirrors real Cloudflare)", len(listed))
-	}
-}
-
 func TestFakeDNSRecordDeleteRequiresZoneID(t *testing.T) {
 	ctx := context.Background()
 	fake := cloudflare.NewFake()
@@ -393,17 +328,45 @@ func TestFakeConfigurationsPutOverwrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create tunnel returned error: %v", err)
 	}
-	if err := fake.Configurations().Update(ctx, tunnel.ID, cloudflare.TunnelConfiguration{Ingress: []cloudflare.IngressRule{{Hostname: "a.example.com", Service: "http://a:80"}}}); err != nil {
+	if err := fake.Configurations().Update(ctx, tunnel.ID, cloudflare.TunnelConfiguration{Ingress: []cloudflare.IngressRule{
+		{Hostname: "a.example.com", Service: "http://a:80"}, {Service: testCatchAllService},
+	}}); err != nil {
 		t.Fatalf("Update returned error: %v", err)
 	}
-	if err := fake.Configurations().Update(ctx, tunnel.ID, cloudflare.TunnelConfiguration{Ingress: []cloudflare.IngressRule{{Service: "http_status:404"}}}); err != nil {
+	if err := fake.Configurations().Update(ctx, tunnel.ID, cloudflare.TunnelConfiguration{Ingress: []cloudflare.IngressRule{{Service: testCatchAllService}}}); err != nil {
 		t.Fatalf("Update returned error: %v", err)
 	}
 	config, err := fake.Configuration(tunnel.ID)
 	if err != nil {
 		t.Fatalf("Get returned error: %v", err)
 	}
-	if len(config.Ingress) != 1 || config.Ingress[0].Service != "http_status:404" {
+	if len(config.Ingress) != 1 || config.Ingress[0].Service != testCatchAllService {
 		t.Fatalf("config = %#v", config)
+	}
+}
+
+func TestFakeConfigurationsCopiesOriginRequest(t *testing.T) {
+	ctx := t.Context()
+	fake := cloudflare.NewFake()
+	tunnel, err := fake.Tunnels().Create(ctx, cloudflare.CreateTunnelInput{Name: testTunnelName, ConfigSrc: testConfigSrcCloudflare})
+	if err != nil {
+		t.Fatalf("Create tunnel: %v", err)
+	}
+	options := &cloudflare.OriginRequest{OriginServerName: "fake-origin.internal", TLSTimeout: 3}
+	config := cloudflare.TunnelConfiguration{Ingress: []cloudflare.IngressRule{
+		{Hostname: "a.example.com", Service: "https://a:443", OriginRequest: options}, {Service: testCatchAllService},
+	}}
+	if err := fake.Configurations().Update(ctx, tunnel.ID, config); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	options.TLSTimeout = 9
+	observed, err := fake.Configuration(tunnel.ID)
+	if err != nil || observed.Ingress[0].OriginRequest.TLSTimeout != 3 {
+		t.Fatalf("Configuration after input mutation = %#v, %v", observed, err)
+	}
+	observed.Ingress[0].OriginRequest.TLSTimeout = 8
+	observed, err = fake.Configuration(tunnel.ID)
+	if err != nil || observed.Ingress[0].OriginRequest.TLSTimeout != 3 {
+		t.Fatalf("Configuration after output mutation = %#v, %v", observed, err)
 	}
 }

@@ -1,10 +1,12 @@
 # Testing
 
-This repo uses three testing layers:
+Run the coordinator tests with Node 24 using `cd coordinator && npm test`. Use `npm ci` and `npm run build` in that directory to check the Worker bundle locally without publishing it. Run the operator tests from the repository root.
+
+The operator uses three testing layers.
 
 - fast unit tests for pure package behavior;
 - controller/envtest tests for Kubernetes reconciliation semantics; and
-- opt-in live smoke tests for the Cloudflare API, Helm chart, image, DNS, tunnel, Access, and cleanup paths.
+- live smoke tests for the Cloudflare API, Helm chart, image, DNS, tunnel, Access, and cleanup paths.
 
 Use `make test` as the default local gate after meaningful changes. It regenerates manifests and deepcopy code, formats, vets, installs envtest assets if needed, and runs the normal Go test set.
 
@@ -12,7 +14,7 @@ Use `make test` as the default local gate after meaningful changes. It regenerat
 make test
 ```
 
-CI runs the same broad gate, plus linting, generated-drift detection, and Helm linting.
+CI also runs linting, generated-drift detection, Helm linting, and the isolated [connector HTTPS transport tests](#https-origin-verification). The connector is a separate Go module with the same toolchain requirement as the operator.
 
 ## Normal Tests
 
@@ -51,13 +53,64 @@ make test-e2e
 
 These tests are mostly deployment smoke coverage. They do not exercise real Cloudflare reconciliation.
 
+## Exposure profiles
+
+Run `make test` for profile admission, effective settings, status and reconciliation coverage. Use the [identity service example](exposure-profiles.md) with a disposable tunnel to exercise the installed chart.
+
+1. Confirm the profile and Exposure report Ready. Check the connector's CA mount and the remote ingress timeouts.
+2. Change a profile timeout. Check the remote ingress again and verify the Exposure spec still omits that field.
+3. Change only the profile check interval. Confirm new probe evidence is required and the remote ingress is unchanged.
+4. Delete the profile. Verify that its rule disappears while the Exposure remains. Restore the profile and wait for fresh checks before testing promotion.
+
+## Gateway API
+
+The normal controller suite runs with and without Gateway API CRDs. It uses small local schemas and writes Gateway controller status to exercise attachment checks, dependency watches and withdrawal. To repeat those scenarios against upstream standard CRDs, use an installed envtest toolchain and run the following from the repository root.
+
+```sh
+gateway_dir="$(go mod download -json sigs.k8s.io/gateway-api@v1.5.1 | jq -r .Dir)"
+CFZT_GATEWAY_API_CRD_DIR="$gateway_dir/config/crd/standard" \
+  go test ./internal/controller -count=1 -ginkgo.focus='Gateway API sources'
+```
+
+For a data plane check, install the target Gateway implementation and use the [TLSRoute example](gateway-api.md) with a real application. Confirm the selected Service, listener port, certificate name and HTTP Host in Cloudflare's remote ingress. Verify an application-specific response through the tunnel. Revoke the Route attachment and confirm withdrawal, then restore it and wait for fresh probes. Neither envtest nor a remote configuration readback exercises packets through the Gateway.
+
+## Application health
+
+Run `make test` for admission, controller status, connector selection, publication isolation and the sidecar lifecycle. To exercise the HTTP engine and the authenticated transport with the Go race detector, run `go test -race -count=1 ./internal/health`. The local transport test uses TCP 2001 and a non-loopback interface. The isolated network tests check certificate, SNI, HTTP Host and HTTP/2 behavior with temporary trust files. No Cloudflare account is required.
+
+For deployment verification, use a dedicated test tunnel with at least two connectors and an origin that can return controlled responses.
+
+1. Enable the [example check](../README.md#application-health-checks). Wait for the DaemonSet rollout. Confirm each connector has the probe and that only cloudflared has the tunnel token.
+2. Confirm the accepted route hash matches the observed hash. Check the connector counts and wait for the success threshold. Repeat on a standby without promoting it.
+3. Return a sustained HTTP 503 from the test endpoint. Confirm `OriginHealthy=False` and `Ready=False` at the failure threshold while `OriginReachable=True` and `PublicationReady=True`. Restore 200 and verify recovery.
+4. Temporarily block manager access to one sidecar. Expect missing evidence and `OriginHealthy=Unknown`. Restore the path and let the success streak rebuild.
+5. Check a sibling route and the managed DNS and Access resources throughout. Health transitions alone should leave the accepted tunnel configuration and traffic assignment unchanged. Remove the check and verify the last sidecar and owned probe Secret are retired.
+
+## HTTPS origin verification
+
+Run `make test` for admission, origin validation, route recovery, rollout gating, uncertain writes and failover sequencing. The Kubernetes tests use envtest with simulated connector pod status.
+
+The isolated connector module runs cloudflared's remote JSON parser and HTTP transport against a local TLS server. It covers SNI, HTTP Host, protocol negotiation, timeout parsing, untrusted issuers, wrong names and CA rotation. It uses the pinned cloudflared source with independently maintained test dependencies. When updating the DaemonSet image, update the revision in `test/connector/go.mod` as well.
+
+```sh
+(cd test/connector && go test -mod=readonly -count=1 -v ./...)
+```
+
+To check the deployed coordinator, use the primary site and independent API credentials from [Required Cloudflare Setup](#required-cloudflare-setup). This opt-in test creates and deletes a disposable remote tunnel. It independently reads the Cloudflare configuration after the initial PUT and a change of CA path. It does not need kind or publish DNS.
+
+```sh
+CF_SMOKE_HTTPS_ORIGIN=1 go test -tags=live ./test/live -run '^TestCloudflareHTTPSOriginConfiguration$' -count=1 -v
+```
+
+For an end-to-end check on a cluster with connector egress, follow the [rotation procedure](https-origins.md#upgrade-and-rotation). Verify a fresh public request after each trust or certificate change and check a second hostname sharing the tunnel throughout the rollout.
+
 ## Live Cloudflare Smoke Tests
 
-The live smoke test entrypoints live in `test/live/cloudflare_smoke_test.go` and `test/live/failover_smoke_test.go`; shared Kubernetes and Cloudflare helpers live in `test/live/harness.go`. The package is behind the `live` build tag. It is intentionally excluded from normal test runs because it talks to a real Cloudflare account, creates real DNS records, creates real Zero Trust resources, installs the chart into kind, and depends on public DNS/Cloudflare propagation.
+The `test/live` package uses the `live` build tag. These tests run against a real Cloudflare account, create DNS and Zero Trust resources, and depend on public DNS and Cloudflare propagation. The lifecycle tests install the chart into kind. See [Live Smoke Workflow](#live-smoke-workflow) for the automatic PR checks and [Local Execution](#local-execution) for running them from a checkout.
 
-There are three tests:
+Alongside the [HTTPS origin check](#https-origin-verification), the suite covers these scenarios.
 
-- `TestCloudflarePreflight`: verifies the supplied Cloudflare credentials can list DNS records, Access policies, Access applications, and tunnels. It does not require a Kubernetes cluster.
+- `TestCloudflarePreflight` checks coordinator authentication, lists Cloudflare DNS records, Access policies, Access applications, tunnels and private routes, and creates and deletes a disposable Access policy. It runs independently of Kubernetes.
 - `TestCloudflareLifecycle`: installs the operator Helm chart into Kubernetes, creates live cfzt resources, verifies public and Access-protected hostnames, checks idempotency after no-op updates and an operator restart, verifies foreign-resource safety, then deletes the resources and waits for Cloudflare cleanup.
 - `TestFailoverLifecycle`: installs the chart, creates a failover Exposure, verifies lease/CNAME behavior through initial promotion, peer takeover, automatic re-promotion, Manual `AwaitingPromotion`, force-promotion, and cleanup.
 
@@ -84,7 +137,9 @@ There are three tests:
 17. Create a standalone wildcard self-hosted Access Exposure `*.access-wc-<run>.<zone>` (root + admin apps), verify the Access application IDs, domain hashes, and policy bindings, and verify the proxied wildcard CNAME. The covered concrete subdomain `foo.access-wc-<run>.<zone>` is **not** probed with an HTTPS Access challenge, for the same deep-wildcard edge-certificate reason.
 18. Delete the Kubernetes resources, wait for finalizers, and verify managed DNS records, Access applications, Access policy, tunnel route, and tunnel are gone.
 
-The wildcard+concrete Access **overlap** case is gated behind `CF_SMOKE_WILDCARD_ACCESS_OVERLAP=1` (skipped by default). When enabled it creates an Access-enabled concrete Exposure, then an Access-enabled wildcard Exposure that covers it on the same tunnel, and asserts the operator fails closed with `Reason=HostnameConflict`. It deliberately asserts only the operator's guard, **never** Cloudflare's wildcard-vs-concrete Access match precedence, which is undocumented.
+The `live smoke` workflow enables `CF_SMOKE_WILDCARD_ACCESS_OVERLAP=1`. Local runs can opt in to this case, which creates an Access-enabled concrete Exposure and then an Access-enabled wildcard Exposure covering it on the same tunnel. It verifies the operator's `HostnameConflict` guard. Cloudflare's wildcard-vs-concrete Access match precedence is undocumented.
+
+With `CF_SMOKE_FEATURES=1`, the lifecycle also publishes a private-CA HTTPS backend using a Gateway listener and an Exposure profile. It verifies a public response from the backend, independent Cloudflare ingress readback, and real connector probes that fail when the CA is replaced and recover when trust is restored. It checks that a profile timeout update changes runtime ingress while the stored Exposure retains its authored settings. Revoking Gateway programming and deleting the profile each withdraw the rule. The fixture supplies Gateway status in kind. Use the [Gateway API data plane procedure](#gateway-api) to verify an installed Gateway controller or Route attachment.
 
 Wildcard self-hosted Access has no Cloudflare plan or feature gate, so the standalone wildcard Access case runs by default. Cloudflare wildcards cover a single subdomain level only (not the apex or parent domains), and wildcarded subdomains cannot receive preemptive Access cookies.
 
@@ -94,22 +149,53 @@ The harness uses a custom HTTP client that resolves through `1.1.1.1`, does not 
 
 ### What Failover Covers
 
-`TestFailoverLifecycle` exercises the D26 failover state machine against real Cloudflare DNS:
+The failover smoke exercises both authenticated sites through the configured Worker. Verify ownership and the public CNAME independently. A successful promotion can precede DNS convergence. Use a dedicated test group and hostname, separate credentials and a disposable account. Neither this test nor its cleanup should manipulate old coordination records.
 
-1. Install the operator Helm chart with a non-default `site.id`.
-2. Create a tunnel and a failover Exposure with managed DNS.
-3. Wait for local promotion to `Primary`, verify the TXT lease names the local site, then wait for the public CNAME to exist and point at the local tunnel.
-4. Simulate peer takeover by writing a peer-held TXT lease and verify the local Exposure demotes to `Standby` without stealing the lease.
-5. Let the peer lease expire under `promotionPolicy: Automatic`, verify the local site re-promotes, and wait for the CNAME to return to the local tunnel.
-6. Switch to `promotionPolicy: Manual`, simulate another expired peer lease, and verify `Ready=False, Reason=AwaitingPromotion` with no lease steal.
-7. Add a new `cfzt.reid.ee/force-promote` token, verify promotion, lease ownership, and CNAME target.
-8. Delete the Kubernetes resources and verify the failover CNAME, TXT lease, and Cloudflare tunnel are absent.
+### Isolated promotion evidence
 
-The smoke waits for the actual public CNAME target after each promotion. `status.failover.role=Primary` proves lease/status state, but the public-serving path is only complete once Cloudflare DNS has the expected CNAME.
+The envtest suite uses a Kubernetes API server, a test condition producer resource and a fake coordinator. The Worker tests use local SQLite. To check the real coordinator protocol, deploy a **disposable Worker** with a fresh group, a dedicated hostname and two force-authorized sites. Use the smoke account, zone, coordinator and peer variables below, pointing the coordinator URL and credentials at that Worker. Choose a group and hostname distinct from the standard failover smoke fixtures.
+
+```sh
+export CF_SMOKE_EVIDENCE=1
+export CF_EVIDENCE_GROUP=isolated-evidence
+export CF_EVIDENCE_HOSTNAME="isolated-evidence.$CF_TEST_ZONE"
+go test -tags=live ./test/live -run '^TestFailoverEvidence$' -count=1 -v
+```
+
+The test creates two tunnels, exercises strict bootstrap and confirmation, checks rejected and successful transfers and verifies the absence of public CNAMEs and Access applications. It releases the group and deletes its tunnels. Delete the disposable Worker afterwards. Release retains protected group history, so use a fresh group for every run. The test needs no live Kubernetes cluster or connector.
+
+### Health-aware election and CNAME transfer
+
+Use the same disposable setup with another **fresh group and empty hostname**. Both site credentials must be authorized for that group and hostname. Enable the optional DNS path only in a dedicated test zone. It creates a proxied record targeting disposable tunnels.
+
+```sh
+export CF_EVIDENCE_GROUP=isolated-health-aware
+export CF_EVIDENCE_HOSTNAME="isolated-health-aware.$CF_TEST_ZONE"
+export CF_SMOKE_HEALTH_AWARE=1
+export CF_SMOKE_HEALTH_DNS=1
+go test -tags=live ./test/live -run '^TestHealthAwareFailover$' -count=1 -v
+```
+
+The test submits health decisions directly to a live Durable Object. It checks rejection of an unhealthy forced candidate, nonrenewal and write protection during drain, a real lease expiry, priority election and cooldown. With DNS enabled it checks the original target during drain, then the same record ID pointing to the elected tunnel. The cleanup path verifies record ownership, removes the test CNAME, releases the group and deletes the temporary tunnels. Verify cleanup before deleting the disposable Worker.
+
+The controller suite separately exercises Kubernetes resources against a fake coordinator. Before unattended DR, repeat the scenarios with two independent operators, live connectors and an endpoint that identifies its serving site.
+
+### Planned switchover
+
+Use a fresh disposable two-site coordinator, group and empty hostname as above. Grant the source `"switchover": true` in addition to its bootstrap permission. This test always creates a real proxied CNAME and two disposable tunnels with no connected origins.
+
+```sh
+export CF_EVIDENCE_GROUP=isolated-switchover
+export CF_EVIDENCE_HOSTNAME="isolated-switchover.$CF_TEST_ZONE"
+export CF_SMOKE_SWITCHOVER=1
+go test -tags=live ./test/live -run '^TestSwitchover$' -count=1 -v
+```
+
+The live test requires a failed source endpoint check, replay of the recorded failure, an unchanged owner and CNAME, and cleanup. For a successful public transfer, follow the [two-site drill](switchover.md) with connected origins. Verify the target's identity, check Access with authorized and unauthorized callers, repeat in reverse and retain the request statuses. Also test an incorrect destination header after handoff and expect uncertainty at the deadline without reversal.
 
 ### Required Cloudflare Setup
 
-Copy `.env.live.example` to `.env.live` for local runs:
+Local runs use an existing coordinator with authorized test sites. Automatic PR runs provision their own coordinator from the checkout. Copy `.env.live.example` to `.env.live` to run locally.
 
 ```sh
 cp .env.live.example .env.live
@@ -121,6 +207,18 @@ Fill in these required values:
 export CF_ACCOUNT_ID="..."
 export CF_API_TOKEN="..."
 export CF_TEST_ZONE="example.com"
+export CF_COORDINATOR_URL="https://coordinator.example.com"
+export CF_COORDINATOR_TOKEN="..."
+export CF_COORDINATOR_SITE_ID="smoke-primary"
+```
+
+For the failover test, configure a peer and reserve a stable test group and hostname for this pair. Authorize both sites for the test suffix and group, including force promotion. Avoid overlapping runs.
+
+```sh
+export CF_COORDINATOR_PEER_TOKEN="..."
+export CF_COORDINATOR_PEER_SITE_ID="smoke-peer"
+export CF_SMOKE_FAILOVER_GROUP="cfzt-test-dr"
+export CF_SMOKE_FAILOVER_HOSTNAME="cfzt-test-dr.example.com"
 ```
 
 Set `CF_ZONE_ID` when the token can manage DNS records but cannot list zones:
@@ -129,7 +227,7 @@ Set `CF_ZONE_ID` when the token can manage DNS records but cannot list zones:
 export CF_ZONE_ID="..."
 ```
 
-The token must be able to perform the operations tested by the harness: list/create/delete Cloudflare tunnels, read tunnel tokens, list/create/update/delete Access policies and self-hosted Access applications, list/create/delete DNS CNAME records in the test zone, list/create/update/delete DNS TXT records for failover leases, and list/create/delete tunnel private network routes. If `CF_ZONE_ID` is not set, it must also be able to list/resolve zones.
+The operator receives only its coordinator credential. The independent live harness uses `CF_API_TOKEN` for inspection and controlled test fixtures. Grant the Worker management permissions for test tunnels, routes, Access apps and reusable policies, zone discovery and proxied CNAMEs. Enable policy administration for the test controller. Configure two site identities as described in the [coordinator guide](../coordinator/README.md).
 
 Use a disposable test zone or a delegated subdomain. The harness creates hostnames like:
 
@@ -137,11 +235,10 @@ Use a disposable test zone or a delegated subdomain. The harness creates hostnam
 public-<run-id>-<attempt>.<CF_TEST_ZONE>
 access-<run-id>-<attempt>.<CF_TEST_ZONE>
 conflict-<run-id>-<attempt>.<CF_TEST_ZONE>
-failover-<run-id>-<attempt>.<CF_TEST_ZONE>
+<CF_SMOKE_FAILOVER_HOSTNAME>
 *.wildcard-<run-id>-<attempt>.<CF_TEST_ZONE>
 *.access-wc-<run-id>-<attempt>.<CF_TEST_ZONE>
 *.overlap-wc-<run-id>-<attempt>.<CF_TEST_ZONE>   # only when CF_SMOKE_WILDCARD_ACCESS_OVERLAP=1
-_cfzt-lease.<hash8(group)>.<CF_TEST_ZONE>
 ```
 
 The wildcard cases require the test zone to permit wildcard DNS records and wildcard self-hosted Access applications (both available on all Cloudflare plans). Enable the env-gated wildcard+concrete Access overlap case with:
@@ -175,7 +272,7 @@ Run the full lifecycle smoke:
 bash hack/live-cloudflare-local.sh lifecycle
 ```
 
-Run the DR failover smoke after failover, DNS lease, or promotion-policy changes:
+Run the DR failover smoke after failover, coordinator, or promotion-policy changes:
 
 ```sh
 bash hack/live-cloudflare-local.sh failover
@@ -234,6 +331,29 @@ go test -tags=live ./test/live -run '^TestFailoverLifecycle$' -count=1 -timeout=
 
 For direct lifecycle runs, the current kubeconfig must point at the target cluster, `helm` must be installed, and the chart/image settings must be valid for that cluster. With the default local values, the image must already be loaded into kind because the chart is installed with `image.pullPolicy=Never`.
 
+To run the feature fixture locally, install the [Gateway API v1.5.1 standard CRDs](https://github.com/kubernetes-sigs/gateway-api/releases/tag/v1.5.1) on the test cluster before invoking the lifecycle with `CF_SMOKE_FEATURES=1`. Allow up to 20 minutes for the lifecycle and cleanup.
+
+### Live Smoke Workflow
+
+The `live smoke` workflow starts automatically on pull requests from branches in the same repository when the author is an owner, member, or collaborator. Fork and Dependabot PRs skip the live job. You can also dispatch the workflow manually on a branch or tag in this repository. The workflow uses the `pull_request` event and a read-only GitHub token. It shares a concurrency group with the release live gate so the jobs can use the same test account without racing for private routes.
+
+Configure these repository secrets and variables for a disposable Cloudflare account with an enabled `workers.dev` subdomain.
+
+| Setting | Use |
+| --- | --- |
+| Secret `CF_ACCOUNT_ID` or `CLOUDFLARE_ACCOUNT_ID` | Test account ID. |
+| Secret `CF_API_TOKEN` | Cloudflare management token for the Worker and live harness. Grant permissions for test tunnels, private routes, Access applications and reusable policies, plus Zone Read and DNS Edit for the test zone. |
+| Secret `CLOUDFLARE_API_TOKEN` | Worker deployment and deletion token with Workers Scripts Edit for the test account. It must be able to read Worker settings and the account's `workers.dev` subdomain. When omitted, `CF_API_TOKEN` also needs these permissions. |
+| Secret or variable `CF_TEST_ZONE` | Lowercase Cloudflare zone name used for all live hostnames. Enable an edge certificate for the generated public smoke names. |
+| Secret or variable `CF_ZONE_ID` | Optional zone ID for direct API calls from the Go tests. The Worker still needs Zone Read. |
+| Variables `CF_SMOKE_ROUTE_CIDR` and `CF_SMOKE_ROUTE_CONFLICT_CIDR` | Unused test networks. Defaults are `100.90.207.0/24` and `100.90.208.0/24`. |
+
+The workflow builds and loads the operator image into a fresh kind cluster and installs the Gateway API v1.5.1 standard CRDs before the operator starts. It installs the locked coordinator dependencies with Node 24 and deploys the Worker from the same checkout. The Worker gets two freshly generated site credentials and four separate failover group and hostname pairs for the attempt.
+
+The workflow runs `TestCloudflarePreflight`, `TestCloudflareLifecycle` with the wildcard Access overlap and feature cases enabled, and `TestFailoverLifecycle`. It also runs `TestCloudflareHTTPSOriginConfiguration` for remote HTTPS configuration readback, `TestFailoverEvidence` for strict registration and transfer, `TestHealthAwareFailover` with real proxied CNAME transfer, and `TestSwitchover` for a rejected source endpoint check. The isolated coordinator cases submit protocol operations directly. A successful planned transfer of public traffic still requires the [two-site switchover drill](switchover.md).
+
+Go test cleanup runs before the workflow deletes the per-attempt Worker. The deletion step also runs after a setup or test failure. A runner loss may leave Cloudflare resources behind. Inspect resources with the failed run ID and attempt in their names, including any `cfzt-ci-<run-id>-<attempt>-<suffix>` Worker.
+
 ### Release Workflow
 
 `.github/workflows/release.yaml` is manually triggered with a version input such as `0.2.3`. It does not publish from tag pushes. The workflow validates the requested version, then runs all release gates before creating the git tag, pushing GHCR artifacts, or creating the GitHub Release:
@@ -242,14 +362,21 @@ For direct lifecycle runs, the current kubeconfig must point at the target clust
 - Package the candidate Helm chart with the requested version.
 - Build a local candidate image and install the packaged candidate chart into kind.
 - Run `TestCloudflarePreflight`.
-- Create a fresh kind cluster, load the local candidate image, and run `TestCloudflareLifecycle` against the packaged candidate chart and real Cloudflare.
+- Create a fresh kind cluster, load the local candidate image, and run `TestCloudflareLifecycle` and `TestFailoverLifecycle` against the packaged candidate chart and real Cloudflare.
 - Only after those gates pass, create the `v<version>` git tag, build the final multi-arch image on native `linux/amd64` and `linux/arm64` GitHub runners, merge the pushed digests into the release image tags, push the Helm chart, verify both published artifacts, and create the GitHub Release.
 
-The release workflow and the ad-hoc `.github/workflows/live-smoke.yaml` workflow read Cloudflare values from repository secrets and variables:
+The release workflow reads the account and existing coordinator configuration from these repository secrets and variables.
 
 ```text
 secrets.CF_ACCOUNT_ID
 secrets.CF_API_TOKEN
+secrets.CF_COORDINATOR_TOKEN
+secrets.CF_COORDINATOR_PEER_TOKEN
+vars.CF_COORDINATOR_PEER_SITE_ID
+vars.CF_SMOKE_FAILOVER_GROUP
+vars.CF_SMOKE_FAILOVER_HOSTNAME
+vars.CF_COORDINATOR_URL
+vars.CF_COORDINATOR_SITE_ID
 secrets.CF_TEST_ZONE or vars.CF_TEST_ZONE
 secrets.CF_ZONE_ID or vars.CF_ZONE_ID
 vars.CF_SMOKE_ROUTE_CIDR
@@ -265,8 +392,6 @@ CHART_REF=./dist/cfzt-operator-<version>.tgz
 IMAGE_REPOSITORY=cfzt-operator
 IMAGE_TAG=release-candidate
 ```
-
-Use the separate `live smoke` workflow when you want to exercise the main live lifecycle harness without creating a release. It builds and loads a local image, installs `charts/cfzt-operator`, and never pushes tags, packages, images, or GitHub Releases. The failover smoke is currently run with the local helper or direct `go test` command above.
 
 ### Development Snapshots
 
@@ -315,6 +440,8 @@ spec:
   values:
     image:
       tag: 0.0.0-dev.sha-<short-sha>
+    coordinator:
+      url: https://coordinator.example.com
     site:
       id: <cluster-site-id>
 ```
@@ -323,7 +450,7 @@ The snapshot channel has the same CRD caveats as normal releases: breaking `v1al
 
 ### Cleanup and Failure Notes
 
-The lifecycle and failover tests register cleanup with `t.Cleanup`, so it runs after test failure as long as the process is still alive. Cleanup deletes the cfzt Kubernetes resources first so their finalizers can remove owned Cloudflare resources, then it removes intentionally created foreign or peer resources directly. The failover cleanup also checks that the public CNAME, TXT lease, and Cloudflare tunnel are absent.
+The lifecycle and failover tests register cleanup with `t.Cleanup`, so it runs after test failure as long as the process is still alive. Cleanup deletes the cfzt Kubernetes resources first so their finalizers can remove owned Cloudflare resources, then it removes intentionally created foreign or peer resources directly. The failover cleanup also checks that the public CNAME and Cloudflare tunnel are absent and ownership is released.
 
 If a run is interrupted hard, inspect both Kubernetes and Cloudflare for leftover resources whose names include the run suffix. Local runs default the suffix from `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`, or a `local-<unix timestamp>` fallback. GitHub Actions runs use the real run ID and attempt.
 

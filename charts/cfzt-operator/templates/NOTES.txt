@@ -2,26 +2,25 @@ cfzt-operator installed in namespace {{ include "cfzt-operator.namespace" . }}.
 
 Next steps:
 
-  1. Create the Cloudflare API token Secret in the operator namespace:
+  1. Create a coordinator credential Secret in the namespace specified by
+     spec.cloudflared.namespace (default cfzt-system) on the CloudflareTunnel:
 
-       kubectl -n {{ include "cfzt-operator.namespace" . }} create secret generic cloudflare-credentials \
+       kubectl -n cfzt-system create secret generic cloudflare-credentials \
          --from-literal=accountId='<your-cloudflare-account-id>' \
-         --from-literal=apiToken='<your-cloudflare-api-token>'
+         --from-literal=coordinatorToken='<your-coordinator-site-token>'
 
-     Token scopes (per spec ## Credentials):
-       - Account / Cloudflare Tunnel: Edit
-       - Account / Access: Apps and Policies: Edit
-       - Zone / DNS: Edit (only when dns.manage: true)
+     The token must be registered for site.id={{ .Values.site.id | quote }} in
+     the coordinator. Set the Cloudflare API token in the Worker deployment.
 
-  2. Apply a CloudflareTunnel CR. See spec ## Primary user experience for examples.
+  2. Apply a CloudflareTunnel with spec.credentialsSecretRef.name set to the
+     Secret name.
 
   3. Apply a CloudflareExposure CR per workload to publish.
 
 DR failover (optional):
 
-  This install uses site.id={{ .Values.site.id | quote }}. For active-passive
-  failover across clusters, set a DISTINCT site.id per cluster
-  (--set site.id=<unique>) and give each Exposure a matching
+  For active-passive failover across clusters, register a distinct site.id per
+  cluster with the same coordinator and give each Exposure a matching
   spec.failover.group. See the README "Disaster Recovery" section.
 
 CRD upgrade caveat (D23):
@@ -29,14 +28,11 @@ CRD upgrade caveat (D23):
   CRDs ship in `charts/cfzt-operator/crds/` per Helm 3 native install-only
   behaviour. `helm upgrade` does NOT modify installed CRDs.
 
-  - ArgoCD users rendering the chart and applying via Application sync: CRDs
-    are not upgraded on chart bump. Matches D15 delete-and-recreate policy.
-  - Flux users: set `install.crds: Create` and `upgrade.crds: CreateReplace`
-    with care; again matches D15.
-
-  For breaking CRD changes (D15: v1alpha1 permits them without conversion
-  webhook): export CloudflareTunnel, CloudflareExposure, and
-  CloudflareAccessPolicy manifests, uninstall, install new version, reapply.
+  When migrating from DNS leases, preserve existing CRs, UIDs and status.
+  Stop every legacy operator first. Leave the connectors running. Apply
+  the new CRDs explicitly and configure exact ownership imports before
+  starting this release. Follow "Migration from the DNS lease release"
+  in the README, including for GitOps deployments.
 
 Verify:
 

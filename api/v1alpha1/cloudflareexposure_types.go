@@ -16,7 +16,12 @@ limitations under the License.
 
 package v1alpha1
 
-import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+import (
+	"cmp"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
 
 // TunnelRef identifies the CloudflareTunnel that publishes this exposure.
 type TunnelRef struct {
@@ -25,37 +30,126 @@ type TunnelRef struct {
 	Name string `json:"name"`
 }
 
-// SourceRef identifies a same-namespace source object used for defaulting.
+// SourceRef identifies a same-namespace source object used for origin resolution.
 //
-// +kubebuilder:validation:XValidation:rule="(self.kind == 'Service' && has(self.apiVersion) && self.apiVersion == 'v1') || (self.kind == 'HTTPRoute' && has(self.apiVersion) && self.apiVersion == 'gateway.networking.k8s.io/v1')",message="sourceRef.apiVersion must be v1 for Service and gateway.networking.k8s.io/v1 for HTTPRoute"
+// +kubebuilder:validation:XValidation:rule="has(self.apiVersion) && (self.kind == 'Service' ? self.apiVersion == 'v1' : self.apiVersion == 'gateway.networking.k8s.io/v1')",message="sourceRef.apiVersion must be v1 for Service and gateway.networking.k8s.io/v1 for Gateway, HTTPRoute, and TLSRoute"
 type SourceRef struct {
 	// +kubebuilder:validation:Optional
 	ApiVersion string `json:"apiVersion,omitempty"`
 
 	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:Enum=Service;HTTPRoute
+	// +kubebuilder:validation:Enum=Service;Gateway;HTTPRoute;TLSRoute
 	// +kubebuilder:validation:MinLength=1
 	Kind string `json:"kind"`
 
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
+
+	// SectionName selects a Gateway listener when using a routing mode.
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	// +optional
+	SectionName string `json:"sectionName,omitempty"`
 }
+
+const (
+	// RoutingModeGateway sends requests through the selected Gateway listener.
+	RoutingModeGateway = "Gateway"
+	// RoutingModeBackend sends requests directly to a route backend.
+	RoutingModeBackend = "Backend"
+)
 
 // OriginSpec describes the origin cloudflared should proxy to.
 type OriginSpec struct {
+	// RoutingMode selects how to resolve a Gateway API origin.
+	// +kubebuilder:validation:Enum=Gateway;Backend
+	// +optional
+	RoutingMode string `json:"routingMode,omitempty"`
+
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:Enum=http;https
 	Protocol string `json:"protocol,omitempty"`
 
+	// Host is a DNS hostname or bare IP address. Use no brackets around IPv6.
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=254
+	// +kubebuilder:validation:Pattern=`^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*)$`
 	Host string `json:"host,omitempty"`
 
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
 	Port int32 `json:"port,omitempty"`
+
+	// +optional
+	TLS *OriginTLS `json:"tls,omitempty"`
+
+	// +optional
+	HTTP *OriginHTTP `json:"http,omitempty"`
+
+	// +optional
+	Timeouts *OriginTimeouts `json:"timeouts,omitempty"`
+}
+
+// OriginTLS configures TLS for an HTTPS origin.
+type OriginTLS struct {
+	// ServerName is the DNS name to send as SNI and verify on the certificate.
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*$`
+	// +optional
+	ServerName string `json:"serverName,omitempty"`
+
+	// Verify controls certificate and hostname verification. Defaults to true.
+	// +optional
+	Verify *bool `json:"verify,omitempty"`
+
+	// CABundleRef identifies the CA bundle used to verify the HTTPS origin.
+	// +optional
+	CABundleRef *CABundleRef `json:"caBundleRef,omitempty"`
+}
+
+// CABundleRef identifies a PEM CA bundle in a ConfigMap in the exposure's namespace.
+type CABundleRef struct {
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	Name string `json:"name"`
+
+	// Key is the ConfigMap key containing the bundle. Defaults to ca.crt.
+	// +kubebuilder:default=ca.crt
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	// +optional
+	Key string `json:"key,omitempty"`
+}
+
+// OriginHTTP configures HTTP requests sent to the origin.
+type OriginHTTP struct {
+	// HostHeader overrides the HTTP Host header, with an optional port.
+	// +kubebuilder:validation:MaxLength=260
+	// +kubebuilder:validation:Pattern=`^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|\[[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*\])(:[0-9]{1,5})?$`
+	// +optional
+	HostHeader string `json:"hostHeader,omitempty"`
+
+	// HTTP2 enables HTTP/2 for an HTTPS origin.
+	// +optional
+	HTTP2 bool `json:"http2,omitempty"`
+}
+
+// OriginTimeouts configures connection and TLS handshake limits. A supplied
+// timeout must be a whole number of seconds from 1 to 3600.
+type OriginTimeouts struct {
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	Connect *metav1.Duration `json:"connect,omitempty"`
+
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	TLSHandshake *metav1.Duration `json:"tlsHandshake,omitempty"`
 }
 
 // AccessPolicyRef points at an existing Cloudflare Access policy.
@@ -132,7 +226,7 @@ type AccessSpec struct {
 	Applications []AccessApplicationTarget `json:"applications,omitempty"`
 }
 
-// PromotionPolicy controls how a Standby is allowed to become Primary (D26).
+// PromotionPolicy controls how a Standby is allowed to become Primary.
 type PromotionPolicy string
 
 const (
@@ -149,56 +243,227 @@ const (
 	// promotion, scale-up) and be a deliberate act, not a reaction to a
 	// missed lease renewal.
 	PromotionManual PromotionPolicy = "Manual"
+	// PromotionHealthAware requires sustained connector-side health evidence
+	// and matching configuration before a Standby can acquire the lease.
+	PromotionHealthAware PromotionPolicy = "HealthAware"
 )
 
-// FailoverSpec opts a CloudflareExposure into D26 active-passive multi-cluster
-// DR. Two Exposures applied to two clusters with matching spec.failover.group
-// and distinct --site-id cooperate over one hostname via a Cloudflare DNS TXT
-// lease record; exactly one cluster is Primary and writes the shared CNAME +
-// Access app, the other warms its tunnel and waits.
+const (
+	// ConfigurationObserve reports the cross-site configuration comparison.
+	ConfigurationObserve = "Observe"
+	// ConfigurationRequireMatch enforces matching configuration on promotion.
+	ConfigurationRequireMatch = "RequireMatch"
+	// FailbackManual keeps the current primary when a preferred site recovers.
+	FailbackManual = "Manual"
+)
+
+// FailoverSpec opts an Exposure into active-passive failover. Exposures with
+// matching spec.failover.group and distinct site IDs share a hostname. The
+// coordinator grants the primary site a lease to manage the shared CNAME and
+// Access applications.
+//
+// +kubebuilder:validation:XValidation:rule="(has(self.promotionPolicy) && self.promotionPolicy == 'HealthAware') || (!has(self.priority) && !has(self.failback) && !has(self.cooldown) && !has(self.maintenance))",message="priority, failback, cooldown, and maintenance require promotionPolicy: HealthAware"
 type FailoverSpec struct {
 	// Group is the cross-cluster identity for this logical exposure. It is
-	// explicitly user-supplied (not derived from hostname) so renaming a
-	// hostname does not silently break the failover relationship. RFC 1123
-	// label, min 3 / max 63 chars.
+	// an immutable RFC 1123 label of 3 to 63 characters.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=3
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Group string `json:"group"`
 
-	// LeaseSeconds is the TTL of the DNS TXT lease record. The Primary
-	// renews at leaseSeconds/2. Default 60s; min 30s (Cloudflare DNS TTL
-	// floor + safe renewer headroom); max 600s (caps split-brain window).
+	// LeaseSeconds is the coordinator lease duration. The primary renews
+	// after half the interval. Defaults to 60 seconds, with a range of 30 to 600.
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:default=60
 	// +kubebuilder:validation:Minimum=30
 	// +kubebuilder:validation:Maximum=600
 	LeaseSeconds int32 `json:"leaseSeconds,omitempty"`
 
-	// PromotionPolicy controls how this site becomes Primary. Automatic
-	// (default) auto-acquires the lease on TTL expiry — the liveness-driven
-	// D26 behaviour. Manual never auto-acquires (on expiry or on an absent
-	// day-1 lease); the only promotion trigger, including the first election,
-	// is the cfzt.reid.ee/force-promote token. Use Manual for stateful
-	// services whose failover must follow out-of-band recovery and be
-	// deliberate.
+	// PromotionPolicy controls how this site becomes primary. Automatic
+	// (the default) acquires a lease when one is absent or expired. Manual
+	// requires a fresh cfzt.reid.ee/force-promote annotation token for every
+	// promotion, including the initial election. HealthAware uses sustained
+	// health evidence to decide when to acquire or stop renewing a lease.
 	// +kubebuilder:validation:Optional
-	// +kubebuilder:validation:Enum=Automatic;Manual
+	// +kubebuilder:validation:Enum=Automatic;Manual;HealthAware
 	// +kubebuilder:default=Automatic
 	PromotionPolicy PromotionPolicy `json:"promotionPolicy,omitempty"`
+
+	// ConfigurationPolicy controls whether promotion requires matching the
+	// cross-site configuration recorded by the coordinator. HealthAware
+	// always requires a match.
+	// +kubebuilder:default=Observe
+	// +kubebuilder:validation:Enum=Observe;RequireMatch
+	// +optional
+	ConfigurationPolicy string `json:"configurationPolicy,omitempty"`
+
+	// ReadinessGates require current evidence from administrator-allowlisted
+	// Kubernetes objects in the exposure's namespace before acquiring the lease.
+	// +kubebuilder:validation:MaxItems=8
+	// +listType=atomic
+	// +optional
+	ReadinessGates []ReadinessGate `json:"readinessGates,omitempty"`
+
+	// Priority prefers sites with higher values in HealthAware elections.
+	// An omitted priority is zero.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000
+	// +optional
+	Priority int32 `json:"priority,omitempty"`
+
+	// Health configures sustained health windows. For Automatic and Manual,
+	// it enables local health promotion observations.
+	// +optional
+	Health *FailoverHealthSpec `json:"health,omitempty"`
+
+	// Failback configures HealthAware recovery after a site loses the lease.
+	// +optional
+	Failback *FailbackSpec `json:"failback,omitempty"`
+
+	// Cooldown is how long a site waits before it can acquire again after
+	// draining. Defaults to 10 minutes when omitted.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="[duration(self)].all(d, d >= duration('1s') && d <= duration('24h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="cooldown must be a whole number of seconds between 1 and 86400"
+	// +optional
+	Cooldown metav1.Duration `json:"cooldown,omitzero"`
+
+	// Maintenance excludes this site from HealthAware elections.
+	// +optional
+	Maintenance bool `json:"maintenance,omitempty"`
+}
+
+// FailoverHealthSpec configures the hold after the probe thresholds are reached.
+type FailoverHealthSpec struct {
+	// HealthyFor is how long the origin must remain healthy before promotion.
+	// +kubebuilder:default="30s"
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="[duration(self)].all(d, d >= duration('1s') && d <= duration('24h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="healthyFor must be a whole number of seconds between 1 and 86400"
+	// +optional
+	HealthyFor metav1.Duration `json:"healthyFor,omitzero"`
+
+	// UnhealthyFor is how long the origin must remain unhealthy before the primary stops renewing.
+	// +kubebuilder:default="60s"
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="[duration(self)].all(d, d >= duration('1s') && d <= duration('24h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="unhealthyFor must be a whole number of seconds between 1 and 86400"
+	// +optional
+	UnhealthyFor metav1.Duration `json:"unhealthyFor,omitzero"`
+}
+
+// FailbackSpec configures recovery of a previously active site.
+type FailbackSpec struct {
+	// Policy controls failback. Manual leaves a healthy incumbent in place.
+	// +kubebuilder:default=Manual
+	// +kubebuilder:validation:Enum=Manual
+	// +optional
+	Policy string `json:"policy,omitempty"`
+}
+
+// EffectiveConfigurationPolicy returns the comparison policy used for promotion.
+func (s FailoverSpec) EffectiveConfigurationPolicy() string {
+	if s.PromotionPolicy == PromotionHealthAware {
+		return ConfigurationRequireMatch
+	}
+	return cmp.Or(s.ConfigurationPolicy, ConfigurationObserve)
+}
+
+// EffectiveHealthyFor returns the configured healthy hold or its default.
+func (s FailoverSpec) EffectiveHealthyFor() time.Duration {
+	const defaultHealthyFor = 30 * time.Second
+	if s.Health == nil {
+		return defaultHealthyFor
+	}
+	return cmp.Or(s.Health.HealthyFor.Duration, defaultHealthyFor)
+}
+
+// EffectiveUnhealthyFor returns the configured unhealthy hold or its default.
+func (s FailoverSpec) EffectiveUnhealthyFor() time.Duration {
+	const defaultUnhealthyFor = time.Minute
+	if s.Health == nil {
+		return defaultUnhealthyFor
+	}
+	return cmp.Or(s.Health.UnhealthyFor.Duration, defaultUnhealthyFor)
+}
+
+// EffectiveCooldown returns the configured failback cooldown or its default.
+func (s FailoverSpec) EffectiveCooldown() time.Duration {
+	return cmp.Or(s.Cooldown.Duration, 10*time.Minute)
+}
+
+// ReadinessGate names one condition on a same-namespace Kubernetes object.
+type ReadinessGate struct {
+	// APIVersion is the non-core API group and version of the referenced object.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=317
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/[a-z]([-a-z0-9]{0,61}[a-z0-9])?$`
+	// +kubebuilder:validation:XValidation:rule="self.indexOf('/') <= 253",message="apiVersion group must be at most 253 characters"
+	APIVersion string `json:"apiVersion"`
+
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[A-Z][A-Za-z0-9]*$`
+	Kind string `json:"kind"`
+
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$`
+	Name string `json:"name"`
+
+	// Condition is the exact type to match in status.conditions.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=316
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$`
+	// +kubebuilder:validation:XValidation:rule="self.indexOf('/') <= 253",message="condition prefix must be at most 253 characters"
+	Condition string `json:"condition"`
+
+	// Status is the required condition status. Defaults to True.
+	// +kubebuilder:default="True"
+	// +kubebuilder:validation:Enum=True;False
+	// +optional
+	Status string `json:"status,omitempty"`
+
+	// MaxAge bounds the age of the condition's probe or heartbeat timestamp.
+	// +kubebuilder:default="5m"
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="[duration(self)].all(d, d >= duration('1s') && d <= duration('24h'))",message="maxAge must be a duration between 1s and 24h"
+	// +optional
+	MaxAge metav1.Duration `json:"maxAge,omitzero"`
+
+	// MaxDataAge, when set, also bounds the age of the condition's last
+	// verified synchronization timestamp. The maximum is 720h (30 days).
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="[duration(self)].all(d, d >= duration('1s') && d <= duration('720h'))",message="maxDataAge must be a duration between 1s and 720h"
+	// +optional
+	MaxDataAge *metav1.Duration `json:"maxDataAge,omitempty"`
+}
+
+// EffectiveMaxAge returns the configured assessment age limit or its default.
+func (g ReadinessGate) EffectiveMaxAge() time.Duration {
+	return cmp.Or(g.MaxAge.Duration, 5*time.Minute)
 }
 
 // CloudflareExposureSpec defines the desired state of CloudflareExposure.
 //
-// +kubebuilder:validation:XValidation:rule="(has(self.sourceRef) && self.sourceRef.kind == 'Service') || (has(self.origin) && has(self.origin.protocol) && has(self.origin.host) && has(self.origin.port))",message="origin protocol, host, and port are required unless sourceRef.kind is Service"
-// +kubebuilder:validation:XValidation:rule="has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind == 'HTTPRoute' && (!has(self.access) || !self.access.enabled))",message="hostname is required unless sourceRef.kind is HTTPRoute and access is disabled"
+// +kubebuilder:validation:XValidation:rule="(has(self.sourceRef) && self.sourceRef.kind == 'Service') || (has(self.origin) && (has(self.origin.routingMode) || (has(self.origin.protocol) && has(self.origin.host) && has(self.origin.port))))",message="origin protocol, host, and port are required unless sourceRef.kind is Service or origin.routingMode is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.origin) || !has(self.origin.routingMode) || (has(self.sourceRef) && self.sourceRef.kind in ['Gateway', 'HTTPRoute', 'TLSRoute'])",message="origin.routingMode requires a Gateway, HTTPRoute, or TLSRoute sourceRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.sourceRef) || (!(self.sourceRef.kind in ['Gateway', 'TLSRoute']) && !has(self.sourceRef.sectionName)) || (has(self.origin) && has(self.origin.routingMode))",message="Gateway and TLSRoute sources and sourceRef.sectionName require origin.routingMode"
+// +kubebuilder:validation:XValidation:rule="!has(self.origin) || !has(self.origin.routingMode) || self.origin.routingMode != 'Backend' || (has(self.sourceRef) && self.sourceRef.kind in ['HTTPRoute', 'TLSRoute'])",message="origin.routingMode Backend requires an HTTPRoute or TLSRoute sourceRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.sourceRef) || self.sourceRef.kind != 'TLSRoute' || (has(self.origin) && has(self.origin.protocol) && self.origin.protocol == 'https')",message="TLSRoute sources require origin.protocol https"
+// +kubebuilder:validation:XValidation:rule="has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind in ['Gateway', 'HTTPRoute', 'TLSRoute'] && (!has(self.access) || !self.access.enabled))",message="hostname is required unless sourceRef references a Gateway API resource and access is disabled"
+// +kubebuilder:validation:XValidation:rule="!has(self.origin) || !has(self.origin.routingMode) || !has(self.hostname) || !self.hostname.startsWith('*.')",message="origin.routingMode requires a concrete hostname"
 // +kubebuilder:validation:XValidation:rule="!has(self.access) || !self.access.enabled || (has(self.hostname) && size(self.hostname) > 0 && has(self.access.applications) && size(self.access.applications) > 0)",message="access.enabled=true requires spec.hostname and access.applications[]"
 // +kubebuilder:validation:XValidation:rule="!has(self.access) || !has(self.access.policyRef)",message="access.policyRef was removed in v1alpha1; use access.applications[]"
 // +kubebuilder:validation:XValidation:rule="!has(self.access) || !self.access.enabled || self.access.applications.all(app, app.domains.all(domain, domain == self.hostname || domain.startsWith(self.hostname + '/')))",message="access.applications[].domains must equal spec.hostname or start with spec.hostname + \"/\""
-// +kubebuilder:validation:XValidation:rule="has(oldSelf.hostname) ? (has(self.hostname) && self.hostname == oldSelf.hostname) : (!has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind == 'HTTPRoute'))",message="hostname is immutable except when initially derived from an HTTPRoute sourceRef"
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.hostname) ? (has(self.hostname) && self.hostname == oldSelf.hostname) : (!has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind in ['Gateway', 'HTTPRoute', 'TLSRoute']))",message="hostname is immutable except when initially derived from a Gateway API sourceRef"
 // +kubebuilder:validation:XValidation:rule="self.tunnelRef.name == oldSelf.tunnelRef.name",message="tunnelRef.name is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.sourceRef) == has(oldSelf.sourceRef) && (!has(self.sourceRef) || self.sourceRef == oldSelf.sourceRef)",message="sourceRef is immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.failover) == has(oldSelf.failover) && (!has(self.failover) || self.failover.group == oldSelf.failover.group)",message="failover membership is immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.healthCheck) || has(self.profileRef) || !has(self.failover) || (!has(self.failover.health) && (!has(self.failover.promotionPolicy) || self.failover.promotionPolicy != 'HealthAware'))",message="HealthAware and failover.health require spec.healthCheck or spec.profileRef"
 type CloudflareExposureSpec struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxLength=120
@@ -222,15 +487,33 @@ type CloudflareExposureSpec struct {
 	// +kubebuilder:validation:Optional
 	SourceRef *SourceRef `json:"sourceRef,omitempty"`
 
+	// ProfileRef names a CloudflareExposureProfile in this namespace.
+	// +optional
+	ProfileRef *ExposureProfileRef `json:"profileRef,omitempty"`
+
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:XValidation:rule="!has(self.routingMode) || has(self.protocol)",message="origin.protocol is required with origin.routingMode"
+	// +kubebuilder:validation:XValidation:rule="!has(self.routingMode) || self.routingMode != 'Backend' || has(self.host) == has(self.port)",message="origin.routingMode Backend requires both origin.host and origin.port when overriding the backend"
+	// +kubebuilder:validation:XValidation:rule="(has(self.protocol) && self.protocol == 'https') || (!has(self.tls) && (!has(self.http) || !has(self.http.http2) || !self.http.http2) && (!has(self.timeouts) || !has(self.timeouts.tlsHandshake)))",message="origin.tls, origin.http.http2, and origin.timeouts.tlsHandshake require HTTPS"
+	// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.verify) || self.tls.verify",message="origin.tls.caBundleRef requires TLS verification"
+	// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.serverName) || self.tls.serverName.matches('[a-zA-Z]')",message="origin.tls.serverName must be a DNS hostname"
+	// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.caBundleRef.key) || (self.tls.caBundleRef.key != '.' && !self.tls.caBundleRef.key.startsWith('..'))",message="origin.tls.caBundleRef.key must be a valid ConfigMap key"
+	// +kubebuilder:validation:XValidation:rule="!has(self.timeouts) || !has(self.timeouts.connect) || [duration(self.timeouts.connect)].all(d, d >= duration('1s') && d <= duration('1h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="origin.timeouts.connect must be a whole number of seconds between 1 and 3600"
+	// +kubebuilder:validation:XValidation:rule="!has(self.timeouts) || !has(self.timeouts.tlsHandshake) || [duration(self.timeouts.tlsHandshake)].all(d, d >= duration('1s') && d <= duration('1h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="origin.timeouts.tlsHandshake must be a whole number of seconds between 1 and 3600"
 	Origin *OriginSpec `json:"origin,omitempty"`
 
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:default={}
 	Access AccessSpec `json:"access,omitempty"`
 
+	// Failover configures shared ownership through the coordinator. Set group
+	// membership when creating the Exposure.
 	// +kubebuilder:validation:Optional
 	Failover *FailoverSpec `json:"failover,omitempty"`
+
+	// HealthCheck enables origin health observations from the tunnel's connectors.
+	// +optional
+	HealthCheck *HealthCheckSpec `json:"healthCheck,omitempty"`
 }
 
 // ExposureCloudflareStatus records Cloudflare-side resources for one exposure.
@@ -261,8 +544,8 @@ type ExposureAccessApplicationStatus struct {
 	PolicyHash string `json:"policyHash,omitempty"`
 }
 
-// ExposureFailoverStatus records this site's view of the D26 failover lease
-// for one Exposure. Empty when spec.failover is unset.
+// ExposureFailoverStatus records the last observed coordinator lease state.
+// Empty when spec.failover is unset.
 type ExposureFailoverStatus struct {
 	// Role is this site's current failover role.
 	// +kubebuilder:validation:Enum=Unknown;Standby;Primary
@@ -276,8 +559,7 @@ type ExposureFailoverStatus struct {
 	// this site or a peer).
 	LeaseOwner string `json:"leaseOwner,omitempty"`
 
-	// LeaseExpiresAt is the lease expiry read from / written to the
-	// lease TXT record.
+	// LeaseExpiresAt is the lease expiry reported by the coordinator.
 	LeaseExpiresAt *metav1.Time `json:"leaseExpiresAt,omitempty"`
 
 	// LeaseRenewedAt is the last successful renewal by this site as
@@ -289,23 +571,79 @@ type ExposureFailoverStatus struct {
 	LastRoleTransitionAt *metav1.Time `json:"lastRoleTransitionAt,omitempty"`
 
 	// ObservedPrimaryTunnelID is the Cloudflare tunnel ID the current
-	// Primary published in the lease record (split-brain diagnostic).
+	// primary registered with the coordinator.
 	ObservedPrimaryTunnelID string `json:"observedPrimaryTunnelId,omitempty"`
 
 	// LastForcePromoteToken is the most recent cfzt.reid.ee/force-promote
-	// annotation value this site has honored. A force-promote fires only
-	// when the annotation token differs from this, so a GitOps re-apply of
-	// the same token does not replay the emergency promotion (D26).
+	// annotation value the coordinator honored for this site. The
+	// coordinator deduplicates force-promote tokens per site.
 	LastForcePromoteToken string `json:"lastForcePromoteToken,omitempty"`
+
+	// HealthDecision is the last observed HealthAware promotion decision.
+	HealthDecision string `json:"healthDecision,omitempty"`
+
+	// CooldownUntil is the earliest time this site can acquire after draining.
+	CooldownUntil *metav1.Time `json:"cooldownUntil,omitempty"`
+}
+
+// PromotionStatus records the evidence used to evaluate promotion eligibility.
+type PromotionStatus struct {
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// ConfigurationFingerprint represents the effective local configuration.
+	ConfigurationFingerprint string `json:"configurationFingerprint,omitempty"`
+
+	// ConfigurationMatch records the coordinator's comparison against the
+	// configuration confirmed by the primary.
+	// +kubebuilder:validation:Enum=True;False;Unknown
+	// +optional
+	ConfigurationMatch  metav1.ConditionStatus `json:"configurationMatch,omitempty"`
+	ConfigurationReason string                 `json:"configurationReason,omitempty"`
+	EvaluatedAt         *metav1.Time           `json:"evaluatedAt,omitempty"`
+
+	// +kubebuilder:validation:MaxItems=8
+	// +listType=map
+	// +listMapKey=index
+	// +optional
+	ReadinessGates []ReadinessGateStatus `json:"readinessGates,omitempty"`
+}
+
+// ReadinessGateStatus records the evaluation of one configured gate.
+type ReadinessGateStatus struct {
+	// Index is the zero-based position of the gate in spec.failover.readinessGates.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=7
+	// +required
+	Index int32 `json:"index"`
+
+	// Status is True when the evidence satisfies the gate's requirements.
+	// +kubebuilder:validation:Enum=True;False;Unknown
+	// +required
+	Status metav1.ConditionStatus `json:"status"`
+	Reason string                 `json:"reason,omitempty"`
+
+	// ObservedAt is the condition's probe or heartbeat time.
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
+
+	// LastVerifiedTime is the condition's last verified synchronization time.
+	LastVerifiedTime *metav1.Time `json:"lastVerifiedTime,omitempty"`
 }
 
 // CloudflareExposureStatus defines the observed state of CloudflareExposure.
 type CloudflareExposureStatus struct {
 	Cloudflare ExposureCloudflareStatus `json:"cloudflare,omitempty"`
 
-	// Failover is this site's view of the D26 failover lease. Empty
-	// (zero-valued) when spec.failover is unset.
+	// Failover is this site's last observation of the coordinator lease.
+	// Empty when spec.failover is unset.
 	Failover ExposureFailoverStatus `json:"failover,omitempty"`
+
+	// Promotion records the last promotion evaluation, when failover is configured.
+	// +optional
+	Promotion *PromotionStatus `json:"promotion,omitempty"`
+
+	// HealthCheck records the last origin health observation, when enabled.
+	// +optional
+	HealthCheck *HealthCheckStatus `json:"healthCheck,omitempty"`
 
 	// +listType=map
 	// +listMapKey=type

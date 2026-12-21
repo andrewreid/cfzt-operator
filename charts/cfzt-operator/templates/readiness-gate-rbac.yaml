@@ -1,0 +1,39 @@
+{{- $namespaces := dict -}}
+{{- range $target := include "cfzt-operator.readinessGateResources" . | fromJsonArray -}}
+  {{- $rules := get $namespaces $target.namespace | default dict -}}
+  {{- $_ := set $rules (printf "%s/%s" $target.group $target.resource) $target -}}
+  {{- $_ := set $namespaces $target.namespace $rules -}}
+{{- end -}}
+{{- $name := printf "%s-readiness-gates" (include "cfzt-operator.fullname" .) -}}
+{{- range $namespace, $rules := $namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $namespace | quote }}
+  labels:
+    {{- include "cfzt-operator.labels" $ | nindent 4 }}
+rules:
+  {{- range $rule := $rules }}
+  - apiGroups: [{{ $rule.group | quote }}]
+    resources: [{{ $rule.resource | quote }}]
+    verbs: ["get"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $namespace | quote }}
+  labels:
+    {{- include "cfzt-operator.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "cfzt-operator.serviceAccountName" $ | quote }}
+    namespace: {{ include "cfzt-operator.namespace" $ | quote }}
+{{- end }}

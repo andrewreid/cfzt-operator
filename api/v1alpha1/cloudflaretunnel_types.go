@@ -22,7 +22,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// CredentialsSecretKeys configures which keys within the referenced Secret hold credentials.
+// CredentialsSecretKeys selects the account ID and the coordinator site token
+// from the referenced Secret.
 type CredentialsSecretKeys struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:default="accountId"
@@ -30,12 +31,12 @@ type CredentialsSecretKeys struct {
 	AccountId string `json:"accountId,omitempty"`
 
 	// +kubebuilder:validation:Optional
-	// +kubebuilder:default="apiToken"
+	// +kubebuilder:default="coordinatorToken"
 	// +kubebuilder:validation:MaxLength=253
-	ApiToken string `json:"apiToken,omitempty"`
+	CoordinatorToken string `json:"coordinatorToken,omitempty"`
 }
 
-// CredentialsSecretRef identifies the Secret holding Cloudflare credentials in
+// CredentialsSecretRef identifies the Secret holding coordinator credentials in
 // the cloudflared namespace.
 type CredentialsSecretRef struct {
 	// +kubebuilder:validation:Required
@@ -118,6 +119,22 @@ type RouteStatus struct {
 	Hostname      string      `json:"hostname"`
 	Hash          string      `json:"hash"`
 	LastWrittenAt metav1.Time `json:"lastWrittenAt"`
+
+	// SourceHash binds health evidence to the Gateway API dependencies and the
+	// exposure profile's UID and generation, when present. It is a lowercase
+	// SHA-256 hex digest independent of the ingress rule hash.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
+	// +optional
+	SourceHash string `json:"sourceHash,omitempty"`
+
+	// LastAppliedOrigin records the resolved origin used by the last successful ingress write.
+	// +optional
+	LastAppliedOrigin *OriginSpec `json:"lastAppliedOrigin,omitempty"`
+
+	// CAHash is the lowercase SHA-256 hex digest of the CA bundle bytes used for this rule.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
+	// +optional
+	CAHash string `json:"caHash,omitempty"`
 }
 
 // CloudflareTunnelStatus defines the observed state of CloudflareTunnel.
@@ -128,6 +145,10 @@ type CloudflareTunnelStatus struct {
 	// +optional
 	IngressDocHash string        `json:"ingressDocHash,omitempty"`
 	Routes         []RouteStatus `json:"routes,omitempty"`
+
+	// PendingIngressDocHash marks an ingress configuration write awaiting confirmation.
+	// +optional
+	PendingIngressDocHash string `json:"pendingIngressDocHash,omitempty"`
 
 	// +listType=map
 	// +listMapKey=type

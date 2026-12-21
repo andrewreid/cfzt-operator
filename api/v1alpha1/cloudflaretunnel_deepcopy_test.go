@@ -36,8 +36,8 @@ func TestCloudflareTunnelDeepCopy(t *testing.T) {
 			CredentialsSecretRef: cfztv1alpha1.CredentialsSecretRef{
 				Name: "cloudflare-credentials",
 				Keys: cfztv1alpha1.CredentialsSecretKeys{
-					AccountId: "accountId",
-					ApiToken:  "apiToken",
+					AccountId:        "accountId",
+					CoordinatorToken: "coordinatorToken",
 				},
 			},
 			TunnelName: "homelab-rke2",

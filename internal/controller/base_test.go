@@ -47,29 +47,39 @@ var _ = Describe("Controller Base", func() {
 			},
 		}
 
-		accountID, apiToken, err := cloudflare.Load(ctx, k8sClient, credentialsRefFromTunnel(tunnel))
+		accountID, coordinatorToken, err := cloudflare.Load(ctx, k8sClient, credentialsRefFromTunnel(tunnel))
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(accountID).To(Equal("account-1"))
-		Expect(apiToken).To(Equal("token-1"))
+		Expect(coordinatorToken).To(Equal("token-1"))
 	})
 
 	It("TestCredentialsLoaderExplicitNamespace", func() {
-		ensureCredentialsSecret(ctx, "custom-policy-creds", "policy-credentials")
+		const namespace = "custom-policy-creds"
+		const name = "policy-credentials"
+		ensureNamespace(ctx, namespace)
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			Name: name, Namespace: namespace,
+			Data: map[string][]byte{
+				testAccountIDKey: []byte("account-1"),
+				"customToken":    []byte("token-1"),
+			},
+		})).To(Succeed())
 		policy := &cfztv1alpha1.CloudflareAccessPolicy{
 			Spec: cfztv1alpha1.CloudflareAccessPolicySpec{
 				CredentialsSecretRef: cfztv1alpha1.AccessPolicyCredentialsSecretRef{
-					Name:      "policy-credentials",
-					Namespace: "custom-policy-creds",
+					Name:      name,
+					Namespace: namespace,
+					Keys:      cfztv1alpha1.CredentialsSecretKeys{CoordinatorToken: "customToken"},
 				},
 			},
 		}
 
-		accountID, apiToken, err := cloudflare.Load(ctx, k8sClient, credentialsRefFromAccessPolicy(policy))
+		accountID, coordinatorToken, err := cloudflare.Load(ctx, k8sClient, credentialsRefFromAccessPolicy(policy))
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(accountID).To(Equal("account-1"))
-		Expect(apiToken).To(Equal("token-1"))
+		Expect(coordinatorToken).To(Equal("token-1"))
 	})
 })
 
@@ -78,8 +88,8 @@ func ensureCredentialsSecret(ctx context.Context, namespace, name string) {
 	secret := &corev1.Secret{
 		Name: name, Namespace: namespace,
 		Data: map[string][]byte{
-			"accountId": []byte("account-1"),
-			"apiToken":  []byte("token-1"),
+			testAccountIDKey:        []byte("account-1"),
+			testCoordinatorTokenKey: []byte("token-1"),
 		},
 	}
 	err := k8sClient.Create(ctx, secret)
