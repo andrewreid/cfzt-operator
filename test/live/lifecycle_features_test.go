@@ -288,7 +288,7 @@ func deployFeatureOrigin(h *smokeHarness, name, hostname string) (string, time.T
 				Spec: corev1.PodSpec{
 					AutomountServiceAccountToken: new(false),
 					Volumes: []corev1.Volume{{
-						Name: certVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: name}},
+						Name: certVolume, Secret: &corev1.SecretVolumeSource{SecretName: name},
 					}},
 					Containers: []corev1.Container{{
 						Name: "agnhost", Image: "registry.k8s.io/e2e-test-images/agnhost:2.53", Args: []string{"porter"},
