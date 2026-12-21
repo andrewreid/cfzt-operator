@@ -112,12 +112,15 @@ func (f fakeFailover) Confirm(ctx context.Context, in FailoverInput) (*FailoverS
 	if site := f.fc.failoverTunnelSites[scope.TunnelID]; site != "" && site != in.SiteID {
 		return nil, ErrForbidden
 	}
-	if !group.matches(scope, in.SiteID) || !group.live(f.fc.failoverNow().Unix()) || scope.Generation == 0 ||
-		group.state.Generation != scope.Generation || group.evidence.proposed != fingerprint {
+	now := f.fc.failoverNow()
+	if !group.matches(scope, in.SiteID) || !group.live(now.Unix()) || scope.Generation == 0 ||
+		group.state.Generation != scope.Generation || group.evidence.proposed != fingerprint || !group.health.canPublish(now.UnixMilli()) {
 		return nil, ErrConflict
 	}
 	group.evidence.confirmed = fingerprint
 	group.evidence.pending = false
+	group.health.cutoverPending = false
+	group.health.cutoverGateUntil = 0
 	state := group.result(FailoverHold, 0)
 	state.ConfigurationResult = ConfigurationMatch
 	state.MatchRequired = group.evidence.required

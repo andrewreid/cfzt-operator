@@ -68,7 +68,7 @@ function deadlineFor(env, duration) {
   return Math.min(Date.now() + duration, env.cfDeadline ?? Infinity);
 }
 
-async function request(env, url, method, body, deadline) {
+async function request(env, url, method, body, deadline, publicationDeadline = Infinity) {
   if (typeof env.CF_API_TOKEN !== "string" || !env.CF_API_TOKEN) throw new Fault("Unavailable");
   const limiter = limiterFor(env.ACCOUNT_ID);
   const headers = {Authorization: `Bearer ${env.CF_API_TOKEN}`, Accept: "application/json"};
@@ -82,7 +82,10 @@ async function request(env, url, method, body, deadline) {
   const attempts = method === "GET" ? 2 : 1;
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (Date.now() >= deadline) throw new Fault("Unavailable");
-    await take(limiter, deadline);
+    if (Date.now() >= publicationDeadline) throw new Fault("Conflict");
+    await take(limiter, Math.min(deadline, publicationDeadline));
+    // Ownership requests are serialized, but attested health can expire while waiting for an upstream slot.
+    if (Date.now() >= publicationDeadline) throw new Fault("Conflict");
     let code = "Unavailable";
     let routeCreateRejected = false;
     try {
@@ -118,7 +121,8 @@ async function request(env, url, method, body, deadline) {
 
 export async function api(env, path, method = "GET", body) {
   if (!methods.has(method)) throw new Fault("Invalid");
-  const envelope = await request(env, upstreamURL(env, path), method, body, deadlineFor(env, 6000));
+  const publicationDeadline = method === "GET" ? undefined : env.cfPublicationDeadline;
+  const envelope = await request(env, upstreamURL(env, path), method, body, deadlineFor(env, 6000), publicationDeadline);
   return envelope.result;
 }
 

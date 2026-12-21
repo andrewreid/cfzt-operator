@@ -416,21 +416,37 @@ type coordinatorFailover struct{ client *coordinatorClient }
 
 const (
 	decideFailoverV2Op = "Failover.DecideV2"
+	decideFailoverV3Op = "Failover.DecideV3"
 	confirmFailoverOp  = "Failover.Confirm"
 )
 
 func (f coordinatorFailover) Decide(ctx context.Context, in FailoverInput) (*FailoverState, error) {
 	decision := failoverDecisionInput{in.Policy, in.LeaseSeconds, in.ForceToken}
+	if in.Policy == failoverPolicyHealthAware && !in.validHealthAwareInput() {
+		return nil, ErrInvalid
+	}
 	if !in.Evidence {
 		return coordinatorValue[FailoverState](ctx, f.client, coordinatorRequest{Op: "Failover.Decide", Input: decision})
 	}
-	input := struct {
-		failoverDecisionInput
-		ConfigurationFingerprint string
-		RequireMatch             bool
-		BlockAcquisition         bool
-		EvidenceExpiresAtMillis  int64 `json:",omitempty"`
-	}{decision, in.ConfigurationFingerprint, in.RequireMatch, in.BlockAcquisition, in.EvidenceExpiresAtMillis}
+	input := failoverEvidenceInput{decision, in.ConfigurationFingerprint, in.RequireMatch, in.BlockAcquisition, in.EvidenceExpiresAtMillis}
+	if in.Policy == failoverPolicyHealthAware {
+		health := struct {
+			failoverEvidenceInput
+			HealthState           string `json:",omitempty"`
+			HealthExpiresAtMillis int64  `json:",omitempty"`
+			Priority              int32
+			CooldownSeconds       int64
+			Maintenance           bool
+		}{input, in.HealthState, in.HealthExpiresAtMillis, in.Priority, in.CooldownSeconds, in.Maintenance}
+		state, err := f.evidence(ctx, decideFailoverV3Op, health)
+		if err != nil {
+			return nil, err
+		}
+		if !validHealthDecision(state) {
+			return nil, ErrUnavailable
+		}
+		return state, nil
+	}
 	return f.evidence(ctx, decideFailoverV2Op, input)
 }
 
@@ -438,6 +454,39 @@ type failoverDecisionInput struct {
 	Policy       string
 	LeaseSeconds int32
 	ForceToken   string
+}
+
+type failoverEvidenceInput struct {
+	failoverDecisionInput
+	ConfigurationFingerprint string
+	RequireMatch             bool
+	BlockAcquisition         bool
+	EvidenceExpiresAtMillis  int64 `json:",omitempty"`
+}
+
+func validHealthDecision(state *FailoverState) bool {
+	if state.CooldownUntil < 0 || state.CooldownUntil > maxWireInteger {
+		return false
+	}
+	switch state.HealthDecision {
+	case HealthDecisionServing:
+		return state.MatchRequired && (state.Action == FailoverAcquire && state.CutoverPending ||
+			state.Action == FailoverHold || state.Action == FailoverRenew)
+	case HealthDecisionDraining:
+		return state.Action == FailoverDrain
+	case HealthDecisionUnknown:
+		return state.Action == FailoverHold || state.Action == FailoverRenew
+	case HealthDecisionWaiting:
+		return state.Action == FailoverWait
+	case HealthDecisionIneligible:
+		return state.Action == FailoverBlocked || state.CutoverPending && (state.Action == FailoverHold || state.Action == FailoverRenew)
+	case HealthDecisionCooldown, HealthDecisionElecting:
+		return state.Action == FailoverBlocked
+	case HealthDecisionConfigurationBlocked:
+		return state.Action == FailoverBlocked || state.Action == FailoverHold || state.Action == FailoverRenew
+	default:
+		return false
+	}
 }
 
 func (f coordinatorFailover) Confirm(ctx context.Context, in FailoverInput) (*FailoverState, error) {

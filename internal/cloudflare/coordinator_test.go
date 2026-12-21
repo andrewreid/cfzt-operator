@@ -42,8 +42,9 @@ func TestCoordinatorURL(t *testing.T) {
 }
 
 const (
-	wireTestCredential = "wire-test-credential-fixture-0123456789ABCDE"
-	testWireTunnelID   = "tunnel-id"
+	wireTestCredential  = "wire-test-credential-fixture-0123456789ABCDE"
+	wireInvalidResponse = `{"Code":"Invalid"}`
+	testWireTunnelID    = "tunnel-id"
 )
 
 func TestCoordinatorOriginRequestRequiresVersionedOperation(t *testing.T) {
@@ -64,7 +65,7 @@ func TestCoordinatorOriginRequestRequiresVersionedOperation(t *testing.T) {
 		}
 		// A Worker that predates the versioned operation rejects unknown operations.
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"Code":"Invalid"}`)
+		_, _ = io.WriteString(w, wireInvalidResponse)
 	}))
 	t.Cleanup(server.Close)
 	client := coordinatorForTest(t, server, "account", testSiteHome, wireTestCredential)
@@ -92,7 +93,7 @@ func TestCoordinatorFailoverEvidenceRequiresVersionedResponse(t *testing.T) {
 		body   string
 		want   error
 	}{
-		{"unsupported operation", http.StatusBadRequest, `{"Code":"Invalid"}`, ErrInvalid},
+		{"unsupported operation", http.StatusBadRequest, wireInvalidResponse, ErrInvalid},
 		{"legacy response", http.StatusOK, `{"Result":{"Action":"Acquire"}}`, ErrUnavailable},
 		{"missing match requirement", http.StatusOK, `{"Result":{"Action":"Acquire","ConfigurationResult":"Match"}}`, ErrUnavailable},
 	} {
@@ -114,6 +115,46 @@ func TestCoordinatorFailoverEvidenceRequiresVersionedResponse(t *testing.T) {
 			state, err := client.Failover().Decide(ctx, FailoverInput{Evidence: true, ConfigurationFingerprint: evidenceA})
 			if state != nil || !errors.Is(err, tc.want) || requests.Load() != 1 {
 				t.Fatalf("V2 decision = %#v, %v after %d requests, want %v after one request", state, err, requests.Load(), tc.want)
+			}
+		})
+	}
+}
+
+func TestCoordinatorHealthAwareRequiresVersionedResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"unsupported operation", http.StatusBadRequest, wireInvalidResponse, ErrInvalid},
+		{"V2 response", http.StatusOK, `{"Result":{"Action":"Hold","ConfigurationResult":"Match","MatchRequired":true}}`, ErrUnavailable},
+		{"inconsistent decision", http.StatusOK, `{"Result":{"Action":"Hold","ConfigurationResult":"Match","MatchRequired":true,"HealthDecision":"Draining"}}`, ErrUnavailable},
+		{"missing cutover status", http.StatusOK, `{"Result":{"Action":"Acquire","ConfigurationResult":"Match","MatchRequired":true,"HealthDecision":"Serving"}}`, ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				var request coordinatorRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Op != decideFailoverV3Op {
+					t.Errorf("expected V3 decision request, got operation %q with decode error %v", request.Op, err)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			client := coordinatorForTest(t, server, "account", testSiteHome, wireTestCredential)
+			ctx := WithScope(t.Context(), Scope{Kind: scopeKindExposure, UID: testHomeExposureUID, Hostname: testFailoverHostname,
+				Group: testFailoverGroup, TunnelID: testWireTunnelID})
+			in := FailoverInput{Policy: failoverPolicyHealthAware, RequireMatch: true, ConfigurationFingerprint: evidenceA, CooldownSeconds: 60}
+			if state, err := client.Failover().Decide(ctx, in); state != nil || !errors.Is(err, ErrInvalid) || requests.Load() != 0 {
+				t.Fatalf("HealthAware without evidence sent %d requests and got %#v, %v", requests.Load(), state, err)
+			}
+			in.Evidence = true
+			state, err := client.Failover().Decide(ctx, in)
+			if state != nil || !errors.Is(err, tc.want) || requests.Load() != 1 {
+				t.Fatalf("V3 decision = %#v, %v after %d requests, want %v after one request", state, err, requests.Load(), tc.want)
 			}
 		})
 	}
@@ -191,10 +232,7 @@ func TestCoordinatorWireFormat(t *testing.T) {
 					ConfigurationFingerprint: evidenceA, RequireMatch: true, BlockAcquisition: true, CheckDNS: true,
 				})
 				want := FailoverState{Owner: testSiteHome, TunnelID: testWireTunnelID, Generation: 8, RenewedAt: 100, ExpiresAt: 190, Action: FailoverAcquire, RetryAfterSeconds: 45, DNSClaimed: true, AccessClaimed: true}
-				if err == nil && *state != want {
-					t.Errorf("decoded state %#v, want %#v", state, want)
-				}
-				return err
+				return checkWireFailoverResult(t, state, err, want)
 			},
 		},
 		{
@@ -210,6 +248,23 @@ func TestCoordinatorWireFormat(t *testing.T) {
 					t.Errorf("decoded V2 decision %#v", state)
 				}
 				return err
+			},
+		},
+		{
+			op: decideFailoverV3Op,
+			requestFields: `{"Input":{"Policy":"HealthAware","LeaseSeconds":60,"ForceToken":"","ConfigurationFingerprint":"` + evidenceA +
+				`","RequireMatch":true,"BlockAcquisition":false,"EvidenceExpiresAtMillis":1005000,"HealthState":"Healthy",` +
+				`"HealthExpiresAtMillis":1010000,"Priority":42,"CooldownSeconds":600,"Maintenance":true}}`,
+			responseResult: `{"Action":"Blocked","ConfigurationResult":"Match","MatchRequired":true,"HealthDecision":"Ineligible","CooldownUntil":1030}`,
+			call: func(client Client) error {
+				state, err := client.Failover().Decide(ctx, FailoverInput{
+					Policy: failoverPolicyHealthAware, LeaseSeconds: 60, SiteID: testLocalSite, Evidence: true, RequireMatch: true,
+					ConfigurationFingerprint: evidenceA, HealthState: FailoverHealthHealthy, HealthExpiresAtMillis: 1010000,
+					EvidenceExpiresAtMillis: 1005000, Priority: 42, CooldownSeconds: 600, Maintenance: true, CheckAccess: true,
+				})
+				want := FailoverState{Action: FailoverBlocked, ConfigurationResult: ConfigurationMatch, MatchRequired: true,
+					HealthDecision: HealthDecisionIneligible, CooldownUntil: 1030}
+				return checkWireFailoverResult(t, state, err, want)
 			},
 		},
 		{
@@ -285,6 +340,14 @@ func TestCoordinatorWireFormat(t *testing.T) {
 			}
 		})
 	}
+}
+
+func checkWireFailoverResult(t *testing.T, state *FailoverState, err error, want FailoverState) error {
+	t.Helper()
+	if err == nil && *state != want {
+		t.Errorf("decoded state %#v, want %#v", state, want)
+	}
+	return err
 }
 
 func TestCoordinatorSanitizesErrors(t *testing.T) {

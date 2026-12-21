@@ -54,5 +54,9 @@ export async function authorize(env, authorization) {
     if (equalDigests(digest, expected)) authenticated = site;
   }
   if (!authenticated) throw new Fault("Forbidden");
-  return { ...authenticated, accountGroups: [...new Set(sites.flatMap((site) => site.groups))] };
+  return {
+    ...authenticated,
+    accountGroups: [...new Set(sites.flatMap((site) => site.groups))],
+    accountSiteIDs: sites.map((site) => site.id),
+  };
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Exercise the same Worker entry point and account coordinator used in
@@ -117,6 +118,11 @@ func workerFixtureToken(site string) string {
 
 func startCoordinatorWorker(t *testing.T) *httptest.Server {
 	t.Helper()
+	return startCoordinatorWorkerWithClock(t, nil)
+}
+
+func startCoordinatorWorkerWithClock(t *testing.T, now func() time.Time) *httptest.Server {
+	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("Node.js 24 or newer is required for the coordinator integration test")
@@ -167,6 +173,9 @@ func startCoordinatorWorker(t *testing.T) *httptest.Server {
 			"url": "https://" + r.Host + r.URL.RequestURI(), "method": r.Method,
 			"authorization": r.Header.Get("Authorization"), "contentType": r.Header.Get("Content-Type"),
 			"body": string(body),
+		}
+		if now != nil {
+			request["nowMillis"] = strconv.FormatInt(now().UnixMilli(), 10)
 		}
 		var response struct {
 			Status int

@@ -20,6 +20,7 @@ type fakeFailoverGroup struct {
 	forces    map[fakeForceToken]struct{}
 	resources fakePublicResources
 	evidence  fakeConfigurationEvidence
+	health    fakeFailoverHealth
 }
 
 type fakePublicResources uint8
@@ -74,7 +75,11 @@ func (f fakeFailover) Decide(ctx context.Context, in FailoverInput) (*FailoverSt
 	group, err := f.fc.failoverGroupLocked(scope, in.SiteID)
 	if err != nil {
 		if in.Evidence && err == ErrConflict {
-			return &FailoverState{Action: FailoverBlocked, ConfigurationResult: ConfigurationMismatch, RetryAfterSeconds: (seconds + 1) / 2}, nil
+			state := &FailoverState{Action: FailoverBlocked, ConfigurationResult: ConfigurationMismatch, RetryAfterSeconds: (seconds + 1) / 2}
+			if in.Policy == failoverPolicyHealthAware {
+				state.HealthDecision = HealthDecisionConfigurationBlocked
+			}
+			return state, nil
 		}
 		return nil, err
 	}
@@ -91,10 +96,32 @@ func (f fakeFailover) Decide(ctx context.Context, in FailoverInput) (*FailoverSt
 	}
 	now := clock.Unix()
 	live := group.live(now)
+	healthAware := in.Policy == failoverPolicyHealthAware
+	if !healthAware && (group.health.protected || live && group.health.suspended) {
+		state := group.decisionResult(in, FailoverBlocked, (seconds+1)/2)
+		if in.Evidence {
+			state.ConfigurationResult = ConfigurationMismatch
+		}
+		return state, nil
+	}
 	owns := group.matches(scope, in.SiteID)
 	if live && group.state.Owner == in.SiteID && !owns {
 		return nil, ErrConflict
 	}
+	if healthAware {
+		state := group.decideHealthAware(scope, in, clock, seconds)
+		if state.Action == FailoverAcquire {
+			f.fc.failoverGroups[scope.Group] = group
+			f.fc.failoverTunnelSites[scope.TunnelID] = in.SiteID
+		}
+		return state, nil
+	}
+	return f.decideLegacy(group, scope, in, now, seconds, live, owns, newGroup), nil
+}
+
+func (f fakeFailover) decideLegacy(
+	group *fakeFailoverGroup, scope Scope, in FailoverInput, now, seconds int64, live, owns, newGroup bool,
+) *FailoverState {
 	forceKey := fakeForceToken{site: in.SiteID, token: in.ForceToken}
 	_, seen := group.forces[forceKey]
 	forced := in.ForceToken != "" && !seen
@@ -103,32 +130,17 @@ func (f fakeFailover) Decide(ctx context.Context, in FailoverInput) (*FailoverSt
 	retry := halfLife
 	switch {
 	case live && owns:
-		renew := group.state.RenewedAt + (group.state.ExpiresAt-group.state.RenewedAt+1)/2
-		if renew > now {
-			action, retry = FailoverHold, renew-now
-		} else {
-			action = FailoverRenew
-			group.state.RenewedAt, group.state.ExpiresAt = now, now+seconds
-		}
+		action, retry = group.renew(now, seconds)
 		if group.evidence.propose(in) {
 			group.state.Generation++
 		}
 	case forced || (!live && in.Policy != failoverPolicyManual):
 		if !group.evidence.canAcquire(in, forced, live, owns) {
-			return group.decisionResult(in, FailoverBlocked, retry), nil
+			return group.decisionResult(in, FailoverBlocked, retry)
 		}
 		action = FailoverAcquire
-		group.uid = scope.UID
-		group.state = FailoverState{
-			Owner:      in.SiteID,
-			TunnelID:   scope.TunnelID,
-			Generation: group.state.Generation + 1,
-			RenewedAt:  now,
-			ExpiresAt:  now + seconds,
-		}
-		group.released = false
-		group.resources |= fakeDNS
-		group.evidence.proposeOnAcquire(in)
+		group.health = fakeFailoverHealth{}
+		group.acquire(scope, in, now, seconds)
 		f.fc.failoverTunnelSites[scope.TunnelID] = in.SiteID
 	case live:
 		action, retry = FailoverWait, min(group.state.ExpiresAt-now, halfLife)
@@ -141,7 +153,7 @@ func (f fakeFailover) Decide(ctx context.Context, in FailoverInput) (*FailoverSt
 	if newGroup && (action == FailoverAcquire || group.evidence.canAcquire(in, forced, live, owns)) {
 		f.fc.failoverGroups[scope.Group] = group
 	}
-	return group.decisionResult(in, action, retry), nil
+	return group.decisionResult(in, action, retry)
 }
 
 func prepareFakeFailoverDecision(scope Scope, in *FailoverInput, now time.Time) (int64, error) {
@@ -150,6 +162,10 @@ func prepareFakeFailoverDecision(scope Scope, in *FailoverInput, now time.Time) 
 	}
 	switch in.Policy {
 	case "", failoverPolicyAutomatic, failoverPolicyManual:
+	case failoverPolicyHealthAware:
+		if !in.validHealthAwareInput() {
+			return 0, ErrInvalid
+		}
 	default:
 		return 0, ErrInvalid
 	}
@@ -160,7 +176,7 @@ func prepareFakeFailoverDecision(scope Scope, in *FailoverInput, now time.Time) 
 	if seconds < 30 || seconds > 600 || (in.Evidence && !validConfigurationFingerprint(in.ConfigurationFingerprint)) {
 		return 0, ErrInvalid
 	}
-	if in.Evidence && (in.EvidenceExpiresAtMillis < 0 || in.EvidenceExpiresAtMillis > 1<<53-1) {
+	if in.Evidence && (in.EvidenceExpiresAtMillis < 0 || in.EvidenceExpiresAtMillis > maxWireInteger) {
 		return 0, ErrInvalid
 	}
 	if in.Evidence && in.EvidenceExpiresAtMillis != 0 && in.EvidenceExpiresAtMillis <= now.UnixMilli() {
@@ -244,6 +260,7 @@ func (f fakeFailover) Release(ctx context.Context, in FailoverInput) (*FailoverS
 	group.resources = 0
 	group.evidence.proposed = ""
 	group.evidence.pending = false
+	group.health = fakeFailoverHealth{protected: group.health.protected, cooldowns: group.health.cooldowns}
 	group.retired[identity] = scope.TunnelID
 	return group.result(FailoverReleased, 0), nil
 }
@@ -295,11 +312,13 @@ func (f *FakeClient) checkExposureWriteLocked(ctx context.Context, resources fak
 	}
 	group := f.failoverGroups[scope.Group]
 	allowExpired := deleting && (scope.Cleanup || (group != nil && !group.evidence.required))
+	now := f.failoverNow()
 	if group == nil || group.hostname != hostname || group.uid != scope.UID || group.state.TunnelID != scope.TunnelID ||
-		group.state.Owner == "" || group.state.Generation != scope.Generation || (!allowExpired && !group.live(f.failoverNow().Unix())) {
+		group.state.Owner == "" || group.state.Generation != scope.Generation || (!allowExpired && !group.live(now.Unix())) {
 		return ErrConflict
 	}
-	if group.evidence.required && !scope.Cleanup && !group.evidence.matchesPublication(scope.ConfigurationFingerprint) {
+	if !scope.Cleanup && (!group.health.canPublish(now.UnixMilli()) ||
+		group.evidence.required && !group.evidence.matchesPublication(scope.ConfigurationFingerprint)) {
 		return ErrConflict
 	}
 	group.resources |= resources
@@ -350,6 +369,29 @@ func (g *fakeFailoverGroup) live(now int64) bool {
 
 func (g *fakeFailoverGroup) matches(scope Scope, site string) bool {
 	return g != nil && g.state.Owner == site && g.uid == scope.UID && g.state.TunnelID == scope.TunnelID
+}
+
+func (g *fakeFailoverGroup) renew(now, seconds int64) (action string, retry int64) {
+	renew := g.state.RenewedAt + (g.state.ExpiresAt-g.state.RenewedAt+1)/2
+	if renew > now {
+		return FailoverHold, renew - now
+	}
+	g.state.RenewedAt, g.state.ExpiresAt = now, now+seconds
+	return FailoverRenew, (seconds + 1) / 2
+}
+
+func (g *fakeFailoverGroup) acquire(scope Scope, in FailoverInput, now, seconds int64) {
+	g.uid = scope.UID
+	g.state = FailoverState{
+		Owner:      in.SiteID,
+		TunnelID:   scope.TunnelID,
+		Generation: g.state.Generation + 1,
+		RenewedAt:  now,
+		ExpiresAt:  now + seconds,
+	}
+	g.released = false
+	g.resources |= fakeDNS
+	g.evidence.proposeOnAcquire(in)
 }
 
 func (g *fakeFailoverGroup) result(action string, retry int64) *FailoverState {

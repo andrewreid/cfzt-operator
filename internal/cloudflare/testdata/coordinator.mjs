@@ -113,7 +113,8 @@ globalThis.fetch = async (url, options) => {
 };
 
 for await (const line of createInterface({ input: process.stdin })) {
-  const { url, method, authorization, contentType, body } = JSON.parse(line);
+  const { url, method, authorization, contentType, body, nowMillis } = JSON.parse(line);
+  if (nowMillis !== undefined) Date.now = () => Number(nowMillis);
   const response = await worker.fetch(new Request(url, {
     method,
     headers: { "Authorization": authorization, "Content-Type": contentType },

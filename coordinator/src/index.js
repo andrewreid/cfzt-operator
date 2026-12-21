@@ -8,7 +8,7 @@ const maxQueue = 64;
 const reservedLeaseSlots = 8;
 const maxLeaseBurst = 4;
 const requestBudgetMs = 25_000;
-const leaseOperations = new Set(["Failover.Decide", "Failover.DecideV2", "Failover.Confirm", "Failover.Inspect"]);
+const leaseOperations = new Set(["Failover.Decide", "Failover.DecideV2", "Failover.DecideV3", "Failover.Confirm", "Failover.Inspect"]);
 
 async function requestJSON(request) {
   const mediaType = request.headers.get("Content-Type")?.split(";", 1)[0].toLowerCase().trim();
