@@ -132,6 +132,9 @@ func TestHealthStatusStandbyAndCleanup(t *testing.T) {
 	exposure.Spec.HealthCheck.SuccessThreshold = 1
 	now := time.Now().Truncate(time.Second)
 	expires := metav1.NewTime(now.Add(time.Minute))
+	exposure.Status.Promotion = &cfztv1alpha1.PromotionStatus{
+		ObservedGeneration: exposure.Generation, ConfigurationMatch: metav1.ConditionTrue, ConfigurationReason: ReasonConfigurationMatch,
+	}
 	exposure.Status.Failover = cfztv1alpha1.ExposureFailoverStatus{
 		Role: roleStandby, SiteID: "here", LeaseOwner: "peer", LeaseExpiresAt: &expires,
 	}
@@ -155,8 +158,9 @@ func TestHealthStatusStandbyAndCleanup(t *testing.T) {
 	exposure.Spec.HealthCheck = nil
 	clearHealthStatus(exposure)
 	condition := requireHealthCondition(t, exposure, ConditionReady, metav1.ConditionTrue, ReasonStandby)
-	if exposure.Status.HealthCheck != nil || len(exposure.Status.Conditions) != 2 || condition.Message != standbyMessage {
-		t.Fatalf("disabling health did not restore legacy status: %+v", exposure.Status)
+	requireHealthCondition(t, exposure, ConditionConfigurationMatch, metav1.ConditionTrue, ReasonConfigurationMatch)
+	if exposure.Status.HealthCheck != nil || meta.FindStatusCondition(exposure.Status.Conditions, ConditionOriginHealthy) != nil || condition.Message != standbyMessage {
+		t.Fatalf("disabling health did not preserve failover and remove probe status: %+v", exposure.Status)
 	}
 }
 

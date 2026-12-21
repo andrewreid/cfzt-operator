@@ -226,6 +226,9 @@ func clearHealthStatus(exposure *cfztv1alpha1.CloudflareExposure) {
 		setReadinessConditions(&exposure.Status.Conditions, publication.ObservedGeneration, publication.Status == metav1.ConditionTrue, publication.Reason, publication.Message)
 	}
 	removeHealthStatus(exposure)
+	now := time.Now()
+	setPromotionConditions(exposure, now)
+	setUnprobedFailoverEligibility(exposure, now)
 }
 
 func removeHealthStatus(exposure *cfztv1alpha1.CloudflareExposure) {
@@ -234,9 +237,13 @@ func removeHealthStatus(exposure *cfztv1alpha1.CloudflareExposure) {
 		meta.RemoveStatusCondition(&exposure.Status.Conditions, condition)
 	}
 	for _, condition := range [...]string{
-		ConditionPublicationReady, ConditionTunnelReady, ConditionDNSReady, ConditionServing, ConditionFailoverEligible,
+		ConditionPublicationReady, ConditionDNSReady, ConditionServing,
 	} {
 		meta.RemoveStatusCondition(&exposure.Status.Conditions, condition)
+	}
+	if exposure.Spec.Failover == nil || !exposure.DeletionTimestamp.IsZero() {
+		meta.RemoveStatusCondition(&exposure.Status.Conditions, ConditionFailoverEligible)
+		meta.RemoveStatusCondition(&exposure.Status.Conditions, ConditionTunnelReady)
 	}
 }
 

@@ -18,12 +18,15 @@ const (
 // updateExposurePublication records publication independently of connector probe
 // results. Both writers use status updates with optimistic concurrency.
 func (r *CloudflareExposureReconciler) updateExposurePublication(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, ready bool, reason, message string, mutate func(*cfztv1alpha1.CloudflareExposure)) error {
-	return r.updateExposureStatus(ctx, exposure, func(latest *cfztv1alpha1.CloudflareExposure) {
+	return r.updateExposureStatus(ctx, exposure, false, func(latest *cfztv1alpha1.CloudflareExposure) {
 		beforeRoute := latest.Status.Cloudflare.PublicHostnameRouteHash
 		mutate(latest)
+		now := time.Now()
 		if latest.Spec.HealthCheck == nil || !latest.DeletionTimestamp.IsZero() {
+			setPromotionConditions(latest, now)
 			removeHealthStatus(latest)
 			setReadinessConditions(&latest.Status.Conditions, latest.Generation, ready, reason, message)
+			setUnprobedFailoverEligibility(latest, now)
 			return
 		}
 		status := metav1.ConditionFalse
@@ -40,10 +43,18 @@ func (r *CloudflareExposureReconciler) updateExposurePublication(ctx context.Con
 		}
 		dnsManaged := latest.Status.Cloudflare.DnsRecordId != ""
 		setHealthDNSCondition(latest, dnsManaged, ready && reason == ReasonReconciled)
-		now := time.Now()
 		discardStaleHealthObservation(latest, now)
 		setHealthReadiness(latest, now)
 	})
+}
+
+func invalidatesPromotionEvidence(reason string) bool {
+	switch reason {
+	case ReasonHostnameConflict, ReasonOriginInvalid, ReasonTunnelNotReady, ReasonCredentialsMissing, ReasonFailoverGroupConflict, ReasonLeaseConflict:
+		return true
+	default:
+		return false
+	}
 }
 
 func setHealthDNSCondition(exposure *cfztv1alpha1.CloudflareExposure, managed, managementKnown bool) {
@@ -77,6 +88,7 @@ func setHealthReadiness(exposure *cfztv1alpha1.CloudflareExposure, now time.Time
 	tunnelReady := generationConditionStatus(exposure, ConditionTunnelReady)
 	localStatus := localHealthStatus(tunnelReady, originHealth)
 	setHealthServing(exposure, publication, localStatus, now)
+	setPromotionConditions(exposure, now)
 	setFailoverEligibility(exposure, publication, localStatus, now)
 
 	switch {
@@ -141,20 +153,49 @@ func setHealthServing(exposure *cfztv1alpha1.CloudflareExposure, publication *me
 	}
 }
 
+func setUnprobedFailoverEligibility(exposure *cfztv1alpha1.CloudflareExposure, now time.Time) {
+	if exposure.Spec.Failover == nil || !exposure.DeletionTimestamp.IsZero() {
+		meta.RemoveStatusCondition(&exposure.Status.Conditions, ConditionFailoverEligible)
+		return
+	}
+	publication := meta.FindStatusCondition(exposure.Status.Conditions, ConditionReady)
+	setFailoverEligibility(exposure, publication, generationConditionStatus(exposure, ConditionTunnelReady), now)
+}
+
 func setFailoverEligibility(exposure *cfztv1alpha1.CloudflareExposure, publication *metav1.Condition, localStatus metav1.ConditionStatus, now time.Time) {
 	role := exposure.Status.Failover
+	configuration := generationConditionStatus(exposure, ConditionConfigurationMatch)
+	gates := generationConditionStatus(exposure, ConditionReadinessGatesReady)
+	publicationReason := ""
+	if publication != nil && publication.ObservedGeneration == exposure.Generation {
+		publicationReason = publication.Reason
+	}
 	switch {
 	case exposure.Spec.Failover == nil:
 		setExposureCondition(exposure, ConditionFailoverEligible, metav1.ConditionFalse, "FailoverDisabled", "Failover is disabled")
+	case configuration == metav1.ConditionFalse:
+		setExposureCondition(exposure, ConditionFailoverEligible, metav1.ConditionFalse, ReasonConfigurationMismatch, configurationMessage(ReasonConfigurationMismatch))
 	case role.Role == rolePrimary && role.LeaseOwner == role.SiteID && liveRoleLease(role, now):
 		setExposureCondition(exposure, ConditionFailoverEligible, metav1.ConditionFalse, "AlreadyPrimary", "This site already holds the primary lease")
-	case publication.Reason == ReasonFailoverRequiresManagedDNS || publication.Reason == ReasonFailoverRequiresDistinctSiteID || publication.Reason == ReasonFailoverGroupConflict:
-		setExposureCondition(exposure, ConditionFailoverEligible, metav1.ConditionFalse, publication.Reason, "The failover configuration is invalid")
+	case publicationReason == ReasonFailoverRequiresManagedDNS || publicationReason == ReasonFailoverRequiresDistinctSiteID || publicationReason == ReasonFailoverGroupConflict:
+		setExposureCondition(exposure, ConditionFailoverEligible, metav1.ConditionFalse, publicationReason, "The failover configuration is invalid")
+	case gates != metav1.ConditionTrue:
+		reason := ReasonReadinessGatesUnknown
+		if gates == metav1.ConditionFalse {
+			reason = ReasonReadinessGatesNotReady
+		}
+		setExposureCondition(exposure, ConditionFailoverEligible, gates, reason, readinessGateMessage(reason))
+	case configuration != metav1.ConditionTrue:
+		reason := ReasonConfigurationUnknown
+		if condition := meta.FindStatusCondition(exposure.Status.Conditions, ConditionConfigurationMatch); condition != nil && condition.ObservedGeneration == exposure.Generation {
+			reason = condition.Reason
+		}
+		setExposureCondition(exposure, ConditionFailoverEligible, metav1.ConditionUnknown, reason, configurationMessage(reason))
 	case role.Role != roleStandby || role.SiteID == "" ||
-		(publication.Reason != ReasonAwaitingPromotion && (publication.Reason != ReasonStandby || !liveRoleLease(role, now) || role.LeaseOwner == role.SiteID)):
+		(publicationReason != ReasonAwaitingPromotion && (publicationReason != ReasonStandby || !liveRoleLease(role, now) || role.LeaseOwner == role.SiteID)):
 		setExposureCondition(exposure, ConditionFailoverEligible, metav1.ConditionUnknown, "StandbyUnconfirmed", "A current standby role is unconfirmed")
 	case localStatus == metav1.ConditionTrue:
-		setExposureCondition(exposure, ConditionFailoverEligible, localStatus, "LocalFailoverEvidence", "The standby has a ready tunnel and a healthy origin on its accepted route")
+		setExposureCondition(exposure, ConditionFailoverEligible, localStatus, "LocalFailoverEvidence", "The standby has an accepted route, matching configuration and passing readiness checks")
 	case localStatus == metav1.ConditionFalse:
 		setExposureCondition(exposure, ConditionFailoverEligible, localStatus, "LocalFailoverCheckFailed", "Local readiness checks failed for the standby")
 	default:

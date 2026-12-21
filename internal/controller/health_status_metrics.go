@@ -11,25 +11,25 @@ import (
 )
 
 var (
-	originHealthyGauge = newExposureHealthGauge("cfzt_origin_healthy",
+	originHealthyGauge = newExposureGauge("cfzt_origin_healthy",
 		"Origin health observed by tunnel connectors (-1=Unknown, 0=False, 1=True).")
-	originProbeDurationGauge = newExposureHealthGauge("cfzt_origin_probe_duration_seconds",
+	originProbeDurationGauge = newExposureGauge("cfzt_origin_probe_duration_seconds",
 		"Duration of the most recent connector probe round in seconds.")
-	originTLSExpiryGauge = newExposureHealthGauge("cfzt_origin_tls_expiry_timestamp_seconds",
+	originTLSExpiryGauge = newExposureGauge("cfzt_origin_tls_expiry_timestamp_seconds",
 		"Earliest verified leaf certificate expiry observed in the most recent probe round as Unix time in seconds.")
-	originConsecutiveFailuresGauge = newExposureHealthGauge("cfzt_origin_consecutive_failures",
+	originConsecutiveFailuresGauge = newExposureGauge("cfzt_origin_consecutive_failures",
 		"Number of consecutive rounds where all ready connectors reported a failed health check.")
-	failoverEligibleGauge = newExposureHealthGauge("cfzt_failover_eligible",
-		"Local failover eligibility evidence (-1=Unknown, 0=False, 1=True).")
 )
 
-func newExposureHealthGauge(name, help string) *prometheus.GaugeVec {
-	return prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: name, Help: help}, []string{"namespace", "exposure"})
+const exposureMetricLabel = "exposure"
+
+func newExposureGauge(name, help string) *prometheus.GaugeVec {
+	return prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: name, Help: help}, []string{failoverLabelNamespace, exposureMetricLabel})
 }
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(originHealthyGauge, originProbeDurationGauge, originTLSExpiryGauge,
-		originConsecutiveFailuresGauge, failoverEligibleGauge)
+		originConsecutiveFailuresGauge)
 }
 
 func recordHealthMetrics(exposure *cfztv1alpha1.CloudflareExposure) {
@@ -38,8 +38,7 @@ func recordHealthMetrics(exposure *cfztv1alpha1.CloudflareExposure) {
 		deleteHealthMetrics(namespace, name)
 		return
 	}
-	originHealthyGauge.WithLabelValues(namespace, name).Set(healthConditionMetric(generationConditionStatus(exposure, ConditionOriginHealthy)))
-	failoverEligibleGauge.WithLabelValues(namespace, name).Set(healthConditionMetric(generationConditionStatus(exposure, ConditionFailoverEligible)))
+	originHealthyGauge.WithLabelValues(namespace, name).Set(conditionMetricValue(generationConditionStatus(exposure, ConditionOriginHealthy)))
 	status := exposure.Status.HealthCheck
 	if status == nil || status.ObservedGeneration != exposure.Generation {
 		originConsecutiveFailuresGauge.DeleteLabelValues(namespace, name)
@@ -65,10 +64,9 @@ func deleteHealthMetrics(namespace, name string) {
 	originProbeDurationGauge.DeleteLabelValues(namespace, name)
 	originTLSExpiryGauge.DeleteLabelValues(namespace, name)
 	originConsecutiveFailuresGauge.DeleteLabelValues(namespace, name)
-	failoverEligibleGauge.DeleteLabelValues(namespace, name)
 }
 
-func healthConditionMetric(status metav1.ConditionStatus) float64 {
+func conditionMetricValue(status metav1.ConditionStatus) float64 {
 	switch status {
 	case metav1.ConditionTrue:
 		return 1

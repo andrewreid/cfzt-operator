@@ -153,9 +153,18 @@ spec:
                 type: string
               failover:
                 description: |-
-                  Failover configures shared ownership through the coordinator. Set membership
-                  when creating the Exposure. Lease duration and promotion policy can change.
+                  Failover configures shared ownership through the coordinator. Set group
+                  membership when creating the Exposure.
                 properties:
+                  configurationPolicy:
+                    default: Observe
+                    description: |-
+                      ConfigurationPolicy controls whether promotion requires matching the
+                      cross-site configuration recorded by the coordinator.
+                    enum:
+                    - Observe
+                    - RequireMatch
+                    type: string
                   group:
                     description: |-
                       Group is the cross-cluster identity for this logical exposure. It is
@@ -184,6 +193,77 @@ spec:
                     - Automatic
                     - Manual
                     type: string
+                  readinessGates:
+                    description: |-
+                      ReadinessGates require current evidence from administrator-allowlisted
+                      Kubernetes objects in the exposure's namespace before acquiring the lease.
+                    items:
+                      description: ReadinessGate names one condition on a same-namespace
+                        Kubernetes object.
+                      properties:
+                        apiVersion:
+                          description: APIVersion is the non-core API group and version
+                            of the referenced object.
+                          maxLength: 317
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/[a-z]([-a-z0-9]{0,61}[a-z0-9])?$
+                          type: string
+                          x-kubernetes-validations:
+                          - message: apiVersion group must be at most 253 characters
+                            rule: self.indexOf('/') <= 253
+                        condition:
+                          description: Condition is the exact type to match in status.conditions.
+                          maxLength: 316
+                          pattern: ^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$
+                          type: string
+                          x-kubernetes-validations:
+                          - message: condition prefix must be at most 253 characters
+                            rule: self.indexOf('/') <= 253
+                        kind:
+                          maxLength: 63
+                          pattern: ^[A-Z][A-Za-z0-9]*$
+                          type: string
+                        maxAge:
+                          default: 5m
+                          description: MaxAge bounds the age of the condition's probe
+                            or heartbeat timestamp.
+                          maxLength: 64
+                          type: string
+                          x-kubernetes-validations:
+                          - message: maxAge must be a duration between 1s and 24h
+                            rule: '[duration(self)].all(d, d >= duration(''1s'') &&
+                              d <= duration(''24h''))'
+                        maxDataAge:
+                          description: |-
+                            MaxDataAge, when set, also bounds the age of the condition's last
+                            verified synchronization timestamp. The maximum is 720h (30 days).
+                          maxLength: 64
+                          type: string
+                          x-kubernetes-validations:
+                          - message: maxDataAge must be a duration between 1s and
+                              720h
+                            rule: '[duration(self)].all(d, d >= duration(''1s'') &&
+                              d <= duration(''720h''))'
+                        name:
+                          maxLength: 253
+                          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                          type: string
+                        status:
+                          default: "True"
+                          description: Status is the required condition status. Defaults
+                            to True.
+                          enum:
+                          - "True"
+                          - "False"
+                          type: string
+                      required:
+                      - apiVersion
+                      - condition
+                      - kind
+                      - name
+                      type: object
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-type: atomic
                 required:
                 - group
                 type: object
@@ -626,6 +706,73 @@ spec:
                   tlsExpiryTime:
                     format: date-time
                     type: string
+                type: object
+              promotion:
+                description: Promotion records the last promotion evaluation, when
+                  failover is configured.
+                properties:
+                  configurationFingerprint:
+                    description: ConfigurationFingerprint represents the effective
+                      local configuration.
+                    type: string
+                  configurationMatch:
+                    description: |-
+                      ConfigurationMatch records the coordinator's comparison against the
+                      configuration confirmed by the primary.
+                    enum:
+                    - "True"
+                    - "False"
+                    - Unknown
+                    type: string
+                  configurationReason:
+                    type: string
+                  evaluatedAt:
+                    format: date-time
+                    type: string
+                  observedGeneration:
+                    format: int64
+                    type: integer
+                  readinessGates:
+                    items:
+                      description: ReadinessGateStatus records the evaluation of one
+                        configured gate.
+                      properties:
+                        index:
+                          description: Index is the zero-based position of the gate
+                            in spec.failover.readinessGates.
+                          format: int32
+                          maximum: 7
+                          minimum: 0
+                          type: integer
+                        lastVerifiedTime:
+                          description: LastVerifiedTime is the condition's last verified
+                            synchronization time.
+                          format: date-time
+                          type: string
+                        observedAt:
+                          description: ObservedAt is the condition's probe or heartbeat
+                            time.
+                          format: date-time
+                          type: string
+                        reason:
+                          type: string
+                        status:
+                          description: Status is True when the evidence satisfies
+                            the gate's requirements.
+                          enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                          type: string
+                      required:
+                      - index
+                      - status
+                      type: object
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - index
+                    x-kubernetes-list-type: map
                 type: object
             type: object
         required:

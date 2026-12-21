@@ -222,6 +222,13 @@ const (
 	PromotionManual PromotionPolicy = "Manual"
 )
 
+const (
+	// ConfigurationObserve reports the cross-site configuration comparison.
+	ConfigurationObserve = "Observe"
+	// ConfigurationRequireMatch enforces matching configuration on promotion.
+	ConfigurationRequireMatch = "RequireMatch"
+)
+
 // FailoverSpec opts an Exposure into active-passive failover. Exposures with
 // matching spec.failover.group and distinct site IDs share a hostname. The
 // coordinator grants the primary site a lease to manage the shared CNAME and
@@ -251,6 +258,69 @@ type FailoverSpec struct {
 	// +kubebuilder:validation:Enum=Automatic;Manual
 	// +kubebuilder:default=Automatic
 	PromotionPolicy PromotionPolicy `json:"promotionPolicy,omitempty"`
+
+	// ConfigurationPolicy controls whether promotion requires matching the
+	// cross-site configuration recorded by the coordinator.
+	// +kubebuilder:default=Observe
+	// +kubebuilder:validation:Enum=Observe;RequireMatch
+	// +optional
+	ConfigurationPolicy string `json:"configurationPolicy,omitempty"`
+
+	// ReadinessGates require current evidence from administrator-allowlisted
+	// Kubernetes objects in the exposure's namespace before acquiring the lease.
+	// +kubebuilder:validation:MaxItems=8
+	// +listType=atomic
+	// +optional
+	ReadinessGates []ReadinessGate `json:"readinessGates,omitempty"`
+}
+
+// ReadinessGate names one condition on a same-namespace Kubernetes object.
+type ReadinessGate struct {
+	// APIVersion is the non-core API group and version of the referenced object.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=317
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/[a-z]([-a-z0-9]{0,61}[a-z0-9])?$`
+	// +kubebuilder:validation:XValidation:rule="self.indexOf('/') <= 253",message="apiVersion group must be at most 253 characters"
+	APIVersion string `json:"apiVersion"`
+
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[A-Z][A-Za-z0-9]*$`
+	Kind string `json:"kind"`
+
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$`
+	Name string `json:"name"`
+
+	// Condition is the exact type to match in status.conditions.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=316
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$`
+	// +kubebuilder:validation:XValidation:rule="self.indexOf('/') <= 253",message="condition prefix must be at most 253 characters"
+	Condition string `json:"condition"`
+
+	// Status is the required condition status. Defaults to True.
+	// +kubebuilder:default="True"
+	// +kubebuilder:validation:Enum=True;False
+	// +optional
+	Status string `json:"status,omitempty"`
+
+	// MaxAge bounds the age of the condition's probe or heartbeat timestamp.
+	// +kubebuilder:default="5m"
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="[duration(self)].all(d, d >= duration('1s') && d <= duration('24h'))",message="maxAge must be a duration between 1s and 24h"
+	// +optional
+	MaxAge metav1.Duration `json:"maxAge,omitzero"`
+
+	// MaxDataAge, when set, also bounds the age of the condition's last
+	// verified synchronization timestamp. The maximum is 720h (30 days).
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="[duration(self)].all(d, d >= duration('1s') && d <= duration('720h'))",message="maxDataAge must be a duration between 1s and 720h"
+	// +optional
+	MaxDataAge *metav1.Duration `json:"maxDataAge,omitempty"`
 }
 
 // CloudflareExposureSpec defines the desired state of CloudflareExposure.
@@ -300,8 +370,8 @@ type CloudflareExposureSpec struct {
 	// +kubebuilder:default={}
 	Access AccessSpec `json:"access,omitempty"`
 
-	// Failover configures shared ownership through the coordinator. Set membership
-	// when creating the Exposure. Lease duration and promotion policy can change.
+	// Failover configures shared ownership through the coordinator. Set group
+	// membership when creating the Exposure.
 	// +kubebuilder:validation:Optional
 	Failover *FailoverSpec `json:"failover,omitempty"`
 
@@ -374,6 +444,49 @@ type ExposureFailoverStatus struct {
 	LastForcePromoteToken string `json:"lastForcePromoteToken,omitempty"`
 }
 
+// PromotionStatus records the evidence used to evaluate promotion eligibility.
+type PromotionStatus struct {
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// ConfigurationFingerprint represents the effective local configuration.
+	ConfigurationFingerprint string `json:"configurationFingerprint,omitempty"`
+
+	// ConfigurationMatch records the coordinator's comparison against the
+	// configuration confirmed by the primary.
+	// +kubebuilder:validation:Enum=True;False;Unknown
+	// +optional
+	ConfigurationMatch  metav1.ConditionStatus `json:"configurationMatch,omitempty"`
+	ConfigurationReason string                 `json:"configurationReason,omitempty"`
+	EvaluatedAt         *metav1.Time           `json:"evaluatedAt,omitempty"`
+
+	// +kubebuilder:validation:MaxItems=8
+	// +listType=map
+	// +listMapKey=index
+	// +optional
+	ReadinessGates []ReadinessGateStatus `json:"readinessGates,omitempty"`
+}
+
+// ReadinessGateStatus records the evaluation of one configured gate.
+type ReadinessGateStatus struct {
+	// Index is the zero-based position of the gate in spec.failover.readinessGates.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=7
+	// +required
+	Index int32 `json:"index"`
+
+	// Status is True when the evidence satisfies the gate's requirements.
+	// +kubebuilder:validation:Enum=True;False;Unknown
+	// +required
+	Status metav1.ConditionStatus `json:"status"`
+	Reason string                 `json:"reason,omitempty"`
+
+	// ObservedAt is the condition's probe or heartbeat time.
+	ObservedAt *metav1.Time `json:"observedAt,omitempty"`
+
+	// LastVerifiedTime is the condition's last verified synchronization time.
+	LastVerifiedTime *metav1.Time `json:"lastVerifiedTime,omitempty"`
+}
+
 // CloudflareExposureStatus defines the observed state of CloudflareExposure.
 type CloudflareExposureStatus struct {
 	Cloudflare ExposureCloudflareStatus `json:"cloudflare,omitempty"`
@@ -381,6 +494,10 @@ type CloudflareExposureStatus struct {
 	// Failover is this site's last observation of the coordinator lease.
 	// Empty when spec.failover is unset.
 	Failover ExposureFailoverStatus `json:"failover,omitempty"`
+
+	// Promotion records the last promotion evaluation, when failover is configured.
+	// +optional
+	Promotion *PromotionStatus `json:"promotion,omitempty"`
 
 	// HealthCheck records the last origin health observation, when enabled.
 	// +optional

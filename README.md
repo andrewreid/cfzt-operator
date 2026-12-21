@@ -226,6 +226,8 @@ Field notes:
 | `spec.failover.group` | Set at creation to join a failover group. Group membership is immutable (see [Disaster Recovery](#disaster-recovery-dr-failover)). |
 | `spec.failover.leaseSeconds` | Lease TTL; default 60, min 30, max 600. The primary renews at half this interval. |
 | `spec.failover.promotionPolicy` | `Automatic` (default) promotes after lease expiry; `Manual` requires a new `cfzt.reid.ee/force-promote` token for expiry and first election. |
+| `spec.failover.configurationPolicy` | `Observe` (default) reports differences. `RequireMatch` protects the group against incompatible takeovers. |
+| `spec.failover.readinessGates[]` | Up to eight same-namespace conditions. All must pass for automatic and forced acquisition. |
 
 Status records `status.cloudflare.accessApplications[]`, `status.cloudflare.dnsRecordId`, `status.cloudflare.publicHostnameRouteHash`, `status.conditions`, and — when `spec.failover` is set — `status.failover` (role, lease owner, expiry; see below).
 
@@ -441,16 +443,20 @@ kubectl get cfe -A          # the ROLE column shows Primary / Standby
 
 Use Exposure status for the last observed owner and expiry. The role column can lag a change in the coordinator.
 
+### Protecting a takeover
+
+Follow the [promotion evidence guide](docs/promotion-evidence.md) for Worker-first upgrades, bootstrap, RBAC, replication freshness and troubleshooting. Check `status.promotion` and the `ReadinessGatesReady`, `ConfigurationMatch` and `FailoverEligible` conditions on each site. A strict group's first election needs an authorized bootstrap. Its coordinator keeps enforcing the confirmed configuration through lease expiry and release.
+
 ### Operating
 
 - **Observe role:** `kubectl get cfe` (the `Role` print column) or `kubectl get cfe jellyfin -n media -o jsonpath='{.status.failover}'`.
-- **Force promotion (emergency):** on a site authorized for emergency promotion, annotate the standby with a *new* token value. The coordinator can transfer ownership before expiry. The controller records the token in `status.failover.lastForcePromoteToken`, and emits `ForcePromoted`. It does **not** remove the annotation, so committing it to Git is safe — the same token never re-fires; change the value to force again.
+- **Force promotion (emergency):** on a site authorized for emergency promotion, annotate the standby with a *new* token value. The coordinator can transfer ownership before expiry. The controller records the token in `status.failover.lastForcePromoteToken`, and emits `ForcePromoted`. The annotation stays on the object. A blocked request can retry until the checks pass. Remove the annotation to stop further attempts. Use a new token for each transfer.
 
   ```sh
   kubectl annotate cfe jellyfin -n media cfzt.reid.ee/force-promote="$(date +%s)" --overwrite
   ```
 
-  Force-promote bypasses the expiry guard under both policies. Under `promotionPolicy: Manual`, it is also the only way to elect the first Primary from an absent lease or to promote after an expired peer lease. The split-brain risk during the bypass is the operator's responsibility.
+  Force-promote bypasses the expiry guard under both policies. Configured readiness gates and strict configuration checks still apply. Under `promotionPolicy: Manual`, it is also the only way to elect the first Primary from an absent lease or to promote after an expired peer lease. The split-brain risk during the bypass is the operator's responsibility.
 - **Manual policy:** use this for stateful services where app recovery must happen before traffic moves (for example, promote a database replica and scale the app up first). While Manual is awaiting promotion, existing routing may still serve the previous site; alert on `Ready=False, Reason=AwaitingPromotion`, the `AwaitingManualPromotion` Event, or `cfzt_failover_promotion_pending=1`.
 - **Returning primary:** a recovered former primary that finds the lease held by a peer self-demotes (`DemotedToStandby`) and performs no writes for the shared hostname. It never auto-steals the lease back.
 

@@ -128,6 +128,19 @@ The harness uses a custom HTTP client that resolves through `1.1.1.1`, does not 
 
 The failover smoke exercises both authenticated sites through the configured Worker. Verify ownership and the public CNAME independently. A successful promotion can precede DNS convergence. Use a dedicated test group and hostname, separate credentials and a disposable account. Neither this test nor its cleanup should manipulate old coordination records.
 
+### Isolated promotion evidence
+
+The envtest suite uses a Kubernetes API server, a test condition producer resource and a fake coordinator. The Worker tests use local SQLite. To check the real coordinator protocol, deploy a **disposable Worker** with a fresh group, a dedicated hostname and two force-authorized sites. Use the smoke account, zone, coordinator and peer variables below, pointing the coordinator URL and credentials at that Worker. Choose a group and hostname distinct from the standard failover smoke fixtures.
+
+```sh
+export CF_SMOKE_EVIDENCE=1
+export CF_EVIDENCE_GROUP=isolated-evidence
+export CF_EVIDENCE_HOSTNAME="isolated-evidence.$CF_TEST_ZONE"
+go test -tags=live ./test/live -run '^TestFailoverEvidence$' -count=1 -v
+```
+
+The test creates two tunnels, exercises strict bootstrap and confirmation, checks rejected and successful transfers and verifies the absence of public CNAMEs and Access applications. It releases the group and deletes its tunnels. Delete the disposable Worker afterwards. Release retains protected group history, so use a fresh group for every run. The test needs no live Kubernetes cluster or connector.
+
 ### Required Cloudflare Setup
 
 Copy `.env.live.example` to `.env.live` for local runs:

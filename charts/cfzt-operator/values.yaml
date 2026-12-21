@@ -51,3 +51,13 @@ site:
 # HTTPS URL of the coordinator Worker.
 coordinator:
   url: ""
+
+# Trust only administrator-approved, namespaced producers of promotion evidence.
+# Each entry grants get on the exact API group and resource in the listed namespaces.
+# The operator checks the exact API version, kind, and namespace scope through discovery.
+readinessGates:
+  allowedResources: []
+  # - apiVersion: replication.example.org/v1
+  #   kind: ReplicationStatus
+  #   resource: replicationstatuses
+  #   namespaces: [applications]

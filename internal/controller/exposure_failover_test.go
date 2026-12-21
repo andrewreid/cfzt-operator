@@ -492,14 +492,10 @@ var _ = Describe("CloudflareExposure failover role gate", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(apps).To(HaveLen(2))
 
-		standbyRec := &CloudflareExposureReconciler{
-			Client:              indexedClient,
-			Scheme:              indexedClient.Scheme(),
-			NewCloudflareClient: newFakeCloudflareClient(indexedClient, fakeCF),
-			Recorder:            record.NewFakeRecorder(1024),
-			SiteID:              sitePeer,
-		}
-		reconcileExposure(ctx, standbyRec, fetchExposure(ctx, exposure.Name))
+		// Transfer authority to the peer's separately bound tunnel, then run
+		// the local reconciler with its unchanged site identity.
+		promotePeer(exposure, "access-test-takeover")
+		reconcileExposure(ctx, exposureRec, current)
 
 		refreshed := fetchExposure(ctx, exposure.Name)
 		Expect(refreshed.Status.Failover.Role).To(Equal(roleStandby))

@@ -85,6 +85,7 @@ func (r *HealthReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	if inputs.observation.UnknownReason == "" {
 		if delay := nextHealthProbeDelay(&exposure, inputs.observation.RouteHash, now, check.Interval.Duration); delay > 0 {
 			recordHealthMetrics(&exposure)
+			recordPromotionMetrics(&exposure)
 			return ctrl.Result{RequeueAfter: delay}, nil
 		}
 	}
@@ -161,6 +162,7 @@ func (r *HealthReconciler) updateHealthStatus(ctx context.Context, snapshot *cfz
 		if current.Spec.HealthCheck != nil && current.DeletionTimestamp.IsZero() {
 			recordHealthMetrics(&current)
 		}
+		recordPromotionMetrics(&current)
 		return nil
 	})
 	return discarded, err

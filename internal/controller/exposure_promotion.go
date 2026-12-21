@@ -1,0 +1,362 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
+	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
+	"github.com/andrewreid/cfzt-operator/internal/origin"
+	"github.com/andrewreid/cfzt-operator/internal/tunnelconfig"
+)
+
+type promotionEvaluation struct {
+	status     cfztv1alpha1.PromotionStatus
+	apps       []desiredAccessApplication
+	accessErr  error
+	routeReady bool
+	tunnel     metav1.ConditionStatus
+}
+
+func (r *CloudflareExposureReconciler) evaluatePromotion(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, routeReady bool) promotionEvaluation {
+	result := promotionEvaluation{routeReady: routeReady, tunnel: metav1.ConditionUnknown}
+	if ready := meta.FindStatusCondition(tunnel.Status.Conditions, ConditionReady); ready != nil && ready.ObservedGeneration == tunnel.Generation {
+		result.tunnel = ready.Status
+	}
+	result.apps, result.accessErr = r.desiredAccessApplications(ctx, exposure)
+	now := time.Now()
+	evaluated := metav1.NewTime(now.UTC().Truncate(time.Second))
+	result.status = cfztv1alpha1.PromotionStatus{
+		ObservedGeneration:  exposure.Generation,
+		EvaluatedAt:         &evaluated,
+		ConfigurationMatch:  metav1.ConditionUnknown,
+		ConfigurationReason: ReasonConfigurationUnresolved,
+		ReadinessGates:      r.GateEvaluator.Evaluate(ctx, exposure.Namespace, exposure.Spec.Failover.ReadinessGates, now),
+	}
+	if result.accessErr == nil {
+		if fingerprint, err := configurationFingerprintFor(exposure, result.apps); err == nil {
+			result.status.ConfigurationFingerprint = fingerprint
+			result.status.ConfigurationReason = ReasonConfigurationUnknown
+		}
+	}
+	return result
+}
+
+func requiresConfigurationMatch(exposure *cfztv1alpha1.CloudflareExposure) bool {
+	return exposure.Spec.Failover.ConfigurationPolicy == cfztv1alpha1.ConfigurationRequireMatch
+}
+
+func requiresReadyPromotionRoute(exposure *cfztv1alpha1.CloudflareExposure) bool {
+	return exposure.Spec.Failover != nil && (len(exposure.Spec.Failover.ReadinessGates) > 0 || requiresConfigurationMatch(exposure))
+}
+
+func (p *promotionEvaluation) acquisitionEvidence(exposure *cfztv1alpha1.CloudflareExposure, now time.Time) (blocked bool, expiresAtMillis int64) {
+	gates := exposure.Spec.Failover.ReadinessGates
+	status, _, expiresAt := summarizeReadinessGates(gates, p.status.ReadinessGates, now)
+	if p.status.ConfigurationFingerprint == "" || status != metav1.ConditionTrue || (!p.routeReady && requiresReadyPromotionRoute(exposure)) {
+		return true, 0
+	}
+	if expiresAt.IsZero() {
+		return false, 0
+	}
+	return false, expiresAt.UnixMilli()
+}
+
+// observeConfiguration requires an explicit V2 result before the caller can
+// trust the decision for publication. Unknown is a valid V2 comparison result.
+func (p *promotionEvaluation) observeConfiguration(result string) bool {
+	switch result {
+	case cloudflare.ConfigurationMatch:
+		p.status.ConfigurationMatch, p.status.ConfigurationReason = metav1.ConditionTrue, ReasonConfigurationMatch
+	case cloudflare.ConfigurationMismatch:
+		p.status.ConfigurationMatch, p.status.ConfigurationReason = metav1.ConditionFalse, ReasonConfigurationMismatch
+	case cloudflare.ConfigurationPending:
+		p.status.ConfigurationMatch, p.status.ConfigurationReason = metav1.ConditionUnknown, ReasonConfigurationPending
+	case cloudflare.ConfigurationBootstrapRequired:
+		p.status.ConfigurationMatch, p.status.ConfigurationReason = metav1.ConditionUnknown, ReasonConfigurationBootstrapRequired
+	case cloudflare.ConfigurationUnknown:
+		p.status.ConfigurationMatch, p.status.ConfigurationReason = metav1.ConditionUnknown, ReasonConfigurationUnknown
+		if p.status.ConfigurationFingerprint == "" {
+			p.status.ConfigurationReason = ReasonConfigurationUnresolved
+		}
+	default:
+		p.status.ConfigurationMatch, p.status.ConfigurationReason = metav1.ConditionUnknown, ReasonConfigurationUnknown
+		return false
+	}
+	return true
+}
+
+func configurationMessage(reason string) string {
+	switch reason {
+	case ReasonConfigurationMatch:
+		return "The effective configuration matches the last confirmed primary configuration"
+	case ReasonConfigurationMismatch:
+		return "The effective configuration differs from the confirmed or required group configuration"
+	case ReasonConfigurationPending:
+		return "The coordinator is waiting for the primary to confirm publication"
+	case ReasonConfigurationBootstrapRequired:
+		return "The group requires an authorized bootstrap before automatic acquisition"
+	case ReasonConfigurationUnresolved:
+		return "Current exposure settings or Access policy references could not be resolved"
+	default:
+		return "A current configuration comparison is unavailable"
+	}
+}
+
+func (p *promotionEvaluation) apply(exposure *cfztv1alpha1.CloudflareExposure) {
+	exposure.Status.Promotion = p.status.DeepCopy()
+	if exposure.Spec.HealthCheck == nil {
+		status, reason, message := p.tunnel, ReasonTunnelNotReady, "Waiting for a ready tunnel and its accepted route"
+		if !p.routeReady {
+			status = metav1.ConditionFalse
+		}
+		if status == metav1.ConditionTrue {
+			reason, message = ReasonReconciled, "Tunnel is ready and its route is accepted"
+		}
+		setExposureCondition(exposure, ConditionTunnelReady, status, reason, message)
+	}
+}
+
+func setPromotionConditions(exposure *cfztv1alpha1.CloudflareExposure, now time.Time) {
+	if exposure.Spec.Failover == nil || !exposure.DeletionTimestamp.IsZero() {
+		exposure.Status.Promotion = nil
+		meta.RemoveStatusCondition(&exposure.Status.Conditions, ConditionReadinessGatesReady)
+		meta.RemoveStatusCondition(&exposure.Status.Conditions, ConditionConfigurationMatch)
+		return
+	}
+	status := exposure.Status.Promotion
+	var observations []cfztv1alpha1.ReadinessGateStatus
+	configuration, reason := metav1.ConditionUnknown, ReasonConfigurationUnknown
+	if status != nil && status.ObservedGeneration == exposure.Generation {
+		observations = status.ReadinessGates
+		if status.ConfigurationMatch != "" && status.ConfigurationReason != "" {
+			configuration, reason = status.ConfigurationMatch, status.ConfigurationReason
+		}
+	}
+	gates, gateReason, _ := summarizeReadinessGates(exposure.Spec.Failover.ReadinessGates, observations, now)
+	setExposureCondition(exposure, ConditionReadinessGatesReady, gates, gateReason, readinessGateMessage(gateReason))
+	setExposureCondition(exposure, ConditionConfigurationMatch, configuration, reason, configurationMessage(reason))
+}
+
+func invalidatePromotionConfiguration(exposure *cfztv1alpha1.CloudflareExposure) {
+	if status := exposure.Status.Promotion; status != nil {
+		status.ConfigurationMatch = metav1.ConditionUnknown
+		status.ConfigurationReason = ReasonConfigurationUnknown
+	}
+}
+
+func summarizeReadinessGates(gates []cfztv1alpha1.ReadinessGate, observations []cfztv1alpha1.ReadinessGateStatus, now time.Time) (metav1.ConditionStatus, string, time.Time) {
+	var expiresAt time.Time
+	if len(gates) == 0 {
+		return metav1.ConditionTrue, "NoReadinessGates", expiresAt
+	}
+	if len(gates) != len(observations) {
+		return metav1.ConditionUnknown, ReasonReadinessGatesUnknown, expiresAt
+	}
+	var found [8]bool
+	status, reason := metav1.ConditionTrue, ReasonReadinessGatesReady
+	for _, observed := range observations {
+		index := int(observed.Index)
+		// The API stores the results as a map keyed by index. Treat duplicate,
+		// missing and out-of-range observations as inconclusive.
+		if index < 0 || index >= len(gates) || index >= len(found) || found[index] {
+			return metav1.ConditionUnknown, ReasonReadinessGatesUnknown, time.Time{}
+		}
+		found[index] = true
+		deadline := gateObservationDeadline(gates[index], observed, now)
+		if deadline.IsZero() {
+			if status != metav1.ConditionFalse {
+				status, reason = metav1.ConditionUnknown, ReasonReadinessGatesUnknown
+			}
+			continue
+		}
+		if observed.Status == metav1.ConditionFalse {
+			status, reason = metav1.ConditionFalse, ReasonReadinessGatesNotReady
+		}
+		if expiresAt.IsZero() || deadline.Before(expiresAt) {
+			expiresAt = deadline
+		}
+	}
+	if status != metav1.ConditionTrue {
+		expiresAt = time.Time{}
+	}
+	return status, reason, expiresAt
+}
+
+func gateObservationDeadline(gate cfztv1alpha1.ReadinessGate, observed cfztv1alpha1.ReadinessGateStatus, now time.Time) time.Time {
+	if (observed.Status != metav1.ConditionTrue && observed.Status != metav1.ConditionFalse) || observed.ObservedAt == nil || observed.ObservedAt.After(now) {
+		return time.Time{}
+	}
+	deadline := observed.ObservedAt.Add(gateMaxAge(gate))
+	if gate.MaxDataAge != nil {
+		verified := observed.LastVerifiedTime
+		if verified == nil || verified.After(now) {
+			return time.Time{}
+		}
+		if syncDeadline := verified.Add(gate.MaxDataAge.Duration); syncDeadline.Before(deadline) {
+			deadline = syncDeadline
+		}
+	}
+	if !deadline.After(now) {
+		return time.Time{}
+	}
+	return deadline
+}
+
+func gateMaxAge(gate cfztv1alpha1.ReadinessGate) time.Duration {
+	if gate.MaxAge.Duration == 0 {
+		return 5 * time.Minute
+	}
+	return gate.MaxAge.Duration
+}
+
+func readinessGateMessage(reason string) string {
+	switch reason {
+	case "NoReadinessGates":
+		return "No readiness gates are configured"
+	case ReasonReadinessGatesReady:
+		return "All configured readiness gates have current passing evidence"
+	case ReasonReadinessGatesNotReady:
+		return "A readiness gate does not have the required condition status"
+	default:
+		return "Current readiness gate evidence is unavailable or stale"
+	}
+}
+
+func (p *promotionEvaluation) gateRequeue(exposure *cfztv1alpha1.CloudflareExposure, delay time.Duration, now time.Time) time.Duration {
+	for i, gate := range exposure.Spec.Failover.ReadinessGates {
+		// Poll boundedly even when the producer is missing or no timestamp is
+		// current. Poll earlier when a passing observation will age out.
+		gateDelay := min(30*time.Second, gateMaxAge(gate))
+		if i < len(p.status.ReadinessGates) {
+			if deadline := gateObservationDeadline(gate, p.status.ReadinessGates[i], now); !deadline.IsZero() {
+				gateDelay = min(gateDelay, deadline.Sub(now))
+			}
+		}
+		delay = min(delay, max(time.Second, gateDelay))
+	}
+	return delay
+}
+
+var errPromotionInputsChanged = errors.New("exposure, tunnel route or Access policy bindings changed during reconciliation")
+
+func samePromotionSnapshot(expected, current *cfztv1alpha1.CloudflareExposure) bool {
+	return current.UID == expected.UID && current.Generation == expected.Generation && current.DeletionTimestamp.IsZero() &&
+		current.Annotations[annotationForcePromote] == expected.Annotations[annotationForcePromote]
+}
+
+func (r *CloudflareExposureReconciler) verifyPromotionAcquisition(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, fingerprint, forceToken string) error {
+	requireRoute := requiresReadyPromotionRoute(exposure)
+	if forceToken == "" && !requireRoute {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	current, err := r.currentPromotionExposure(ctx, exposure)
+	if err != nil || !requireRoute || fingerprint == "" {
+		return err
+	}
+	return r.verifyPromotionPublications(ctx, current, tunnel, exposure.Status.Cloudflare.PublicHostnameRouteHash, fingerprint)
+}
+
+func (r *CloudflareExposureReconciler) confirmPromotion(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, status cfztv1alpha1.ExposureCloudflareStatus, generation int64, promotion *promotionEvaluation, requeue ctrl.Result) (ctrl.Result, error) {
+	setPublication := func(ready bool, reason, message string) error {
+		return r.updateExposurePublication(ctx, exposure, ready, reason, message, func(latest *cfztv1alpha1.CloudflareExposure) {
+			latest.Status.Cloudflare = status
+			promotion.apply(latest)
+		})
+	}
+	fingerprint := promotion.status.ConfigurationFingerprint
+	if err := r.verifyPromotionInputs(ctx, exposure, tunnel, fingerprint); err != nil {
+		promotion.observeConfiguration(cloudflare.ConfigurationUnknown)
+		statusErr := setPublication(false, ReasonConfigurationUnknown, "Publication configuration could not be verified")
+		if errors.Is(err, errPromotionInputsChanged) {
+			return ctrl.Result{RequeueAfter: immediateRequeueDelay}, statusErr
+		}
+		return ctrl.Result{}, errors.Join(err, statusErr)
+	}
+	confirmed, err := cfClient.Failover().Confirm(ctx, cloudflare.FailoverInput{SiteID: r.SiteID, ConfigurationFingerprint: fingerprint})
+	if err == nil && (confirmed == nil || confirmed.Action != cloudflare.FailoverHold || confirmed.Generation != generation ||
+		!matchesFailoverLease(confirmed, r.SiteID, tunnel.Status.TunnelId) || confirmed.ConfigurationResult != cloudflare.ConfigurationMatch) {
+		err = errors.New("coordinator returned an invalid publication confirmation")
+	}
+	if err != nil {
+		promotion.observeConfiguration(cloudflare.ConfigurationUnknown)
+		statusErr := setPublication(false, ReasonFailoverUnavailable, "The coordinator could not confirm publication")
+		return ctrl.Result{}, errors.Join(fmt.Errorf("confirm failover configuration: %w", err), statusErr)
+	}
+	promotion.observeConfiguration(confirmed.ConfigurationResult)
+	return requeue, setPublication(true, ReasonReconciled, "Exposure reconciled")
+}
+
+// Recheck the accepted route and effective settings from the API after
+// applying shared publications, including named policy references that can
+// change without incrementing the Exposure generation.
+func (r *CloudflareExposureReconciler) verifyPromotionInputs(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, fingerprint string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	current, err := r.currentPromotionExposure(ctx, exposure)
+	if err != nil {
+		return err
+	}
+	return r.verifyPromotionPublications(ctx, current, tunnel, exposure.Status.Cloudflare.PublicHostnameRouteHash, fingerprint)
+}
+
+func (r *CloudflareExposureReconciler) currentPromotionExposure(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure) (*cfztv1alpha1.CloudflareExposure, error) {
+	var current cfztv1alpha1.CloudflareExposure
+	if err := r.exposureReader().Get(ctx, client.ObjectKeyFromObject(exposure), &current); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, errPromotionInputsChanged
+		}
+		return nil, err
+	}
+	if !samePromotionSnapshot(exposure, &current) {
+		return nil, errPromotionInputsChanged
+	}
+	return &current, nil
+}
+
+func (r *CloudflareExposureReconciler) verifyPromotionPublications(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, publishedRoute, fingerprint string) error {
+	reader := r.exposureReader()
+	var currentTunnel cfztv1alpha1.CloudflareTunnel
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(tunnel), &currentTunnel); err != nil {
+		return err
+	}
+	if currentTunnel.UID != tunnel.UID || currentTunnel.Status.TunnelId != tunnel.Status.TunnelId || !currentTunnel.DeletionTimestamp.IsZero() ||
+		!currentTunnel.Spec.Dns.Manage || currentTunnel.Status.PendingIngressDocHash != "" ||
+		currentTunnel.Status.IngressDocHash == "" {
+		return errPromotionInputsChanged
+	}
+	resolved := exposure.DeepCopy()
+	if err := resolveExposureSource(ctx, reader, resolved); err != nil || !equality.Semantic.DeepEqual(resolved.Spec, exposure.Spec) {
+		return errPromotionInputsChanged
+	}
+	caHash, _, err := origin.ResolveCA(ctx, reader, resolved)
+	if err != nil {
+		return fmt.Errorf("verify current origin CA: %w", err)
+	}
+	rule, err := tunnelconfig.Rule(resolved.Spec.Hostname, resolved.Spec.Origin, caHash)
+	if err != nil {
+		return fmt.Errorf("verify current origin route: %w", err)
+	}
+	if hash := tunnelconfig.HashRule(rule); hash != publishedRoute || hash != routeHashForExposure(&currentTunnel, resolved) {
+		return errPromotionInputsChanged
+	}
+	currentFingerprint, err := r.configurationFingerprint(ctx, resolved)
+	if err != nil {
+		return fmt.Errorf("verify current effective configuration: %w", err)
+	}
+	if currentFingerprint != fingerprint {
+		return errPromotionInputsChanged
+	}
+	return nil
+}

@@ -68,7 +68,7 @@ kubectl -n kanidm get cloudflareexposure kanidm -o json |
 | `OriginHealthy` | The application met the consecutive-round threshold |
 | `DNSReady` | The local publisher confirmed its managed DNS record. External DNS and standby ownership remain unconfirmed. |
 | `Serving` | Local evidence supports the assigned route and a healthy origin. Use an independent public request to verify end-to-end service. |
-| `FailoverEligible` | Local evidence for a standby candidate. Check replication, writer fencing and peer configuration separately before promoting. |
+| `FailoverEligible` | Standby evidence combines local health with [readiness gates and configuration comparison](promotion-evidence.md). Verify application writer fencing separately. |
 | `Ready` and `Progressing` | Overall readiness and outstanding work. Readiness requires publication, a ready tunnel and healthy evidence on the current accepted route. |
 
 Compare `status.healthCheck.readyConnectors`, `respondingConnectors` and `healthyConnectors`. All Ready connectors must agree for a round to count. A missing report or conflicting results make health unknown and clear the streaks. For example, if two connectors return 200 and 503 respectively, investigate the difference before assuming the site is down. A unanimous series of failures changes a previously healthy state only at the failure threshold. Recovery uses the separate success threshold.

@@ -44,20 +44,20 @@ func exposureOwner(exposure *cfztv1alpha1.CloudflareExposure) ownership.Owner {
 	return ownership.From(exposure.UID)
 }
 
-func (r *CloudflareExposureReconciler) reconcileFailoverRole(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, routeReady bool) (*cloudflare.FailoverState, ctrl.Result, error) {
+func (r *CloudflareExposureReconciler) reconcileFailoverRole(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, promotion *promotionEvaluation) (*cloudflare.FailoverState, ctrl.Result, error) {
 	if r.SiteID == "" {
 		return nil, ctrl.Result{RequeueAfter: 30 * time.Second},
 			r.setFailoverStatusAndReady(ctx, exposure, r.failoverStatus(exposure, roleUnknown, nil), false, ReasonFailoverRequiresDistinctSiteID,
-				"spec.failover requires a distinct --site-id")
+				"spec.failover requires a distinct --site-id", promotion)
 	}
 	if !tunnel.Spec.Dns.Manage {
 		return nil, ctrl.Result{RequeueAfter: 30 * time.Second},
 			r.setFailoverStatusAndReady(ctx, exposure, r.failoverStatus(exposure, roleUnknown, nil), false, ReasonFailoverRequiresManagedDNS,
-				"spec.failover requires the referenced CloudflareTunnel to set dns.manage: true")
+				"spec.failover requires the referenced CloudflareTunnel to set dns.manage: true", promotion)
 	}
 	if tunnel.Status.TunnelId == "" {
-		result, err := r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonTunnelNotReady, "referenced CloudflareTunnel has no tunnel ID")
-		return nil, result, err
+		return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, r.setFailoverStatusAndReady(ctx, exposure, r.failoverStatus(exposure, roleUnknown, nil), false,
+			ReasonTunnelNotReady, "referenced CloudflareTunnel has no tunnel ID", promotion)
 	}
 
 	policy := exposure.Spec.Failover.PromotionPolicy
@@ -70,36 +70,57 @@ func (r *CloudflareExposureReconciler) reconcileFailoverRole(ctx context.Context
 	if forceToken == exposure.Status.Failover.LastForcePromoteToken {
 		forceToken = ""
 	}
+	if err := r.verifyPromotionAcquisition(ctx, exposure, tunnel, promotion.status.ConfigurationFingerprint, forceToken); err != nil {
+		if errors.Is(err, errPromotionInputsChanged) {
+			return nil, ctrl.Result{RequeueAfter: immediateRequeueDelay}, nil
+		}
+		return nil, ctrl.Result{}, r.failoverDecisionError(ctx, exposure, promotion, fmt.Errorf("verify current failover inputs: %w", err))
+	}
+	now := time.Now()
+	blockAcquisition, evidenceExpiresAt := promotion.acquisitionEvidence(exposure, now)
 	state, err := cfClient.Failover().Decide(ctx, cloudflare.FailoverInput{
-		SiteID:       r.SiteID,
-		Policy:       string(policy),
-		LeaseSeconds: leaseSeconds,
-		ForceToken:   forceToken,
+		SiteID:                   r.SiteID,
+		Policy:                   string(policy),
+		LeaseSeconds:             leaseSeconds,
+		ForceToken:               forceToken,
+		Evidence:                 true,
+		ConfigurationFingerprint: promotion.status.ConfigurationFingerprint,
+		RequireMatch:             requiresConfigurationMatch(exposure),
+		BlockAcquisition:         blockAcquisition,
+		EvidenceExpiresAtMillis:  evidenceExpiresAt,
 	})
 	if err != nil {
 		if errors.Is(err, cloudflare.ErrConflict) {
 			r.Recorder.Eventf(exposure, corev1.EventTypeWarning, EventLeaseConflict, "Coordinator rejected the failover group or hostname binding for %s", exposure.Spec.Hostname)
-			return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, r.setFailoverStatusAndReady(ctx, exposure, r.failoverStatus(exposure, roleUnknown, nil), false, ReasonLeaseConflict, "coordinator rejected the failover group or hostname binding")
+			return nil, ctrl.Result{RequeueAfter: 30 * time.Second}, r.setFailoverStatusAndReady(ctx, exposure, r.failoverStatus(exposure, roleUnknown, nil), false, ReasonLeaseConflict, "coordinator rejected the failover group or hostname binding", promotion)
 		}
-		statusErr := r.setFailoverStatusAndReady(ctx, exposure, r.failoverStatus(exposure, roleUnknown, nil), false, ReasonFailoverUnavailable, "unable to confirm failover role with the coordinator")
-		return nil, ctrl.Result{}, errors.Join(fmt.Errorf("decide failover role: %w", err), statusErr)
+		return nil, ctrl.Result{}, r.failoverDecisionError(ctx, exposure, promotion, fmt.Errorf("decide failover role: %w", err))
 	}
-	if state == nil {
-		return nil, ctrl.Result{}, errors.New("coordinator returned no failover decision")
+	if state == nil || !promotion.observeConfiguration(state.ConfigurationResult) {
+		return nil, ctrl.Result{}, r.failoverDecisionError(ctx, exposure, promotion, errors.New("coordinator returned no V2 configuration decision"))
 	}
-	requeue := ctrl.Result{RequeueAfter: failoverRequeueAfter(state, leaseSeconds)}
+	requeue := ctrl.Result{RequeueAfter: promotion.gateRequeue(exposure, failoverRequeueAfter(state, leaseSeconds), time.Now())}
 	switch state.Action {
-	case cloudflare.FailoverWait, cloudflare.FailoverAwaitingPromotion:
-		return nil, requeue, r.reportStandby(ctx, exposure, state, routeReady)
+	case cloudflare.FailoverWait, cloudflare.FailoverAwaitingPromotion, cloudflare.FailoverBlocked:
+		return nil, requeue, r.reportStandby(ctx, exposure, state, promotion)
 	case cloudflare.FailoverAcquire, cloudflare.FailoverRenew, cloudflare.FailoverHold:
-		if !matchesFailoverLease(state, r.SiteID, tunnel.Status.TunnelId) {
-			return nil, ctrl.Result{}, errors.New("coordinator returned an invalid primary binding")
+		if !matchesFailoverLease(state, r.SiteID, tunnel.Status.TunnelId) || (state.Action == cloudflare.FailoverAcquire && blockAcquisition) {
+			return nil, ctrl.Result{}, r.failoverDecisionError(ctx, exposure, promotion, errors.New("coordinator returned an invalid primary decision"))
 		}
 		status := r.failoverStatus(exposure, rolePrimary, state)
+		forced := state.Action == cloudflare.FailoverAcquire && forceToken != "" && forceToken != status.LastForcePromoteToken
+		if forced {
+			status.LastForcePromoteToken = forceToken
+		}
+		if err := r.setFailoverStatus(ctx, exposure, status, promotion); err != nil {
+			if errors.Is(err, errPromotionInputsChanged) {
+				return nil, ctrl.Result{RequeueAfter: immediateRequeueDelay}, nil
+			}
+			return nil, ctrl.Result{}, err
+		}
 		if state.Action == cloudflare.FailoverAcquire {
 			r.Recorder.Eventf(exposure, corev1.EventTypeNormal, EventLeaseAcquired, "Acquired failover lease for %s", exposure.Spec.Hostname)
-			if forceToken != "" && forceToken != status.LastForcePromoteToken {
-				status.LastForcePromoteToken = forceToken
+			if forced {
 				r.Recorder.Eventf(exposure, corev1.EventTypeNormal, EventForcePromoted, "Force-promoted to Primary for %s", exposure.Spec.Hostname)
 			}
 		}
@@ -110,20 +131,31 @@ func (r *CloudflareExposureReconciler) reconcileFailoverRole(ctx context.Context
 		if state.Action == cloudflare.FailoverRenew {
 			r.recordFailoverRenewal(exposure)
 		}
-		if err := r.setFailoverStatus(ctx, exposure, status); err != nil {
-			return nil, ctrl.Result{}, err
-		}
 		return state, requeue, nil
 	default:
-		return nil, ctrl.Result{}, fmt.Errorf("coordinator returned unexpected failover action %q", state.Action)
+		return nil, ctrl.Result{}, r.failoverDecisionError(ctx, exposure, promotion, fmt.Errorf("coordinator returned unexpected failover action %q", state.Action))
 	}
 }
 
+func (r *CloudflareExposureReconciler) failoverDecisionError(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, promotion *promotionEvaluation, err error) error {
+	promotion.observeConfiguration(cloudflare.ConfigurationUnknown)
+	statusErr := r.setFailoverStatusAndReady(ctx, exposure, r.failoverStatus(exposure, roleUnknown, nil), false, ReasonFailoverUnavailable, "unable to confirm failover role with the coordinator", promotion)
+	return errors.Join(err, statusErr)
+}
+
 func (r *CloudflareExposureReconciler) waitForIngress(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, publishedRoute, message string) (ctrl.Result, error) {
-	previous := exposure.Status.Failover
-	if exposure.Spec.Failover == nil || !tunnel.Spec.Dns.Manage || publishedRoute == "" || r.SiteID == "" ||
-		previous.SiteID != r.SiteID || previous.LeaseOwner != r.SiteID || previous.ObservedPrimaryTunnelID != tunnel.Status.TunnelId {
+	if exposure.Spec.Failover == nil {
 		return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonTunnelNotReady, message)
+	}
+	promotion := r.evaluatePromotion(ctx, exposure, tunnel, false)
+	requeue := ctrl.Result{RequeueAfter: promotion.gateRequeue(exposure, 30*time.Second, time.Now())}
+	markWaiting := func() error {
+		return r.updateExposurePublication(ctx, exposure, false, ReasonTunnelNotReady, message, promotion.apply)
+	}
+	previous := exposure.Status.Failover
+	if !tunnel.Spec.Dns.Manage || publishedRoute == "" || r.SiteID == "" ||
+		previous.SiteID != r.SiteID || previous.LeaseOwner != r.SiteID || previous.ObservedPrimaryTunnelID != tunnel.Status.TunnelId {
+		return requeue, markWaiting()
 	}
 
 	scope := exposureScope(exposure, tunnel.Status.TunnelId)
@@ -131,11 +163,9 @@ func (r *CloudflareExposureReconciler) waitForIngress(ctx context.Context, expos
 	lease := cfClient.Failover()
 	state, err := lease.Inspect(ctx, cloudflare.FailoverInput{SiteID: r.SiteID})
 	if err := failoverStateError(state, err); err != nil {
-		return ctrl.Result{}, errors.Join(fmt.Errorf("inspect failover lease while waiting for ingress: %w", err),
-			r.setExposureStatus(ctx, exposure, exposure.Status.Cloudflare, false, ReasonTunnelNotReady, message))
+		return ctrl.Result{}, errors.Join(fmt.Errorf("inspect failover lease while waiting for ingress: %w", err), markWaiting())
 	}
 
-	requeue := ctrl.Result{RequeueAfter: 30 * time.Second}
 	role := roleUnknown
 	if previous.Role == rolePrimary && state.Action == cloudflare.FailoverHold && matchesFailoverLease(state, r.SiteID, scope.TunnelID) {
 		// Manual with an empty force token atomically limits the decision to
@@ -145,8 +175,7 @@ func (r *CloudflareExposureReconciler) waitForIngress(ctx context.Context, expos
 			SiteID: r.SiteID, Policy: string(cfztv1alpha1.PromotionManual), LeaseSeconds: leaseSeconds,
 		})
 		if err := failoverStateError(state, err); err != nil {
-			return ctrl.Result{}, errors.Join(fmt.Errorf("renew failover lease while waiting for ingress: %w", err),
-				r.setExposureStatus(ctx, exposure, exposure.Status.Cloudflare, false, ReasonTunnelNotReady, message))
+			return ctrl.Result{}, errors.Join(fmt.Errorf("renew failover lease while waiting for ingress: %w", err), markWaiting())
 		}
 		if (state.Action == cloudflare.FailoverHold || state.Action == cloudflare.FailoverRenew) && matchesFailoverLease(state, r.SiteID, scope.TunnelID) {
 			role = rolePrimary
@@ -160,7 +189,7 @@ func (r *CloudflareExposureReconciler) waitForIngress(ctx context.Context, expos
 		role = roleStandby
 		r.recordStandbyTransition(exposure)
 	}
-	return requeue, r.setFailoverStatusAndReady(ctx, exposure, r.failoverStatus(exposure, role, state), false, ReasonTunnelNotReady, message)
+	return requeue, r.setFailoverStatusAndReady(ctx, exposure, r.failoverStatus(exposure, role, state), false, ReasonTunnelNotReady, message, &promotion)
 }
 
 func failoverStateError(state *cloudflare.FailoverState, err error) error {
@@ -195,18 +224,39 @@ func failoverRequeueAfter(state *cloudflare.FailoverState, leaseSeconds int32) t
 	return time.Duration(min(state.RetryAfterSeconds, 600)) * time.Second
 }
 
-func (r *CloudflareExposureReconciler) reportStandby(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, state *cloudflare.FailoverState, routeReady bool) error {
+func (r *CloudflareExposureReconciler) reportStandby(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, state *cloudflare.FailoverState, promotion *promotionEvaluation) error {
 	r.recordStandbyTransition(exposure)
 	status := r.failoverStatus(exposure, roleStandby, state)
 	if state.Action == cloudflare.FailoverAwaitingPromotion {
 		message := fmt.Sprintf("no live primary lease, awaiting force-promote (%s)", annotationForcePromote)
 		r.Recorder.Eventf(exposure, corev1.EventTypeWarning, EventAwaitingManualPromotion, "No live primary lease for %s. Set annotation %s to promote this site", exposure.Spec.Hostname, annotationForcePromote)
-		return r.setFailoverStatusAndReady(ctx, exposure, status, false, ReasonAwaitingPromotion, message)
+		return r.setFailoverStatusAndReady(ctx, exposure, status, false, ReasonAwaitingPromotion, message, promotion)
 	}
-	if !routeReady {
-		return r.setFailoverStatusAndReady(ctx, exposure, status, false, ReasonTunnelNotReady, waitingForIngressRoute)
+	if state.Action == cloudflare.FailoverBlocked {
+		reason, message := blockedPromotionReason(exposure, promotion)
+		return r.setFailoverStatusAndReady(ctx, exposure, status, false, reason, message, promotion)
 	}
-	return r.setFailoverStatusAndReady(ctx, exposure, status, true, ReasonStandby, fmt.Sprintf("standby awaiting failover, lease owner %s", state.Owner))
+	if !promotion.routeReady {
+		return r.setFailoverStatusAndReady(ctx, exposure, status, false, ReasonTunnelNotReady, waitingForIngressRoute, promotion)
+	}
+	return r.setFailoverStatusAndReady(ctx, exposure, status, true, ReasonStandby, fmt.Sprintf("standby awaiting failover, lease owner %s", state.Owner), promotion)
+}
+
+func blockedPromotionReason(exposure *cfztv1alpha1.CloudflareExposure, promotion *promotionEvaluation) (string, string) {
+	reason := promotion.status.ConfigurationReason
+	if reason == ReasonConfigurationMismatch {
+		return reason, configurationMessage(reason)
+	}
+	if status, gateReason, _ := summarizeReadinessGates(exposure.Spec.Failover.ReadinessGates, promotion.status.ReadinessGates, time.Now()); status != metav1.ConditionTrue {
+		return gateReason, readinessGateMessage(gateReason)
+	}
+	if !promotion.routeReady {
+		return ReasonTunnelNotReady, waitingForIngressRoute
+	}
+	if reason == ReasonConfigurationMatch && len(exposure.Spec.Failover.ReadinessGates) > 0 {
+		return ReasonReadinessGatesUnknown, "The coordinator could not authorize acquisition with the current gate evidence"
+	}
+	return reason, configurationMessage(reason)
 }
 
 func (r *CloudflareExposureReconciler) recordStandbyTransition(exposure *cfztv1alpha1.CloudflareExposure) {
@@ -256,25 +306,32 @@ func (r *CloudflareExposureReconciler) recordFailoverStatus(exposure *cfztv1alph
 	}
 }
 
-func (r *CloudflareExposureReconciler) setFailoverStatus(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, status cfztv1alpha1.ExposureFailoverStatus) error {
-	return r.updateExposureStatus(ctx, exposure, func(latest *cfztv1alpha1.CloudflareExposure) {
+func (r *CloudflareExposureReconciler) setFailoverStatus(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, status cfztv1alpha1.ExposureFailoverStatus, promotion *promotionEvaluation) error {
+	return r.updateExposureStatus(ctx, exposure, true, func(latest *cfztv1alpha1.CloudflareExposure) {
 		r.recordFailoverStatus(latest, status, false)
 		roleChanged := latest.Status.Failover.Role != status.Role
 		latest.Status.Failover = status
-		if roleChanged && latest.Spec.HealthCheck != nil && latest.DeletionTimestamp.IsZero() {
+		promotion.apply(latest)
+		now := time.Now()
+		setPromotionConditions(latest, now)
+		if latest.Spec.HealthCheck == nil {
+			setUnprobedFailoverEligibility(latest, now)
+			return
+		}
+		if roleChanged && latest.DeletionTimestamp.IsZero() {
 			setExposureCondition(latest, ConditionPublicationReady, metav1.ConditionUnknown, reasonPublicationPending, "Waiting for publication in the current failover role")
 			setHealthDNSCondition(latest, false, false)
-			now := time.Now()
-			discardStaleHealthObservation(latest, now)
-			setHealthReadiness(latest, now)
 		}
+		discardStaleHealthObservation(latest, now)
+		setHealthReadiness(latest, now)
 	})
 }
 
-func (r *CloudflareExposureReconciler) setFailoverStatusAndReady(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, status cfztv1alpha1.ExposureFailoverStatus, ready bool, reason, message string) error {
+func (r *CloudflareExposureReconciler) setFailoverStatusAndReady(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, status cfztv1alpha1.ExposureFailoverStatus, ready bool, reason, message string, promotion *promotionEvaluation) error {
 	return r.updateExposurePublication(ctx, exposure, ready, reason, message, func(latest *cfztv1alpha1.CloudflareExposure) {
 		r.recordFailoverStatus(latest, status, reason == ReasonAwaitingPromotion)
 		latest.Status.Failover = status
 		latest.Status.Cloudflare.PublicHostnameRouteHash = exposure.Status.Cloudflare.PublicHostnameRouteHash
+		promotion.apply(latest)
 	})
 }
