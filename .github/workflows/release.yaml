@@ -40,20 +40,6 @@ jobs:
       image_name: ${{ steps.version.outputs.image_name }}
       image_tags: ${{ steps.version.outputs.image_tags }}
       chart_package_name: ${{ steps.version.outputs.chart_package_name }}
-    env:
-      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-      CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-      CF_COORDINATOR_URL: ${{ vars.CF_COORDINATOR_URL }}
-      CF_COORDINATOR_TOKEN: ${{ secrets.CF_COORDINATOR_TOKEN }}
-      CF_COORDINATOR_SITE_ID: ${{ vars.CF_COORDINATOR_SITE_ID }}
-      CF_COORDINATOR_PEER_TOKEN: ${{ secrets.CF_COORDINATOR_PEER_TOKEN }}
-      CF_COORDINATOR_PEER_SITE_ID: ${{ vars.CF_COORDINATOR_PEER_SITE_ID }}
-      CF_SMOKE_FAILOVER_GROUP: ${{ vars.CF_SMOKE_FAILOVER_GROUP }}
-      CF_SMOKE_FAILOVER_HOSTNAME: ${{ vars.CF_SMOKE_FAILOVER_HOSTNAME }}
-      CF_TEST_ZONE: ${{ secrets.CF_TEST_ZONE || vars.CF_TEST_ZONE }}
-      CF_ZONE_ID: ${{ secrets.CF_ZONE_ID || vars.CF_ZONE_ID }}
-      CF_SMOKE_ROUTE_CIDR: ${{ vars.CF_SMOKE_ROUTE_CIDR }}
-      CF_SMOKE_ROUTE_CONFLICT_CIDR: ${{ vars.CF_SMOKE_ROUTE_CONFLICT_CIDR }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,6 +133,12 @@ jobs:
           make helm-sync-crds
           git diff --exit-code
 
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: coordinator/package-lock.json
+
       - name: unit + envtest
         run: make test
 
@@ -202,7 +194,27 @@ jobs:
       - name: delete chart smoke kind cluster
         run: kind delete cluster --name "${KIND_CLUSTER}"
 
+      - name: install coordinator dependencies
+        working-directory: coordinator
+        run: npm ci
+
+      - name: deploy disposable Cloudflare coordinator
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || secrets.CF_API_TOKEN }}
+          CF_TEST_ZONE: ${{ secrets.CF_TEST_ZONE || vars.CF_TEST_ZONE }}
+          CF_ZONE_ID: ${{ secrets.CF_ZONE_ID || vars.CF_ZONE_ID }}
+        run: bash hack/live-ci-worker.sh setup
+
       - name: validate Cloudflare smoke environment
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_TEST_ZONE: ${{ secrets.CF_TEST_ZONE || vars.CF_TEST_ZONE }}
+          CF_ZONE_ID: ${{ secrets.CF_ZONE_ID || vars.CF_ZONE_ID }}
+          CF_SMOKE_ROUTE_CIDR: ${{ vars.CF_SMOKE_ROUTE_CIDR || '100.90.207.0/24' }}
+          CF_SMOKE_ROUTE_CONFLICT_CIDR: ${{ vars.CF_SMOKE_ROUTE_CONFLICT_CIDR || '100.90.208.0/24' }}
         run: go test -tags=live ./test/live -run '^TestCloudflarePreflight$' -count=1 -timeout=5m -v
 
       - name: create live smoke kind cluster
@@ -216,10 +228,24 @@ jobs:
 
       - name: live smoke candidate against Cloudflare
         env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_TEST_ZONE: ${{ secrets.CF_TEST_ZONE || vars.CF_TEST_ZONE }}
+          CF_ZONE_ID: ${{ secrets.CF_ZONE_ID || vars.CF_ZONE_ID }}
+          CF_SMOKE_ROUTE_CIDR: ${{ vars.CF_SMOKE_ROUTE_CIDR || '100.90.207.0/24' }}
+          CF_SMOKE_ROUTE_CONFLICT_CIDR: ${{ vars.CF_SMOKE_ROUTE_CONFLICT_CIDR || '100.90.208.0/24' }}
           CHART_REF: ./dist/${{ steps.version.outputs.chart_package_name }}
           IMAGE_REPOSITORY: ${{ env.CANDIDATE_IMAGE_REPOSITORY }}
           IMAGE_TAG: ${{ env.CANDIDATE_IMAGE_TAG }}
         run: go test -tags=live ./test/live -run '^Test(CloudflareLifecycle|FailoverLifecycle)$' -count=1 -timeout=30m -v
+
+      - name: delete disposable Cloudflare coordinator
+        if: ${{ always() && steps.version.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || secrets.CF_API_TOKEN }}
+        run: bash hack/live-ci-worker.sh cleanup
 
       - name: upload release chart package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

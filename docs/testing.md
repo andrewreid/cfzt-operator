@@ -195,7 +195,7 @@ The live test requires a failed source endpoint check, replay of the recorded fa
 
 ### Required Cloudflare Setup
 
-Local runs use an existing coordinator with authorized test sites. Automatic PR runs provision their own coordinator from the checkout. Copy `.env.live.example` to `.env.live` to run locally.
+Local runs use an existing coordinator with authorized test sites. The live smoke and release workflows provision a disposable coordinator from the checkout. Copy `.env.live.example` to `.env.live` to run locally.
 
 ```sh
 cp .env.live.example .env.live
@@ -356,36 +356,17 @@ Go test cleanup runs before the workflow deletes the per-attempt Worker. The del
 
 ### Release Workflow
 
-`.github/workflows/release.yaml` is manually triggered with a version input such as `0.2.3`. It does not publish from tag pushes. The workflow validates the requested version, then runs all release gates before creating the git tag, pushing GHCR artifacts, or creating the GitHub Release:
+Dispatch `.github/workflows/release.yaml` from `main` with a version such as `0.2.3`. The workflow validates the version and runs the release gates in this order.
 
-- `go vet`, `make lint` (including the custom golangci-lint plugins and cache clean), generated drift check, `make test`, and `helm lint`.
-- Package the candidate Helm chart with the requested version.
-- Build a local candidate image and install the packaged candidate chart into kind.
-- Run `TestCloudflarePreflight`.
-- Create a fresh kind cluster, load the local candidate image, and run `TestCloudflareLifecycle` and `TestFailoverLifecycle` against the packaged candidate chart and real Cloudflare.
-- Only after those gates pass, create the `v<version>` git tag, build the final multi-arch image on native `linux/amd64` and `linux/arm64` GitHub runners, merge the pushed digests into the release image tags, push the Helm chart, verify both published artifacts, and create the GitHub Release.
+1. Run `make security`, `go vet`, `make lint` (including the custom golangci-lint plugins and cache clean), and the generated drift check. Set up Node 24 before `make test`, then run `helm lint`.
+2. Package the candidate Helm chart with the requested version, build the local candidate image, and smoke test them in kind.
+3. Install the locked coordinator dependencies with `npm ci`, deploy a disposable Worker from the checkout, and run `TestCloudflarePreflight`. Setup generates and masks the two site tokens and provisions a fresh failover group and hostname for the attempt.
+4. Create a fresh kind cluster, load the candidate image, and run `TestCloudflareLifecycle` and `TestFailoverLifecycle` against the packaged chart and real Cloudflare. The Worker deletion step runs after the smoke tests and also runs if setup or a test fails.
+5. After the gates pass, build and scan images on native `linux/amd64` and `linux/arm64` GitHub runners, then merge the pushed digests into the release image tags. Verify the image, push and verify the Helm chart, then create or reuse the `v<version>` Git tag and create the GitHub Release.
 
-The release workflow reads the account and existing coordinator configuration from these repository secrets and variables.
+Release uses the same repository settings and disposable Cloudflare account as the [live smoke workflow](#live-smoke-workflow). Configure the account ID, management token, and test zone there, and enable the account's `workers.dev` subdomain. When using a separate `CLOUDFLARE_API_TOKEN` for Worker deployment and deletion, grant it the Worker permissions in the table above. Set `CF_ZONE_ID` if the management token cannot list zones. The optional private-route CIDRs default to `100.90.207.0/24` and `100.90.208.0/24`. The setup step supplies the coordinator URL, site IDs and tokens, and failover group and hostname to the tests.
 
-```text
-secrets.CF_ACCOUNT_ID
-secrets.CF_API_TOKEN
-secrets.CF_COORDINATOR_TOKEN
-secrets.CF_COORDINATOR_PEER_TOKEN
-vars.CF_COORDINATOR_PEER_SITE_ID
-vars.CF_SMOKE_FAILOVER_GROUP
-vars.CF_SMOKE_FAILOVER_HOSTNAME
-vars.CF_COORDINATOR_URL
-vars.CF_COORDINATOR_SITE_ID
-secrets.CF_TEST_ZONE or vars.CF_TEST_ZONE
-secrets.CF_ZONE_ID or vars.CF_ZONE_ID
-vars.CF_SMOKE_ROUTE_CIDR
-vars.CF_SMOKE_ROUTE_CONFLICT_CIDR
-```
-
-`CF_ZONE_ID` is optional only when the token can list zones. The route CIDR values are optional and default to the CGNAT ranges documented above. If preflight fails while resolving the zone or checking route collisions, fix the repository secret or variable before changing the harness.
-
-The release workflow tests these candidate settings before publication:
+The release lifecycle tests use these candidate settings.
 
 ```text
 CHART_REF=./dist/cfzt-operator-<version>.tgz
