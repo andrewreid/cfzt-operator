@@ -94,7 +94,7 @@ function acquire(state, scope, site, evidence, health, now, seconds, force) {
   return { next, action: "Acquire", retry: Math.ceil(seconds / 2), decision: "Serving", consumeForce: force };
 }
 
-export function decideHealth(state, scope, site, evidence, health, { live, own, force, nowMillis, seconds }) {
+export function decideHealth(state, scope, site, evidence, health, { live, own, force, switchover, nowMillis, seconds }) {
   const now = Math.floor(nowMillis / 1000);
   const assessment = health.expiresAtMillis > nowMillis ? health.healthState : "Unknown";
   const retry = Math.ceil(seconds / 2);
@@ -108,7 +108,7 @@ export function decideHealth(state, scope, site, evidence, health, { live, own, 
   if (!canMigrate || !acquisitionAllowed(state, evidence, live, own, force)) {
     return { next: dropCandidate(state, site.id), action: "Blocked", retry: retryLive, decision: "ConfigurationBlocked" };
   }
-  if (force) return acquire(state, scope, site, evidence, health, now, seconds, force);
+  if (force || switchover) return acquire(state, scope, site, evidence, health, now, seconds, force);
 
   const cooldown = cooldownUntil(state, site, now);
   if (cooldown) {

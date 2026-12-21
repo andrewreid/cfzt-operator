@@ -20,7 +20,7 @@ Generate a high-entropy token and its SHA-256 digest for each site. Give the fir
 node -e 'const {createHash, randomBytes} = require("node:crypto"); const token = randomBytes(32).toString("base64url"); console.log(token); console.log(createHash("sha256").update(token).digest("hex"))'
 ```
 
-Store the site configuration as the `SITES_JSON` Worker secret. Use an array of entries like the example below. `suffixes` authorizes the exact suffix and DNS names below it, including a leading-label wildcard. Use `groups: []` for a standalone site. `policyAdmin` grants account policy management, `force` grants emergency promotion for permitted groups, and `groupAdmin` grants the ability to retire a permitted group's hostname reservation. Each is optional and defaults to `false`. To change a site's token, update its digest and the Kubernetes Secret together. Restart the deployment if its configured site ID or coordinator endpoint changes.
+Store the site configuration as the `SITES_JSON` Worker secret. Use an array of entries like the example below. `suffixes` authorizes the exact suffix and DNS names below it, including a leading-label wildcard. Use `groups: []` for a standalone site. `policyAdmin` grants account policy management, `force` grants emergency promotion for permitted groups, `switchover` lets a primary initiate a planned transfer, and `groupAdmin` grants the ability to retire a permitted group's hostname reservation. Each is optional and defaults to `false`. To change a site's token, update its digest and the Kubernetes Secret together. Restart the deployment if its configured site ID or coordinator endpoint changes.
 
 ```json
 [
@@ -52,6 +52,8 @@ npm exec wrangler -- secret put SITES_JSON
 ```
 
 Use the deployed HTTPS URL for `--coordinator-url` or Helm `coordinator.url`. Set the operator site ID to its entry's `id` and configure its Kubernetes Secret with `accountId` and `coordinatorToken`.
+
+For [planned switchovers](../docs/switchover.md), grant `"switchover": true` explicitly on each initiating site. The Worker verifies the managed CNAME and requests `/.well-known/cfzt-site` at the public hostname before and after transfer. For protected endpoints, configure the optional hostname-to-service-token mapping in `SWITCHOVER_ACCESS_JSON` with `npm exec wrangler -- secret put SWITCHOVER_ACCESS_JSON`. Use separate credentials scoped to verification and follow the endpoint contract in the runbook.
 
 ## Migrate
 

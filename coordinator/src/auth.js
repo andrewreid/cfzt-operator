@@ -1,5 +1,5 @@
 import { Fault } from "./fault.js";
-import { canonicalHostname, isGroup, isID, isObject } from "./validation.js";
+import { authorizesHostname, canonicalHostname, isGroup, isID, isObject } from "./validation.js";
 
 function configuredSites(env) {
   if (!isID(env.ACCOUNT_ID) || typeof env.SITES_JSON !== "string") throw new Fault("Unavailable");
@@ -16,7 +16,7 @@ function configuredSites(env) {
       }
       const suffixes = entry.suffixes.map(canonicalHostname);
       if (suffixes.some((suffix) => suffix.startsWith("*.")) ||
-          [entry.policyAdmin, entry.force, entry.groupAdmin].some((flag) => flag !== undefined && typeof flag !== "boolean")) {
+          [entry.policyAdmin, entry.force, entry.groupAdmin, entry.switchover].some((flag) => flag !== undefined && typeof flag !== "boolean")) {
         throw new Error();
       }
       ids.add(entry.id);
@@ -28,12 +28,21 @@ function configuredSites(env) {
         policyAdmin: entry.policyAdmin === true,
         force: entry.force === true,
         groupAdmin: entry.groupAdmin === true,
+        switchover: entry.switchover === true,
         digest: Uint8Array.from(entry.tokenSHA256.match(/../g), (byte) => Number.parseInt(byte, 16)),
       };
     });
   } catch {
     throw new Fault("Unavailable");
   }
+}
+
+export function authorizesSwitchover(env, scope, sourceID, targetID) {
+  const sites = configuredSites(env);
+  const permitsScope = (site) => site?.groups.includes(scope.Group) && authorizesHostname(site, scope.Hostname);
+  const source = sites.find((site) => site.id === sourceID);
+  const target = sites.find((site) => site.id === targetID);
+  return source?.switchover === true && permitsScope(source) && permitsScope(target);
 }
 
 function equalDigests(left, right) {

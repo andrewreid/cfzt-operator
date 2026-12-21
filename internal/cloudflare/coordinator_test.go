@@ -163,6 +163,8 @@ func TestCoordinatorHealthAwareRequiresVersionedResponse(t *testing.T) {
 func TestCoordinatorWireFormat(t *testing.T) {
 	scope := Scope{Kind: scopeKindExposure, UID: "exposure-uid", Hostname: testFailoverHostname, Group: testFailoverGroup, TunnelID: testWireTunnelID, Generation: 7}
 	ctx := WithScope(t.Context(), scope)
+	switchoverScope := scope
+	switchoverScope.ConfigurationFingerprint = evidenceA
 	for _, tc := range []struct {
 		op             string
 		scope          Scope
@@ -296,6 +298,21 @@ func TestCoordinatorWireFormat(t *testing.T) {
 			},
 		},
 		{
+			op: switchoverOp, scope: switchoverScope,
+			requestFields:  `{"Input":{"Action":"Poll","RequestID":"request-1","TargetSite":"peer","DeadlineMillis":1030000}}`,
+			responseResult: `{"Phase":"Verifying","Reason":"WaitingForConfirmation","TargetTunnelID":"peer-tunnel","TargetGeneration":8}`,
+			call: func(client Client) error {
+				state, err := client.Failover().Switchover(WithScope(ctx, switchoverScope), SwitchoverInput{
+					Action: SwitchoverPoll, RequestID: "request-1", TargetSite: testSitePeer, DeadlineMillis: 1030000, SiteID: testLocalSite,
+				})
+				want := SwitchoverState{Phase: SwitchoverVerifying, Reason: "WaitingForConfirmation", TargetTunnelID: testPeerTunnelID, TargetGeneration: 8}
+				if err == nil && *state != want {
+					t.Errorf("decoded switchover %#v, want %#v", state, want)
+				}
+				return err
+			},
+		},
+		{
 			op: "TunnelRoutes.CleanupPending", scope: Scope{Kind: scopeKindTunnelRoute, UID: testRouteUID},
 			requestFields: `{}`, responseResult: testNullResult,
 			call: func(client Client) error {
@@ -339,6 +356,24 @@ func TestCoordinatorWireFormat(t *testing.T) {
 				t.Fatalf("%s: %v", tc.op, err)
 			}
 		})
+	}
+}
+
+func TestCoordinatorSwitchoverRejectsSuccessWithoutNewEpoch(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"Result":{"Phase":"Succeeded","Reason":"SwitchoverVerified","TargetTunnelID":"peer-tunnel","TargetGeneration":7}}`)
+	}))
+	t.Cleanup(server.Close)
+	client := coordinatorForTest(t, server, "account", testSiteHome, wireTestCredential)
+	ctx := WithScope(t.Context(), Scope{
+		Kind: scopeKindExposure, UID: testHomeExposureUID, Hostname: testFailoverHostname, Group: testFailoverGroup,
+		TunnelID: testHomeTunnelID, Generation: 7, ConfigurationFingerprint: evidenceA,
+	})
+	state, err := client.Failover().Switchover(ctx, SwitchoverInput{
+		Action: SwitchoverPoll, RequestID: testSwitchoverID, TargetSite: testSitePeer, DeadlineMillis: testSwitchoverDeadlineMS,
+	})
+	if state != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Switchover = %#v, %v, want ErrUnavailable", state, err)
 	}
 }
 

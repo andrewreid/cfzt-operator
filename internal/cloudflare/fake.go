@@ -33,6 +33,8 @@ type FakeClient struct {
 	failoverNow               func() time.Time
 	failoverGroups            map[string]*fakeFailoverGroup
 	failoverTunnelSites       map[string]string
+	switchovers               map[fakeSwitchoverKey]*fakeSwitchover
+	switchoverEndpointProof   map[string]bool
 	standaloneClaims          map[string]string
 	standaloneResources       map[fakeStandaloneIdentity]fakePublicResources
 	retiredStandalone         map[fakeStandaloneIdentity]struct{}
@@ -56,6 +58,8 @@ func NewFake() *FakeClient {
 		failoverNow:               time.Now,
 		failoverGroups:            make(map[string]*fakeFailoverGroup),
 		failoverTunnelSites:       make(map[string]string),
+		switchovers:               make(map[fakeSwitchoverKey]*fakeSwitchover),
+		switchoverEndpointProof:   make(map[string]bool),
 		standaloneClaims:          make(map[string]string),
 		standaloneResources:       make(map[fakeStandaloneIdentity]fakePublicResources),
 		retiredStandalone:         make(map[fakeStandaloneIdentity]struct{}),

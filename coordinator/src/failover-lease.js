@@ -1,6 +1,18 @@
 import { Fault } from "./fault.js";
 import { propose } from "./failover-evidence.js";
 
+export function hostKey(scope) {
+  return `host:${scope.Hostname}`;
+}
+
+export function groupKey(scope) {
+  return `group:${scope.Group}`;
+}
+
+export function isLive(state, now) {
+  return Boolean(state?.owner && state.expiresAt > now);
+}
+
 export function nextGeneration(state) {
   const generation = (state?.generation ?? 0) + 1;
   if (!Number.isSafeInteger(generation)) throw new Fault("Unavailable");

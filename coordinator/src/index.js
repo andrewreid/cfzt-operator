@@ -96,7 +96,8 @@ export class AccountCoordinator {
 
   async fetch(request) {
     // The private binding receives the allowlist entry selected by authentication.
-    const deadline = Date.now() + requestBudgetMs;
+    const startedAt = Date.now();
+    const deadline = startedAt + requestBudgetMs;
     try {
       const { req, site } = await request.json();
       // Storage input gates permit interleaving during remote I/O. Each request
@@ -104,7 +105,7 @@ export class AccountCoordinator {
       await this.#acquire(leaseOperations.has(req.Op));
       try {
         if (Date.now() >= deadline) throw new Fault("Unavailable");
-        return success(await dispatch(this.storage, { ...this.env, cfDeadline: deadline }, req, site));
+        return success(await dispatch(this.storage, { ...this.env, cfDeadline: deadline, cfRequestStartedAt: startedAt }, req, site));
       } finally {
         this.#release();
       }

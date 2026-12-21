@@ -12,15 +12,16 @@ import (
 type fakeFailover struct{ fc *FakeClient }
 
 type fakeFailoverGroup struct {
-	hostname  string
-	uid       string
-	state     FailoverState
-	released  bool
-	retired   map[fakeExposureIdentity]string
-	forces    map[fakeForceToken]struct{}
-	resources fakePublicResources
-	evidence  fakeConfigurationEvidence
-	health    fakeFailoverHealth
+	hostname   string
+	uid        string
+	state      FailoverState
+	released   bool
+	retired    map[fakeExposureIdentity]string
+	forces     map[fakeForceToken]struct{}
+	resources  fakePublicResources
+	evidence   fakeConfigurationEvidence
+	health     fakeFailoverHealth
+	switchover *fakeSwitchover
 }
 
 type fakePublicResources uint8

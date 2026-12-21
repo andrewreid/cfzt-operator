@@ -146,6 +146,10 @@ func (unavailableFailover) Release(context.Context, FailoverInput) (*FailoverSta
 	return nil, ErrUnavailable
 }
 
+func (unavailableFailover) Switchover(context.Context, SwitchoverInput) (*SwitchoverState, error) {
+	return nil, ErrUnavailable
+}
+
 // withRetry waits for the rate limiter then calls fn, retrying on 429 / 5xx
 // with exponential backoff + jitter up to maxRetries attempts.
 func (c *RealClient) withRetry(ctx context.Context, fn func() error) error {

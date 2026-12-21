@@ -44,10 +44,14 @@ async function accountZones(env) {
     && isID(zone.id) && typeof zone.name === "string" && zone.name.length > 0);
 }
 
-async function resolveZone(env, hostname) {
+async function zonesForHost(env, hostname) {
   const zones = await accountZones(env);
   return zones.filter((zone) => hostnameWithin(hostname, lookupHostname(zone.name)))
-    .sort((left, right) => lookupHostname(right.name).length - lookupHostname(left.name).length)[0];
+    .sort((left, right) => lookupHostname(right.name).length - lookupHostname(left.name).length);
+}
+
+async function resolveZone(env, hostname) {
+  return (await zonesForHost(env, hostname))[0];
 }
 
 function zoneResult(zone) {
@@ -110,11 +114,45 @@ function dnsPath(zoneID) {
   return `/zones/${zoneID}/dns_records`;
 }
 
-async function recordsAt(env, zoneID, hostname) {
+function listCNAMEsAt(env, zoneID, hostname) {
   const query = new URLSearchParams({ "name.exact": hostname, type: dnsType });
-  const records = await list(env, `${dnsPath(zoneID)}?${query}`);
+  return list(env, `${dnsPath(zoneID)}?${query}`);
+}
+
+async function recordsAt(env, zoneID, hostname) {
+  const records = await listCNAMEsAt(env, zoneID, hostname);
   return records.filter((record) => isID(record?.id) && record.type === dnsType
     && lookupHostname(record.name) === hostname);
+}
+
+export async function hasManagedTunnelCNAME(storage, env, hostname, group, tunnelID) {
+  const [zone, next] = await zonesForHost(env, hostname);
+  if (zone?.type !== "full" || zone.status !== "active" || zone.paused === true
+    || lookupHostname(zone.name) === lookupHostname(next?.name)
+    || !await isUndelegated(env, zone, hostname)) return false;
+  const records = await listCNAMEsAt(env, zone.id, hostname);
+  const [record] = records;
+  const owner = { hostname, group };
+  return records.length === 1 && isID(record?.id) && ownsDNS(record, owner)
+    && record.proxied === true && lookupHostname(record.content) === `${tunnelID.toLowerCase()}.cfargotunnel.com`
+    && await knownOwnerMatches(storage, owner, "dns", record.id);
+}
+
+async function isUndelegated(env, zone, hostname) {
+  const apex = canonicalHostname(zone.name);
+  const records = await list(env, `${dnsPath(zone.id)}?type=NS`);
+  const ids = new Set();
+  for (const record of records) {
+    if (!isID(record?.id) || record.type !== "NS" || ids.has(record.id)) return false;
+    const name = canonicalHostname(record.name);
+    const content = canonicalHostname(record.content);
+    if (name.startsWith("*.") || content.startsWith("*.") || !hostnameWithin(name, apex)) return false;
+    // Apex NS records describe this zone. NS records below it may delegate the
+    // hostname to another DNS service, making this zone's CNAME non-authoritative.
+    if (name !== apex && hostnameWithin(hostname, name)) return false;
+    ids.add(record.id);
+  }
+  return true;
 }
 
 async function readOrMissing(env, path) {

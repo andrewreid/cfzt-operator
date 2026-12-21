@@ -418,6 +418,7 @@ const (
 	decideFailoverV2Op = "Failover.DecideV2"
 	decideFailoverV3Op = "Failover.DecideV3"
 	confirmFailoverOp  = "Failover.Confirm"
+	switchoverOp       = "Failover.Switchover"
 )
 
 func (f coordinatorFailover) Decide(ctx context.Context, in FailoverInput) (*FailoverState, error) {
@@ -535,4 +536,19 @@ func (f coordinatorFailover) Release(ctx context.Context, in FailoverInput) (*Fa
 		}{in.CheckDNS, in.CheckAccess}
 	}
 	return coordinatorValue[FailoverState](ctx, f.client, req)
+}
+
+func (f coordinatorFailover) Switchover(ctx context.Context, in SwitchoverInput) (*SwitchoverState, error) {
+	scope := scopeFromContext(ctx)
+	if !in.valid(scope, f.client.siteID) {
+		return nil, ErrInvalid
+	}
+	state, err := coordinatorValue[SwitchoverState](ctx, f.client, coordinatorRequest{Op: switchoverOp, Input: in})
+	if err != nil {
+		return nil, err
+	}
+	if !state.valid(scope) {
+		return nil, ErrUnavailable
+	}
+	return state, nil
 }

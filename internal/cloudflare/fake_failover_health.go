@@ -117,6 +117,15 @@ func (g *fakeFailoverGroup) decideHealthCandidate(
 	if forced {
 		return g.acquireHealthAware(scope, in, now, seconds)
 	}
+	if request := g.switchover; request != nil && request.state.Phase == SwitchoverAwaitingTarget &&
+		request.input.TargetSite == in.SiteID && request.input.DeadlineMillis > nowMillis && request.sourceServing(g, now, nowMillis) {
+		state := g.acquireHealthAware(scope, in, now, seconds)
+		request.targetUID = scope.UID
+		request.state.TargetTunnelID = scope.TunnelID
+		request.state.TargetGeneration = state.Generation
+		request.setPhase(SwitchoverVerifying, "WaitingForConfirmation")
+		return state
+	}
 	if h.cooldowns[in.SiteID] > now {
 		delete(h.election.candidates, in.SiteID)
 		return g.healthDecision(in, FailoverBlocked, HealthDecisionCooldown, now, min(5, h.cooldowns[in.SiteID]-now))

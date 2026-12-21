@@ -85,6 +85,7 @@ async function request(env, url, method, body, deadline, publicationDeadline = I
     if (Date.now() >= publicationDeadline) throw new Fault("Conflict");
     await take(limiter, Math.min(deadline, publicationDeadline));
     // Ownership requests are serialized, but attested health can expire while waiting for an upstream slot.
+    if (Date.now() >= deadline) throw new Fault("Unavailable");
     if (Date.now() >= publicationDeadline) throw new Fault("Conflict");
     let code = "Unavailable";
     let routeCreateRejected = false;

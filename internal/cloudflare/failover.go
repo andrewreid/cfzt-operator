@@ -1,6 +1,13 @@
 package cloudflare
 
-import "context"
+import (
+	"context"
+	"regexp"
+	"strings"
+	"unicode"
+
+	"k8s.io/apimachinery/pkg/util/validation"
+)
 
 const (
 	FailoverAcquire                = "Acquire"
@@ -83,11 +90,93 @@ type FailoverState struct {
 	CutoverPending      bool   `json:",omitempty"`
 }
 
+const (
+	SwitchoverStart          = "Start"
+	SwitchoverPoll           = "Poll"
+	SwitchoverCancel         = "Cancel"
+	SwitchoverAwaitingTarget = "AwaitingTarget"
+	SwitchoverVerifying      = "Verifying"
+	SwitchoverSucceeded      = "Succeeded"
+	SwitchoverFailed         = "Failed"
+	SwitchoverTimedOut       = "TimedOut"
+	SwitchoverUncertain      = "Uncertain"
+	SwitchoverCancelled      = "Cancelled"
+)
+
+// SwitchoverInput controls a planned handoff. Retries use the same request ID,
+// deadline (Unix milliseconds), target, and source Scope. SiteID identifies the
+// caller in the fake. The coordinator uses the authenticated site identity.
+type SwitchoverInput struct {
+	Action         string
+	RequestID      string
+	TargetSite     string
+	DeadlineMillis int64
+	SiteID         string `json:"-"`
+}
+
+// SwitchoverState reports the durable result of a planned handoff.
+type SwitchoverState struct {
+	Phase            string
+	Reason           string
+	TargetTunnelID   string
+	TargetGeneration int64
+}
+
+func (in SwitchoverInput) valid(scope Scope, site string) bool {
+	switch in.Action {
+	case SwitchoverStart, SwitchoverPoll, SwitchoverCancel:
+	default:
+		return false
+	}
+	return coordinatorIdentifier.MatchString(in.RequestID) && coordinatorIdentifier.MatchString(in.TargetSite) &&
+		in.TargetSite != site && in.DeadlineMillis > 0 && in.DeadlineMillis <= maxWireInteger &&
+		scope.Kind == scopeKindExposure && !scope.Cleanup && coordinatorIdentifier.MatchString(scope.UID) &&
+		coordinatorIdentifier.MatchString(scope.TunnelID) && scope.Generation > 0 && scope.Generation <= maxWireInteger &&
+		len(scope.Group) >= 3 && len(validation.IsDNS1123Label(scope.Group)) == 0 && validSwitchoverHostname(scope.Hostname) &&
+		scope.ConfigurationFingerprint != "" &&
+		validConfigurationFingerprint(scope.ConfigurationFingerprint)
+}
+
+func validSwitchoverHostname(hostname string) bool {
+	if strings.IndexFunc(hostname, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
+		return false
+	}
+	hostname = strings.ToLower(strings.TrimSuffix(hostname, "."))
+	labels := strings.Split(hostname, ".")
+	if len(hostname) > 253 || len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if len(validation.IsDNS1123Label(label)) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+var switchoverReasonPattern = regexp.MustCompile(`^[A-Z][A-Za-z0-9]{0,63}$`)
+
+func (s SwitchoverState) valid(source Scope) bool {
+	if !switchoverReasonPattern.MatchString(s.Reason) {
+		return false
+	}
+	switch s.Phase {
+	case SwitchoverVerifying, SwitchoverSucceeded, SwitchoverUncertain:
+		return coordinatorIdentifier.MatchString(s.TargetTunnelID) && s.TargetTunnelID != source.TunnelID &&
+			s.TargetGeneration > source.Generation && s.TargetGeneration <= maxWireInteger
+	case SwitchoverAwaitingTarget, SwitchoverFailed, SwitchoverTimedOut, SwitchoverCancelled:
+		return s.TargetTunnelID == "" && s.TargetGeneration == 0
+	default:
+		return false
+	}
+}
+
 type Failover interface {
 	Decide(ctx context.Context, in FailoverInput) (*FailoverState, error)
 	Confirm(ctx context.Context, in FailoverInput) (*FailoverState, error)
 	Inspect(ctx context.Context, in FailoverInput) (*FailoverState, error)
 	Release(ctx context.Context, in FailoverInput) (*FailoverState, error)
+	Switchover(ctx context.Context, in SwitchoverInput) (*SwitchoverState, error)
 }
 
 func (in FailoverInput) validHealthAwareInput() bool {

@@ -1,8 +1,9 @@
 import { Fault } from "./fault.js";
 import { acquisitionAllowed, configurationResult, evidenceResult, hasFingerprint, parseEvidence, propose } from "./failover-evidence.js";
 import { canPublish, cooldownUntil, decideHealth, parseHealth, publicationDeadline } from "./failover-health.js";
-import { acquireOwner, nextGeneration, renewOwner } from "./failover-lease.js";
+import { acquireOwner, groupKey, hostKey, isLive, nextGeneration, renewOwner } from "./failover-lease.js";
 import { assertPublicReleased, publish } from "./public.js";
+import { pendingSwitchover, switchover, transferSwitchover } from "./switchover.js";
 import { tunnels } from "./tunnels.js";
 import { authorizesHostname, canonicalHostname, isGroup, isID, isObject } from "./validation.js";
 
@@ -16,7 +17,7 @@ const operations = new Map([
     "Zones.Resolve", "Zones.List", "DNSRecords.List", "DNSRecords.Create", "DNSRecords.Update", "DNSRecords.Delete",
     "AccessApplications.List", "AccessApplications.Create", "AccessApplications.Update", "AccessApplications.Delete",
     "AccessTags.Ensure", "AccessTags.Delete", "Failover.Decide", "Failover.DecideV2", "Failover.DecideV3", "Failover.Confirm",
-    "Failover.Inspect", "Failover.Release", "Groups.Unreserve",
+    "Failover.Inspect", "Failover.Release", "Failover.Switchover", "Groups.Unreserve",
   ]],
 ]);
 
@@ -56,14 +57,6 @@ function scopedRequest(env, req, site) {
   return { ...req, Scope: { ...scope, Hostname: hostname, Group: group, Generation: generation } };
 }
 
-function hostKey(scope) {
-  return `host:${scope.Hostname}`;
-}
-
-function groupKey(scope) {
-  return `group:${scope.Group}`;
-}
-
 function retiredKey(scope, site) {
   return `retired:${scope.Group}:${scope.Hostname}:${site.id}:${scope.UID}`;
 }
@@ -74,10 +67,6 @@ function unreservedKey(scope) {
 
 function tunnelGroupKey(tunnelID, group) {
   return `group-tunnel:${tunnelID}:${group}`;
-}
-
-function isLive(state, now) {
-  return Boolean(state?.owner && state.expiresAt > now);
 }
 
 function matchesOwner(state, scope, site) {
@@ -152,7 +141,7 @@ async function forceKey(scope, site, forceToken) {
   return `force:${scope.Group}:${site.id}:${encoded}`;
 }
 
-async function persistDecision(storage, scope, state, next, action, tokenKey, reserve = false) {
+async function persistDecision(storage, scope, state, next, action, tokenKey, reserve = false, receiptWrite) {
   const writes = {};
   if (!state?.hostname && (action === "Acquire" || reserve)) {
     writes[hostKey(scope)] = { group: scope.Group };
@@ -164,11 +153,12 @@ async function persistDecision(storage, scope, state, next, action, tokenKey, re
     writes[tunnelGroupKey(next.tunnelID, scope.Group)] = true;
   }
   if (tokenKey) writes[tokenKey] = true;
+  if (receiptWrite) writes[receiptWrite[0]] = receiptWrite[1];
   if (Object.keys(writes).length) await storage.put(writes);
   return next;
 }
 
-async function decide(storage, req, site, state) {
+async function decide(storage, env, req, site, state) {
   const scope = req.Scope;
   const input = req.Input ?? {};
   if (!isObject(input)) throw new Fault("Invalid");
@@ -196,6 +186,7 @@ async function decide(storage, req, site, state) {
   }
   const tokenKey = token ? await forceKey(scope, site, token) : "";
   const force = tokenKey && !(await storage.get(tokenKey));
+  const planned = v3 && !force && state?.owner !== site.id ? await pendingSwitchover(storage, env, state, scope, site) : undefined;
   // The caller's evidence may expire while this request waits for its slot or storage reads.
   const nowMillis = Date.now();
   if (evidence?.expiresAtMillis !== undefined && evidence.expiresAtMillis <= nowMillis) evidence.blockAcquisition = true;
@@ -204,8 +195,11 @@ async function decide(storage, req, site, state) {
   const own = matchesOwner(state, scope, site);
   if (live && state.owner === site.id && !own) throw new Fault("Conflict");
   if (v3) {
-    const result = decideHealth(state, scope, site, evidence, health, { live, own, force, nowMillis, seconds });
-    const next = await persistDecision(storage, scope, state, result.next, result.action, result.consumeForce && tokenKey);
+    const switchover = Boolean(planned && live && planned.binding.deadline > nowMillis && canPublish(state, nowMillis));
+    const result = decideHealth(state, scope, site, evidence, health, { live, own, force, switchover, nowMillis, seconds });
+    const transferred = switchover && result.action === "Acquire" ? transferSwitchover(state, result.next, planned) : undefined;
+    const next = await persistDecision(storage, scope, state, transferred?.next ?? result.next, result.action,
+      result.consumeForce && tokenKey, false, transferred?.write);
     const standard = evidenceResult(groupResult(next, result.action, result.retry), next, configurationResult(next, evidence));
     if (next?.cutoverPending && matchesOwner(next, scope, site)) standard.CutoverPending = true;
     return healthResult(standard, result.decision, cooldownUntil(next, site, now));
@@ -254,7 +248,7 @@ async function groupOperation(storage, env, req, site) {
     case "Failover.Decide":
     case "Failover.DecideV2":
     case "Failover.DecideV3":
-      return decide(storage, req, site, state);
+      return decide(storage, env, req, site, state);
     case "Failover.Confirm": {
       const input = req.Input;
       if (!isObject(input) || !hasFingerprint(input.ConfigurationFingerprint)) throw new Fault("Invalid");
@@ -366,6 +360,7 @@ export async function dispatch(storage, env, request, site) {
   const req = scopedRequest(env, request, site);
   const scope = req.Scope;
   if (scope.Kind === "Exposure") {
+    if (req.Op === "Failover.Switchover") return switchover(storage, env, req, site);
     return scope.Group ? groupOperation(storage, env, req, site) : standaloneOperation(storage, env, req, site);
   }
   if (scope.Kind === "AccessPolicy") return publish(storage, env, req, site);
