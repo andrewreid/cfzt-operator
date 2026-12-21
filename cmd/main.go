@@ -200,6 +200,14 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := (&controller.CloudflareFailoverRequestReconciler{
+		Base:      newBase("cloudflarefailoverrequest-controller"),
+		APIReader: mgr.GetAPIReader(),
+		SiteID:    siteID,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "cloudflarefailoverrequest")
+		os.Exit(1)
+	}
 	if err := (&controller.CloudflareAccessPolicyReconciler{
 		Base: newBase("cloudflareaccesspolicy-controller"),
 	}).SetupWithManager(mgr); err != nil {

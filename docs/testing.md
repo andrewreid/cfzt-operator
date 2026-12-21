@@ -157,6 +157,19 @@ The test submits health decisions directly to a live Durable Object. It checks r
 
 The controller suite separately exercises Kubernetes resources against a fake coordinator. Before unattended DR, repeat the scenarios with two independent operators, live connectors and an endpoint that identifies its serving site.
 
+### Planned switchover
+
+Use a fresh disposable two-site coordinator, group and empty hostname as above. Grant the source `"switchover": true` in addition to its bootstrap permission. This test always creates a real proxied CNAME and two disposable tunnels with no connected origins.
+
+```sh
+export CF_EVIDENCE_GROUP=isolated-switchover
+export CF_EVIDENCE_HOSTNAME="isolated-switchover.$CF_TEST_ZONE"
+export CF_SMOKE_SWITCHOVER=1
+go test -tags=live ./test/live -run '^TestSwitchover$' -count=1 -v
+```
+
+The live test requires a failed source endpoint check, replay of the recorded failure, an unchanged owner and CNAME, and cleanup. For a successful public transfer, follow the [two-site drill](switchover.md) with connected origins. Verify the target's identity, check Access with authorized and unauthorized callers, repeat in reverse and retain the request statuses. Also test an incorrect destination header after handoff and expect uncertainty at the deadline without reversal.
+
 ### Required Cloudflare Setup
 
 Copy `.env.live.example` to `.env.live` for local runs:

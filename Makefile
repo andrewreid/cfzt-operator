@@ -165,6 +165,7 @@ helm-sync-crds: manifests ## Copy generated CRDs into the Helm chart.
 	cp config/crd/bases/cfzt.reid.ee_cloudflareexposures.yaml $(CHART_DIR)/crds/cloudflareexposure.yaml
 	cp config/crd/bases/cfzt.reid.ee_cloudflareaccesspolicies.yaml $(CHART_DIR)/crds/cloudflareaccesspolicy.yaml
 	cp config/crd/bases/cfzt.reid.ee_cloudflaretunnelroutes.yaml $(CHART_DIR)/crds/cloudflaretunnelroute.yaml
+	cp config/crd/bases/cfzt.reid.ee_cloudflarefailoverrequests.yaml $(CHART_DIR)/crds/cloudflarefailoverrequest.yaml
 
 .PHONY: helm-lint
 helm-lint: ## Lint the Helm chart.

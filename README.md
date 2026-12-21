@@ -9,6 +9,7 @@ Kubernetes operator for managing Cloudflare Tunnel, public hostname exposure, Cl
 |---|---|---|---|
 | `CloudflareTunnel` | Cluster | `cft` | Creates or adopts a remotely managed Cloudflare Tunnel, stores its token, deploys `cloudflared`, and writes the tunnel ingress config. |
 | `CloudflareExposure` | Namespaced | `cfe` | Publishes one hostname through a tunnel, optionally creating a proxied DNS CNAME and one or more Access applications. |
+| `CloudflareFailoverRequest` | Namespaced | `cfr` | Requests and verifies a [planned HealthAware switchover](docs/switchover.md) from the current primary. |
 | `CloudflareAccessPolicy` | Cluster | `cfap` | Manages one reusable account-level Access policy that Exposures can reference by name. |
 | `CloudflareTunnelRoute` | Cluster | `cftr` | Registers one private-network CIDR route on a tunnel. |
 
@@ -449,7 +450,7 @@ Use Exposure status for the last observed owner and expiry. The role column can 
 
 Choose `HealthAware` to let an eligible standby take over after confirmed loss of an application, certificate validity or the ready connector fleet. A healthy primary keeps its role, even if a higher-priority site recovers. Start by observing `HealthPromotionReady` under your existing policy.
 
-The [configuration and recovery guide](docs/health-aware-failover.md) covers the two-site example, strict bootstrap, thresholds, election timing, manual failback and maintenance.
+The [configuration and recovery guide](docs/health-aware-failover.md) covers the two-site example, strict bootstrap, thresholds and election timing. For a planned move or failback, create a [CloudflareFailoverRequest](docs/switchover.md) on the current primary. Enable the coordinator's `switchover` permission and configure the public site identity endpoint before the first drill. Wait for verified success before taking a site offline.
 
 ### Protecting a takeover
 
