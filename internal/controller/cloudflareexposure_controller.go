@@ -21,7 +21,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"math/rand"
 	"sort"
 	"strings"
 	"time"
@@ -34,12 +33,16 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
@@ -52,15 +55,8 @@ import (
 type CloudflareExposureReconciler struct {
 	Base
 	HTTPRouteSourceEnabled bool
-	// SiteID is this operator process's stable failover identity (D26). It is
-	// plumbed through from --site-id at boot and read by failover-enabled
-	// reconcile paths (lease arbitration, role gate).
+	// SiteID is this operator process's stable identity at the coordinator.
 	SiteID string
-	// Now and Rand are injection seams for the failover role gate so tests
-	// drive lease expiry and acquire jitter deterministically. Both default
-	// to wall-clock / a process-seeded source when nil.
-	Now  func() time.Time
-	Rand *rand.Rand
 }
 
 // +kubebuilder:rbac:groups=cfzt.reid.ee,resources=cloudflareexposures,verbs=get;list;watch;create;update;patch;delete
@@ -76,8 +72,6 @@ type CloudflareExposureReconciler struct {
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 func (r *CloudflareExposureReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	var exposure cfztv1alpha1.CloudflareExposure
 	if err := r.Get(ctx, req.NamespacedName, &exposure); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -139,44 +133,65 @@ func (r *CloudflareExposureReconciler) Reconcile(ctx context.Context, req ctrl.R
 		}
 	}
 
-	// D26 failover role gate: a failover-enabled Exposure only writes the
-	// shared Access app + public DNS CNAME when this site holds the lease.
-	// A Standby (or any non-Primary outcome) is fully handled here.
-	var failoverRequeue time.Duration
+	return r.reconcilePublications(ctx, &exposure, &tunnel, cfClient)
+}
+
+func (r *CloudflareExposureReconciler) reconcilePublications(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client) (ctrl.Result, error) {
+	scope := exposureScope(exposure, tunnel.Status.TunnelId)
+	ctx = cloudflare.WithScope(ctx, scope)
+	var leaseRequeue ctrl.Result
+	var remote *cloudflare.FailoverState
 	if exposure.Spec.Failover != nil {
-		if conflict, err := r.hasFailoverGroupConflict(ctx, &exposure); err != nil {
+		if conflict, err := r.hasFailoverGroupConflict(ctx, exposure); err != nil {
 			return ctrl.Result{}, err
 		} else if conflict {
-			r.Recorder.Eventf(&exposure, corev1.EventTypeWarning, EventLeaseConflict, "spec.failover.group %q is used by more than one CloudflareExposure in this cluster", exposure.Spec.Failover.Group)
-			return r.setExposureStatusAndRequeue(ctx, &exposure, exposure.Status.Cloudflare, ReasonFailoverGroupConflict, "spec.failover.group is shared by more than one CloudflareExposure in this cluster")
+			r.Recorder.Eventf(exposure, corev1.EventTypeWarning, EventLeaseConflict, "spec.failover.group %q is used by more than one CloudflareExposure in this cluster", exposure.Spec.Failover.Group)
+			return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonFailoverGroupConflict, "spec.failover.group is shared by more than one CloudflareExposure in this cluster")
 		}
-		proceed, requeue, result, done, err := r.reconcileFailoverRole(ctx, &exposure, &tunnel, cfClient)
-		if done || err != nil {
+		state, result, err := r.reconcileFailoverRole(ctx, exposure, tunnel, cfClient)
+		if state == nil || err != nil {
 			return result, err
 		}
-		if !proceed {
-			return result, nil
+		scope.Generation = state.Generation
+		ctx = cloudflare.WithScope(ctx, scope)
+		leaseRequeue = result
+		remote = state
+	} else if tunnel.Status.TunnelId == "" {
+		return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonTunnelNotReady, "referenced CloudflareTunnel has no tunnel ID")
+	} else if !exposure.Spec.Access.Enabled || !tunnel.Spec.Dns.Manage {
+		state, err := cfClient.Failover().Inspect(ctx, cloudflare.FailoverInput{SiteID: r.SiteID})
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("inspect exposure publications: %w", err)
 		}
-		failoverRequeue = requeue
+		remote = state
 	}
 
 	status := exposure.Status.Cloudflare
-	result, done, err := r.reconcileExposureAccess(ctx, &exposure, cfClient, &status)
+	checkAccess := exposure.Spec.Access.Enabled || len(status.AccessApplications) > 0 || (remote != nil && remote.AccessClaimed)
+	checkDNS := tunnel.Spec.Dns.Manage || status.DnsRecordId != "" || (remote != nil && remote.DNSClaimed)
+	result, done, err := r.reconcileExposureAccess(ctx, exposure, cfClient, &status, checkAccess)
 	if done || err != nil {
-		return result, err
+		return exposureRequeue(result, leaseRequeue), err
 	}
 
-	result, done, err = r.reconcileExposureDNS(ctx, &exposure, &tunnel, cfClient, &status)
+	result, done, err = r.reconcileExposureDNS(ctx, exposure, tunnel, cfClient, &status, checkDNS)
 	if done || err != nil {
-		return result, err
+		return exposureRequeue(result, leaseRequeue), err
 	}
 
-	status.PublicHostnameRouteHash = routeHashForExposure(&tunnel, &exposure)
-	if !exposureReady(&exposure, &tunnel, status) {
-		log.V(1).Info("CloudflareExposure waiting for tunnel route", "hostname", exposure.Spec.Hostname)
-		return requeueResult(failoverRequeue), r.setExposureStatus(ctx, &exposure, status, false, ReasonAccessAppPending, "waiting for tunnel ingress route hash")
+	status.PublicHostnameRouteHash = routeHashForExposure(tunnel, exposure)
+	if !exposureReady(exposure, tunnel, status) {
+		logf.FromContext(ctx).V(1).Info("CloudflareExposure waiting for tunnel route", "hostname", exposure.Spec.Hostname)
+		return leaseRequeue, r.setExposureStatus(ctx, exposure, status, false, ReasonAccessAppPending, "waiting for tunnel ingress route hash")
 	}
-	return requeueResult(failoverRequeue), r.setExposureStatus(ctx, &exposure, status, true, ReasonReconciled, "Exposure reconciled")
+	return leaseRequeue, r.setExposureStatus(ctx, exposure, status, true, ReasonReconciled, "Exposure reconciled")
+}
+
+func exposureRequeue(result, leaseRequeue ctrl.Result) ctrl.Result {
+	if leaseRequeue.RequeueAfter > 0 && (result.RequeueAfter == 0 || leaseRequeue.RequeueAfter < result.RequeueAfter) {
+		return leaseRequeue
+	}
+	return result
 }
 
 func exposureReady(exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, status cfztv1alpha1.ExposureCloudflareStatus) bool {
@@ -200,7 +215,10 @@ func exposureAccessReady(exposure *cfztv1alpha1.CloudflareExposure, status cfztv
 	return true
 }
 
-func (r *CloudflareExposureReconciler) reconcileExposureAccess(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, cfClient cloudflare.Client, status *cfztv1alpha1.ExposureCloudflareStatus) (ctrl.Result, bool, error) {
+func (r *CloudflareExposureReconciler) reconcileExposureAccess(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, cfClient cloudflare.Client, status *cfztv1alpha1.ExposureCloudflareStatus, checkAccess bool) (ctrl.Result, bool, error) {
+	if !checkAccess {
+		return ctrl.Result{}, false, nil
+	}
 	if exposure.Spec.Access.Enabled {
 		desired, err := r.desiredAccessApplications(ctx, exposure)
 		if err != nil {
@@ -254,7 +272,7 @@ func (r *CloudflareExposureReconciler) reconcileExposureAccess(ctx context.Conte
 		status.AccessApplications = statuses
 		return ctrl.Result{}, false, nil
 	}
-	deleted, err := r.deleteAccessApplications(ctx, exposure, cfClient, status.AccessApplications)
+	deleted, err := r.deleteAccessApplications(ctx, exposure, cfClient, status.AccessApplications, false)
 	if err != nil {
 		return ctrl.Result{}, true, err
 	}
@@ -265,7 +283,10 @@ func (r *CloudflareExposureReconciler) reconcileExposureAccess(ctx context.Conte
 	return ctrl.Result{}, false, nil
 }
 
-func (r *CloudflareExposureReconciler) reconcileExposureDNS(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, status *cfztv1alpha1.ExposureCloudflareStatus) (ctrl.Result, bool, error) {
+func (r *CloudflareExposureReconciler) reconcileExposureDNS(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, status *cfztv1alpha1.ExposureCloudflareStatus, checkDNS bool) (ctrl.Result, bool, error) {
+	if !checkDNS {
+		return ctrl.Result{}, false, nil
+	}
 	if tunnel.Spec.Dns.Manage {
 		record, action, err := r.reconcileDNS(ctx, exposure, tunnel, cfClient)
 		if err != nil {
@@ -294,7 +315,7 @@ func (r *CloudflareExposureReconciler) reconcileExposureDNS(ctx context.Context,
 		return ctrl.Result{}, true, err
 	}
 	if deleted {
-		r.Recorder.Eventf(exposure, corev1.EventTypeNormal, EventDeletedDNSRecord, "Deleted Cloudflare DNS CNAME record %s for %s", status.DnsRecordId, exposure.Spec.Hostname)
+		r.Recorder.Eventf(exposure, corev1.EventTypeNormal, EventDeletedDNSRecord, "Deleted Cloudflare DNS CNAME record for %s", exposure.Spec.Hostname)
 	}
 	status.DnsRecordId = ""
 	return ctrl.Result{}, false, nil
@@ -632,17 +653,8 @@ func wildcardCoversHost(wildcard, host string) bool {
 	return label != "" && !strings.Contains(label, ".")
 }
 
-// hasFailoverGroupConflict reports whether another CloudflareExposure anywhere
-// in this cluster shares this Exposure's spec.failover.group. The lease name
-// (_cfzt-lease.<hash8(group)>.<zone>) carries no namespace or hostname, and all
-// Exposures in a cluster share one operator process / --site-id, so two members
-// of the same group in one cluster would resolve to the same lease record and
-// each read lease.Site == its own site-id — both treating it as self-owned with
-// no mutual exclusion. The invariant is therefore one group member per cluster
-// (D26); both contending Exposures back off without touching Cloudflare. This is
-// cluster-wide, not per-namespace: the legitimate cross-cluster pair lives in
-// separate apiservers, so each operator lists only its own cluster and never
-// trips.
+// hasFailoverGroupConflict checks that this Exposure is the only member of
+// its failover group in the cluster. Each cluster has its own coordinator site.
 func (r *CloudflareExposureReconciler) hasFailoverGroupConflict(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure) (bool, error) {
 	if exposure.Spec.Failover == nil {
 		return false, nil
@@ -777,8 +789,7 @@ func (r *CloudflareExposureReconciler) reconcileDelete(ctx context.Context, expo
 	if !controllerutil.ContainsFinalizer(exposure, naming.Finalizer) {
 		return ctrl.Result{}, nil
 	}
-	failover := exposure.Spec.Failover != nil
-	if !failover && len(exposure.Status.Cloudflare.AccessApplications) == 0 && exposure.Status.Cloudflare.DnsRecordId == "" {
+	if exposure.Spec.Hostname == "" {
 		controllerutil.RemoveFinalizer(exposure, naming.Finalizer)
 		return ctrl.Result{}, r.Update(ctx, exposure)
 	}
@@ -790,48 +801,65 @@ func (r *CloudflareExposureReconciler) reconcileDelete(ctx context.Context, expo
 	if err != nil {
 		return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonCredentialsMissing, err.Error())
 	}
-	if failover {
-		// Prove CURRENT lease ownership from the live record, not the persisted
-		// status.failover.role: a returned primary whose peer has since acquired
-		// the lease must not tear down the surface the peer is now serving.
-		holdsLease, err := r.holdsLiveLease(ctx, exposure, cfClient)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		// Remove this site's own lease record (no-op if a peer owns it).
-		if err := r.deleteOwnedLeaseIfPresent(ctx, exposure, cfClient); err != nil {
-			return ctrl.Result{}, err
-		}
-		if !holdsLease {
+	scope := exposureScope(exposure, tunnel.Status.TunnelId)
+	ctx = cloudflare.WithScope(ctx, scope)
+	failoverInput := cloudflare.FailoverInput{SiteID: r.SiteID}
+	state, err := cfClient.Failover().Inspect(ctx, failoverInput)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("inspect exposure before cleanup: %w", err)
+	}
+	if state == nil {
+		return ctrl.Result{}, errors.New("coordinator returned no exposure state before cleanup")
+	}
+	if exposure.Spec.Failover != nil {
+		if state.Action != cloudflare.FailoverHold {
 			controllerutil.RemoveFinalizer(exposure, naming.Finalizer)
 			return ctrl.Result{}, r.Update(ctx, exposure)
 		}
-	}
-	deletedDNS, err := r.deleteOwnedDNSIfPresent(ctx, exposure, cfClient)
-	if err != nil {
-		if errors.Is(err, errForeignResource) {
-			return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonForeignResource, "DNS record is not owned by this CloudflareExposure")
+		if state.Owner != r.SiteID || state.TunnelID != scope.TunnelID || state.Generation <= 0 {
+			return ctrl.Result{}, errors.New("coordinator returned an invalid failover cleanup binding")
 		}
-		return ctrl.Result{}, err
+		scope.Generation = state.Generation
+		ctx = cloudflare.WithScope(ctx, scope)
 	}
-	if deletedDNS {
-		r.Recorder.Eventf(exposure, corev1.EventTypeNormal, EventDeletedDNSRecord, "Deleted Cloudflare DNS CNAME record %s for %s", exposure.Status.Cloudflare.DnsRecordId, exposure.Spec.Hostname)
-	}
-	deletedAccess, err := r.deleteAccessApplications(ctx, exposure, cfClient, exposure.Status.Cloudflare.AccessApplications)
-	if err != nil {
-		if errors.Is(err, errForeignResource) {
-			return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonForeignResource, "Access application is not owned by this CloudflareExposure")
+	failoverInput.CheckDNS = state.DNSClaimed || tunnel.Spec.Dns.Manage || exposure.Status.Cloudflare.DnsRecordId != ""
+	failoverInput.CheckAccess = state.AccessClaimed || exposure.Spec.Access.Enabled || len(exposure.Status.Cloudflare.AccessApplications) > 0
+	if failoverInput.CheckDNS {
+		deletedDNS, err := r.deleteOwnedDNSIfPresent(ctx, exposure, cfClient)
+		if err != nil {
+			if errors.Is(err, errForeignResource) {
+				return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonForeignResource, "DNS record is not owned by this CloudflareExposure")
+			}
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
+		if deletedDNS {
+			r.Recorder.Eventf(exposure, corev1.EventTypeNormal, EventDeletedDNSRecord, "Deleted Cloudflare DNS CNAME record for %s", exposure.Spec.Hostname)
+		}
 	}
-	if deletedAccess {
-		r.Recorder.Eventf(exposure, corev1.EventTypeNormal, EventDeletedAccessApp, "Deleted Cloudflare Access application(s) for %s", exposure.Spec.Hostname)
+	if failoverInput.CheckAccess {
+		deletedAccess, err := r.deleteAccessApplications(ctx, exposure, cfClient, exposure.Status.Cloudflare.AccessApplications, true)
+		if err != nil {
+			if errors.Is(err, errForeignResource) {
+				return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonForeignResource, "Access application is not owned by this CloudflareExposure")
+			}
+			return ctrl.Result{}, err
+		}
+		if deletedAccess {
+			r.Recorder.Eventf(exposure, corev1.EventTypeNormal, EventDeletedAccessApp, "Deleted Cloudflare Access application(s) for %s", exposure.Spec.Hostname)
+		}
+	}
+	released, err := cfClient.Failover().Release(ctx, failoverInput)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("release exposure after cleanup: %w", err)
+	}
+	if released == nil || released.Action != cloudflare.FailoverReleased {
+		return ctrl.Result{}, errors.New("coordinator did not confirm exposure release")
 	}
 	controllerutil.RemoveFinalizer(exposure, naming.Finalizer)
 	return ctrl.Result{}, r.Update(ctx, exposure)
 }
 
-func (r *CloudflareExposureReconciler) deleteAccessApplications(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, cfClient cloudflare.Client, tracked []cfztv1alpha1.ExposureAccessApplicationStatus) (bool, error) {
+func (r *CloudflareExposureReconciler) deleteAccessApplications(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, cfClient cloudflare.Client, tracked []cfztv1alpha1.ExposureAccessApplicationStatus, finalizing bool) (bool, error) {
 	apps, err := cfClient.AccessApplications().List(ctx, exposure.Spec.Hostname)
 	if err != nil {
 		return false, err
@@ -863,7 +891,7 @@ func (r *CloudflareExposureReconciler) deleteAccessApplications(ctx context.Cont
 		}
 		deleted = true
 	}
-	if deleted {
+	if deleted || finalizing {
 		if err := r.deleteOwnedAccessTags(ctx, cfClient, owner); err != nil {
 			return false, err
 		}
@@ -881,9 +909,6 @@ func (r *CloudflareExposureReconciler) deleteOwnedAccessTags(ctx context.Context
 }
 
 func (r *CloudflareExposureReconciler) deleteOwnedDNSIfPresent(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, cfClient cloudflare.Client) (bool, error) {
-	if exposure.Status.Cloudflare.DnsRecordId == "" {
-		return false, nil
-	}
 	zone, err := cfClient.Zones().Resolve(ctx, exposure.Spec.Hostname)
 	if err != nil {
 		if errors.Is(err, cloudflare.ErrNotFound) {
@@ -897,21 +922,24 @@ func (r *CloudflareExposureReconciler) deleteOwnedDNSIfPresent(ctx context.Conte
 	}
 	owner := exposureOwner(exposure)
 	for _, record := range records {
-		if record.ID != exposure.Status.Cloudflare.DnsRecordId {
-			continue
-		}
-		if !owner.MatchesComment(record.Comment) {
+		if record.ID == exposure.Status.Cloudflare.DnsRecordId && !owner.MatchesComment(record.Comment) {
 			return false, errForeignResource
+		}
+	}
+	deleted := false
+	for _, record := range records {
+		if !owner.MatchesComment(record.Comment) {
+			continue
 		}
 		if err := cfClient.DNSRecords().Delete(ctx, zone.ID, record.ID); err != nil {
 			if errors.Is(err, cloudflare.ErrNotFound) {
-				return false, nil
+				continue
 			}
 			return false, err
 		}
-		return true, nil
+		deleted = true
 	}
-	return false, nil
+	return deleted, nil
 }
 
 func (r *CloudflareExposureReconciler) setExposureStatus(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, cfStatus cfztv1alpha1.ExposureCloudflareStatus, ready bool, reason, message string) error {
@@ -1028,7 +1056,13 @@ func (r *CloudflareExposureReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		return err
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&cfztv1alpha1.CloudflareExposure{}).
+		For(&cfztv1alpha1.CloudflareExposure{}, builder.WithPredicates(predicate.Or(
+			predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.Funcs{
+				UpdateFunc: func(e event.UpdateEvent) bool {
+					return !e.ObjectOld.GetDeletionTimestamp().Equal(e.ObjectNew.GetDeletionTimestamp())
+				},
+			},
+		))).
 		Watches(&cfztv1alpha1.CloudflareTunnel{}, handler.EnqueueRequestsFromMapFunc(enqueueNamed(func(tunnel *cfztv1alpha1.CloudflareTunnel) []types.NamespacedName {
 			exposures, err := r.exposuresForTunnel(context.Background(), tunnel.Name)
 			if err != nil {
@@ -1052,7 +1086,11 @@ func (r *CloudflareExposureReconciler) SetupWithManager(mgr ctrl.Manager) error 
 			return requests
 		}))).
 		Named("cloudflareexposure").
-		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
+		WithOptions(controller.Options{
+			MaxConcurrentReconciles: 1,
+			// Keep retries shorter than half the shortest supported failover lease.
+			RateLimiter: workqueue.NewTypedItemExponentialFailureRateLimiter[ctrl.Request](5*time.Millisecond, 5*time.Second),
+		}).
 		Complete(r)
 }
 

@@ -21,10 +21,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// AccessPolicyCredentialsSecretRef identifies the Secret holding Cloudflare
-// credentials for a cluster-scoped CloudflareAccessPolicy. Distinct from
-// CredentialsSecretRef because the policy CR is cluster-scoped and therefore
-// must carry the Secret namespace explicitly.
+// AccessPolicyCredentialsSecretRef identifies the Secret holding coordinator
+// credentials for a cluster-scoped CloudflareAccessPolicy. The policy must
+// carry the Secret namespace explicitly.
 type AccessPolicyCredentialsSecretRef struct {
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MaxLength=253

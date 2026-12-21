@@ -27,6 +27,12 @@ func TestCloudflarePreflight(t *testing.T) {
 	defer cancel()
 
 	cfg := loadSmokeConfig(t)
+	coordinator := newCoordinatorClient(t, cfg, cfg.siteID, cfg.coordinatorToken)
+	coordinatorCtx := cloudflare.WithScope(ctx, cloudflare.Scope{
+		Kind: "Exposure", UID: "preflight-" + cfg.runSuffix, Hostname: "preflight-" + cfg.runSuffix + "." + cfg.testZone,
+	})
+	_, err := coordinator.Failover().Inspect(coordinatorCtx, cloudflare.FailoverInput{})
+	must(t, err, "authenticate smoke site to coordinator")
 	cfClient := newCloudflareClient(t, cfg)
 	zoneID := resolveZoneID(t, ctx, cfClient, cfg)
 

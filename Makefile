@@ -140,8 +140,8 @@ build: manifests generate fmt vet ## Build manager binary.
 	go build -o bin/manager cmd/main.go
 
 .PHONY: run
-run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go
+run: manifests generate fmt vet ## Run a controller with COORDINATOR_URL and SITE_ID from the environment.
+	go run ./cmd/main.go --coordinator-url="$${COORDINATOR_URL}" --site-id="$${SITE_ID}"
 
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
@@ -168,7 +168,7 @@ helm-sync-crds: manifests ## Copy generated CRDs into the Helm chart.
 
 .PHONY: helm-lint
 helm-lint: ## Lint the Helm chart.
-	helm lint $(CHART_DIR)
+	helm lint $(CHART_DIR) --set-string coordinator.url=https://coordinator.example.com --set-string site.id=helm-lint
 
 .PHONY: helm-package
 helm-package: helm-sync-crds ## Package the Helm chart as an OCI artifact (D14, D17).

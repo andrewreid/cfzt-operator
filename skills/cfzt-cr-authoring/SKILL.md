@@ -13,7 +13,7 @@ Use this skill to produce accurate `cfzt.reid.ee/v1alpha1` manifests for the CFZ
    - Public hostname through a tunnel: `CloudflareTunnel` if missing, plus one `CloudflareExposure`.
    - Reusable Cloudflare Access rules: `CloudflareAccessPolicy`, then `CloudflareExposure.spec.access.policyRef.name`.
    - Private network routing: `CloudflareTunnelRoute` referencing an existing tunnel.
-   - Active-passive multi-cluster DR: the same `CloudflareExposure` (matching `spec.failover.group`) applied to each cluster, each cluster with its own `CloudflareTunnel`. `--site-id` is an operator install setting (Helm `site.id`), not a CR field; flag the per-cluster requirement but do not emit it as CR YAML.
+   - Active-passive multi-cluster DR uses matching `CloudflareExposure` manifests with the same `spec.failover.group` and a site-owned `CloudflareTunnel` in each cluster. Use the same Helm `coordinator.url` in every cluster and register a distinct `site.id` per cluster.
 2. Prefer the current repo implementation when available:
    - Use `api/v1alpha1/*_types.go` as the field contract.
    - Use `README.md` examples as public-facing examples.
@@ -40,4 +40,5 @@ Before returning manifests:
 - Confirm HTTPRoute `sourceRef` examples keep explicit `origin`.
 - Confirm LAN/external-origin examples account for reachability, usually by setting `CloudflareTunnel.spec.cloudflared.hostNetwork: true` when node networking is required.
 - Confirm route examples use one CIDR in `spec.network` and omit `virtualNetworkId` unless a non-default Cloudflare VNet UUID is intentionally required.
-- Confirm failover Exposures set `spec.failover.group` (RFC 1123 label, 3–63 chars), reference a tunnel with `dns.manage: true` (the default), use a unique group within the cluster, and are applied identically across clusters except `tunnelRef.name`. Note that each cluster's operator must run a distinct `--site-id` (install setting). Emit the `cfzt.reid.ee/force-promote` annotation only with a fresh token value and only when an emergency manual promotion is requested.
+- Confirm referenced credential Secrets supply `accountId` and `coordinatorToken`, or map the matching keys in `spec.credentialsSecretRef.keys`.
+- Confirm failover Exposures set `spec.failover.group` (RFC 1123 label, 3–63 chars), reference a tunnel with `dns.manage: true` (the default), and use a unique group within the cluster. Match the hostname and group across sites. Emit the `cfzt.reid.ee/force-promote` annotation only with a fresh token value for a requested promotion.

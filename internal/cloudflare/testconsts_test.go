@@ -13,4 +13,12 @@ const (
 	testPolicy1ID         = "policy-1"
 	testPolicy2ID         = "policy-2"
 	testZoneID            = "zone-1"
+	testSiteHome          = "home"
+	testSitePeer          = "peer"
+	testFailoverHostname  = "app.example.com"
+	testFailoverGroup     = "group"
+	testTunnelUID         = "tunnel-uid"
+	testLocalSite         = "fake-only"
+	testRouteUID          = "route-uid"
+	testNullResult        = "null"
 )

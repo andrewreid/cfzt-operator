@@ -60,22 +60,22 @@ spec:
             properties:
               credentialsSecretRef:
                 description: |-
-                  AccessPolicyCredentialsSecretRef identifies the Secret holding Cloudflare
-                  credentials for a cluster-scoped CloudflareAccessPolicy. Distinct from
-                  CredentialsSecretRef because the policy CR is cluster-scoped and therefore
-                  must carry the Secret namespace explicitly.
+                  AccessPolicyCredentialsSecretRef identifies the Secret holding coordinator
+                  credentials for a cluster-scoped CloudflareAccessPolicy. The policy must
+                  carry the Secret namespace explicitly.
                 properties:
                   keys:
                     default: {}
-                    description: CredentialsSecretKeys configures which keys within
-                      the referenced Secret hold credentials.
+                    description: |-
+                      CredentialsSecretKeys selects the account ID and the coordinator site token
+                      from the referenced Secret.
                     properties:
                       accountId:
                         default: accountId
                         maxLength: 253
                         type: string
-                      apiToken:
-                        default: apiToken
+                      coordinatorToken:
+                        default: coordinatorToken
                         maxLength: 253
                         type: string
                     type: object

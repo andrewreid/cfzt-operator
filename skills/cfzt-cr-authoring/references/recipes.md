@@ -4,7 +4,7 @@ Replace example names, namespaces, hostnames, and IDs before use.
 
 ## Tunnel
 
-Assumes Secret `cloudflare-credentials` exists in `cfzt-system` with keys `accountId` and `apiToken`.
+Create the `cloudflare-credentials` Secret in `cfzt-system` with `accountId` and a `coordinatorToken` for the operator's registered site.
 
 ```yaml
 apiVersion: cfzt.reid.ee/v1alpha1
@@ -233,7 +233,7 @@ spec:
 
 ## DR Failover Exposure (two clusters)
 
-Active-passive multi-cluster DR. Apply the **same** Exposure to each cluster with a matching `spec.failover.group`; only `tunnelRef.name` differs (each cluster owns its own `CloudflareTunnel` with `dns.manage: true`). Each cluster's operator must run a distinct `--site-id` (Helm `site.id`, an install setting — not CR YAML). Exactly one cluster reports `status.failover.role: Primary`; the other is `Standby`.
+Apply the same hostname and `spec.failover.group` in both clusters. Set `tunnelRef.name` to each site's own `CloudflareTunnel` with `dns.manage: true`. Set Helm `coordinator.url` to the same Worker and register a distinct `site.id` per cluster. Configure coordinator access to the group and hostname for both sites.
 
 ```yaml
 # Cluster A. In cluster B, this manifest is identical except tunnelRef.name
@@ -256,7 +256,7 @@ spec:
     leaseSeconds: 60           # optional; default 60, min 30, max 600
 ```
 
-Emergency manual promotion of a standby (use a fresh token each time; safe to commit — re-applying the same value does not re-promote):
+For a standby authorized to force-promote, use a fresh annotation token for each promotion.
 
 ```sh
 kubectl annotate cfe jellyfin -n media \

@@ -16,12 +16,13 @@ limitations under the License.
 
 package main
 
-import "testing"
+import (
+	"testing"
 
-// TestFailoverSiteIDMandatoryAtBoot covers D26: empty --site-id is a fatal
-// start-up error; any non-empty value passes the boot guard. Identity is a
-// process-level invariant — there is no per-Exposure "SiteIDMissing" reason.
-func TestFailoverSiteIDMandatoryAtBoot(t *testing.T) {
+	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
+)
+
+func TestSiteIDMandatoryAtBoot(t *testing.T) {
 	tests := []struct {
 		name    string
 		siteID  string
@@ -30,17 +31,18 @@ func TestFailoverSiteIDMandatoryAtBoot(t *testing.T) {
 		{name: "empty rejected", siteID: "", wantErr: true},
 		{name: "whitespace rejected", siteID: "   ", wantErr: true},
 		{name: "tab+newline rejected", siteID: "\t\n", wantErr: true},
+		{name: "padded id rejected", siteID: " homelab-primary ", wantErr: true},
+		{name: "embedded whitespace rejected", siteID: "homelab primary", wantErr: true},
 		{name: "stable id accepted", siteID: "homelab-primary", wantErr: false},
-		{name: "default upgrade id accepted", siteID: "cfzt-default-site", wantErr: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateSiteID(tc.siteID)
+			err := cloudflare.ValidateSiteID(tc.siteID)
 			if tc.wantErr && err == nil {
-				t.Fatalf("validateSiteID(%q) = nil, want error", tc.siteID)
+				t.Fatalf("ValidateSiteID(%q) = nil, want error", tc.siteID)
 			}
 			if !tc.wantErr && err != nil {
-				t.Fatalf("validateSiteID(%q) = %v, want nil", tc.siteID, err)
+				t.Fatalf("ValidateSiteID(%q) = %v, want nil", tc.siteID, err)
 			}
 		})
 	}

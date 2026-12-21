@@ -10,20 +10,20 @@ import (
 )
 
 const (
-	defaultAccountIDKey = "accountId"
-	defaultAPITokenKey  = "apiToken"
+	defaultAccountIDKey        = "accountId"
+	defaultCoordinatorTokenKey = "coordinatorToken"
 )
 
 // CredentialsRef identifies a Kubernetes Secret and the keys that hold
-// Cloudflare credentials.
+// coordinator credentials.
 type CredentialsRef struct {
-	Namespace    string
-	Name         string
-	AccountIDKey string
-	APITokenKey  string
+	Namespace           string
+	Name                string
+	AccountIDKey        string
+	CoordinatorTokenKey string
 }
 
-// Load reads Cloudflare credentials from the referenced Kubernetes Secret.
+// Load reads the coordinator account and site credential from a Kubernetes Secret.
 func Load(ctx context.Context, c client.Reader, ref CredentialsRef) (string, string, error) {
 	var secret corev1.Secret
 	key := types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}
@@ -35,18 +35,18 @@ func Load(ctx context.Context, c client.Reader, ref CredentialsRef) (string, str
 	if accountKey == "" {
 		accountKey = defaultAccountIDKey
 	}
-	tokenKey := ref.APITokenKey
+	tokenKey := ref.CoordinatorTokenKey
 	if tokenKey == "" {
-		tokenKey = defaultAPITokenKey
+		tokenKey = defaultCoordinatorTokenKey
 	}
 
 	accountID := string(secret.Data[accountKey])
 	if accountID == "" {
 		return "", "", fmt.Errorf("credentials Secret %s/%s missing key %q", key.Namespace, key.Name, accountKey)
 	}
-	apiToken := string(secret.Data[tokenKey])
-	if apiToken == "" {
+	token := string(secret.Data[tokenKey])
+	if token == "" {
 		return "", "", fmt.Errorf("credentials Secret %s/%s missing key %q", key.Namespace, key.Name, tokenKey)
 	}
-	return accountID, apiToken, nil
+	return accountID, token, nil
 }

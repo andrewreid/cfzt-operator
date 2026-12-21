@@ -33,10 +33,11 @@ const (
 	ReasonUnsupportedDrift              = "UnsupportedDrift"
 	ReasonReconciled                    = "Reconciled"
 
-	// D26 failover reasons.
+	// Failover reasons.
 	ReasonStandby                        = "Standby"
 	ReasonAwaitingPromotion              = "AwaitingPromotion"
 	ReasonLeaseConflict                  = "LeaseConflict"
+	ReasonFailoverUnavailable            = "FailoverUnavailable"
 	ReasonFailoverRequiresManagedDNS     = "FailoverRequiresManagedDNS"
 	ReasonFailoverRequiresDistinctSiteID = "FailoverRequiresDistinctSiteID"
 	ReasonFailoverGroupConflict          = "FailoverGroupConflict"
@@ -65,15 +66,13 @@ const (
 	EventForeignRoute          = "ForeignRoute"
 	EventBlockedByRoutes       = "BlockedByRoutes"
 
-	// D26 failover events.
-	EventPromotedToPrimary  = "PromotedToPrimary"
-	EventDemotedToStandby   = "DemotedToStandby"
-	EventLeaseAcquired      = "LeaseAcquired"
-	EventLeaseRenewed       = "LeaseRenewed"
-	EventLeaseLost          = "LeaseLost"
-	EventLeaseConflict      = "LeaseConflict"
-	EventSplitBrainDetected = "SplitBrainDetected"
-	EventForcePromoted      = "ForcePromoted"
+	// Failover events.
+	EventPromotedToPrimary = "PromotedToPrimary"
+	EventDemotedToStandby  = "DemotedToStandby"
+	EventLeaseAcquired     = "LeaseAcquired"
+	EventLeaseRenewed      = "LeaseRenewed"
+	EventLeaseConflict     = "LeaseConflict"
+	EventForcePromoted     = "ForcePromoted"
 	// EventAwaitingManualPromotion fires when a Manual-policy Standby declines
 	// to auto-promote (expired peer lease, or absent day-1 lease). Warning so
 	// monitoring can alert that a deliberate force-promote is required.

@@ -1097,20 +1097,21 @@ spec:
                   rule: '!has(self.image) || !self.image.endsWith('':latest'')'
               credentialsSecretRef:
                 description: |-
-                  CredentialsSecretRef identifies the Secret holding Cloudflare credentials in
+                  CredentialsSecretRef identifies the Secret holding coordinator credentials in
                   the cloudflared namespace.
                 properties:
                   keys:
                     default: {}
-                    description: CredentialsSecretKeys configures which keys within
-                      the referenced Secret hold credentials.
+                    description: |-
+                      CredentialsSecretKeys selects the account ID and the coordinator site token
+                      from the referenced Secret.
                     properties:
                       accountId:
                         default: accountId
                         maxLength: 253
                         type: string
-                      apiToken:
-                        default: apiToken
+                      coordinatorToken:
+                        default: coordinatorToken
                         maxLength: 253
                         type: string
                     type: object

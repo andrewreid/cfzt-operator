@@ -1,6 +1,8 @@
 # Testing
 
-This repo uses three testing layers:
+Run the coordinator tests with Node 24 using `cd coordinator && npm test`. Use `npm ci` and `npm run build` in that directory to check the Worker bundle locally without publishing it. Run the operator tests from the repository root.
+
+The operator uses three testing layers.
 
 - fast unit tests for pure package behavior;
 - controller/envtest tests for Kubernetes reconciliation semantics; and
@@ -94,18 +96,7 @@ The harness uses a custom HTTP client that resolves through `1.1.1.1`, does not 
 
 ### What Failover Covers
 
-`TestFailoverLifecycle` exercises the D26 failover state machine against real Cloudflare DNS:
-
-1. Install the operator Helm chart with a non-default `site.id`.
-2. Create a tunnel and a failover Exposure with managed DNS.
-3. Wait for local promotion to `Primary`, verify the TXT lease names the local site, then wait for the public CNAME to exist and point at the local tunnel.
-4. Simulate peer takeover by writing a peer-held TXT lease and verify the local Exposure demotes to `Standby` without stealing the lease.
-5. Let the peer lease expire under `promotionPolicy: Automatic`, verify the local site re-promotes, and wait for the CNAME to return to the local tunnel.
-6. Switch to `promotionPolicy: Manual`, simulate another expired peer lease, and verify `Ready=False, Reason=AwaitingPromotion` with no lease steal.
-7. Add a new `cfzt.reid.ee/force-promote` token, verify promotion, lease ownership, and CNAME target.
-8. Delete the Kubernetes resources and verify the failover CNAME, TXT lease, and Cloudflare tunnel are absent.
-
-The smoke waits for the actual public CNAME target after each promotion. `status.failover.role=Primary` proves lease/status state, but the public-serving path is only complete once Cloudflare DNS has the expected CNAME.
+The failover smoke exercises both authenticated sites through the configured Worker. Verify ownership and the public CNAME independently. A successful promotion can precede DNS convergence. Use a dedicated test group and hostname, separate credentials and a disposable account. Neither this test nor its cleanup should manipulate old coordination records.
 
 ### Required Cloudflare Setup
 
@@ -121,6 +112,18 @@ Fill in these required values:
 export CF_ACCOUNT_ID="..."
 export CF_API_TOKEN="..."
 export CF_TEST_ZONE="example.com"
+export CF_COORDINATOR_URL="https://coordinator.example.com"
+export CF_COORDINATOR_TOKEN="..."
+export CF_COORDINATOR_SITE_ID="smoke-primary"
+```
+
+For the failover test, configure a peer and reserve a stable test group and hostname for this pair. Authorize both sites for the test suffix and group, including force promotion. Avoid overlapping runs.
+
+```sh
+export CF_COORDINATOR_PEER_TOKEN="..."
+export CF_COORDINATOR_PEER_SITE_ID="smoke-peer"
+export CF_SMOKE_FAILOVER_GROUP="cfzt-test-dr"
+export CF_SMOKE_FAILOVER_HOSTNAME="cfzt-test-dr.example.com"
 ```
 
 Set `CF_ZONE_ID` when the token can manage DNS records but cannot list zones:
@@ -129,7 +132,7 @@ Set `CF_ZONE_ID` when the token can manage DNS records but cannot list zones:
 export CF_ZONE_ID="..."
 ```
 
-The token must be able to perform the operations tested by the harness: list/create/delete Cloudflare tunnels, read tunnel tokens, list/create/update/delete Access policies and self-hosted Access applications, list/create/delete DNS CNAME records in the test zone, list/create/update/delete DNS TXT records for failover leases, and list/create/delete tunnel private network routes. If `CF_ZONE_ID` is not set, it must also be able to list/resolve zones.
+The operator receives only its coordinator credential. The independent live harness uses `CF_API_TOKEN` for inspection and controlled test fixtures. Grant the Worker management permissions for test tunnels, routes, Access apps and reusable policies, zone discovery and proxied CNAMEs. Enable policy administration for the test controller. Configure two site identities as described in the [coordinator guide](../coordinator/README.md).
 
 Use a disposable test zone or a delegated subdomain. The harness creates hostnames like:
 
@@ -137,11 +140,10 @@ Use a disposable test zone or a delegated subdomain. The harness creates hostnam
 public-<run-id>-<attempt>.<CF_TEST_ZONE>
 access-<run-id>-<attempt>.<CF_TEST_ZONE>
 conflict-<run-id>-<attempt>.<CF_TEST_ZONE>
-failover-<run-id>-<attempt>.<CF_TEST_ZONE>
+<CF_SMOKE_FAILOVER_HOSTNAME>
 *.wildcard-<run-id>-<attempt>.<CF_TEST_ZONE>
 *.access-wc-<run-id>-<attempt>.<CF_TEST_ZONE>
 *.overlap-wc-<run-id>-<attempt>.<CF_TEST_ZONE>   # only when CF_SMOKE_WILDCARD_ACCESS_OVERLAP=1
-_cfzt-lease.<hash8(group)>.<CF_TEST_ZONE>
 ```
 
 The wildcard cases require the test zone to permit wildcard DNS records and wildcard self-hosted Access applications (both available on all Cloudflare plans). Enable the env-gated wildcard+concrete Access overlap case with:
@@ -175,7 +177,7 @@ Run the full lifecycle smoke:
 bash hack/live-cloudflare-local.sh lifecycle
 ```
 
-Run the DR failover smoke after failover, DNS lease, or promotion-policy changes:
+Run the DR failover smoke after failover, coordinator, or promotion-policy changes:
 
 ```sh
 bash hack/live-cloudflare-local.sh failover
@@ -242,7 +244,7 @@ For direct lifecycle runs, the current kubeconfig must point at the target clust
 - Package the candidate Helm chart with the requested version.
 - Build a local candidate image and install the packaged candidate chart into kind.
 - Run `TestCloudflarePreflight`.
-- Create a fresh kind cluster, load the local candidate image, and run `TestCloudflareLifecycle` against the packaged candidate chart and real Cloudflare.
+- Create a fresh kind cluster, load the local candidate image, and run `TestCloudflareLifecycle` and `TestFailoverLifecycle` against the packaged candidate chart and real Cloudflare.
 - Only after those gates pass, create the `v<version>` git tag, build the final multi-arch image on native `linux/amd64` and `linux/arm64` GitHub runners, merge the pushed digests into the release image tags, push the Helm chart, verify both published artifacts, and create the GitHub Release.
 
 The release workflow and the ad-hoc `.github/workflows/live-smoke.yaml` workflow read Cloudflare values from repository secrets and variables:
@@ -250,6 +252,13 @@ The release workflow and the ad-hoc `.github/workflows/live-smoke.yaml` workflow
 ```text
 secrets.CF_ACCOUNT_ID
 secrets.CF_API_TOKEN
+secrets.CF_COORDINATOR_TOKEN
+secrets.CF_COORDINATOR_PEER_TOKEN
+vars.CF_COORDINATOR_PEER_SITE_ID
+vars.CF_SMOKE_FAILOVER_GROUP
+vars.CF_SMOKE_FAILOVER_HOSTNAME
+vars.CF_COORDINATOR_URL
+vars.CF_COORDINATOR_SITE_ID
 secrets.CF_TEST_ZONE or vars.CF_TEST_ZONE
 secrets.CF_ZONE_ID or vars.CF_ZONE_ID
 vars.CF_SMOKE_ROUTE_CIDR
@@ -266,7 +275,7 @@ IMAGE_REPOSITORY=cfzt-operator
 IMAGE_TAG=release-candidate
 ```
 
-Use the separate `live smoke` workflow when you want to exercise the main live lifecycle harness without creating a release. It builds and loads a local image, installs `charts/cfzt-operator`, and never pushes tags, packages, images, or GitHub Releases. The failover smoke is currently run with the local helper or direct `go test` command above.
+Use the separate `live smoke` workflow when you want to exercise the main live lifecycle harness without creating a release. It builds and loads a local image, installs `charts/cfzt-operator`, and never pushes tags, packages, images, or GitHub Releases. The failover smoke requires a dedicated peer and group when running both lifecycles.
 
 ### Development Snapshots
 
@@ -315,6 +324,8 @@ spec:
   values:
     image:
       tag: 0.0.0-dev.sha-<short-sha>
+    coordinator:
+      url: https://coordinator.example.com
     site:
       id: <cluster-site-id>
 ```
@@ -323,7 +334,7 @@ The snapshot channel has the same CRD caveats as normal releases: breaking `v1al
 
 ### Cleanup and Failure Notes
 
-The lifecycle and failover tests register cleanup with `t.Cleanup`, so it runs after test failure as long as the process is still alive. Cleanup deletes the cfzt Kubernetes resources first so their finalizers can remove owned Cloudflare resources, then it removes intentionally created foreign or peer resources directly. The failover cleanup also checks that the public CNAME, TXT lease, and Cloudflare tunnel are absent.
+The lifecycle and failover tests register cleanup with `t.Cleanup`, so it runs after test failure as long as the process is still alive. Cleanup deletes the cfzt Kubernetes resources first so their finalizers can remove owned Cloudflare resources, then it removes intentionally created foreign or peer resources directly. The failover cleanup also checks that the public CNAME and Cloudflare tunnel are absent and ownership is released.
 
 If a run is interrupted hard, inspect both Kubernetes and Cloudflare for leftover resources whose names include the run suffix. Local runs default the suffix from `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`, or a `local-<unix timestamp>` fallback. GitHub Actions runs use the real run ID and attempt.
 

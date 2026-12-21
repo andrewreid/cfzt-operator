@@ -22,7 +22,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// CredentialsSecretKeys configures which keys within the referenced Secret hold credentials.
+// CredentialsSecretKeys selects the account ID and the coordinator site token
+// from the referenced Secret.
 type CredentialsSecretKeys struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:default="accountId"
@@ -30,12 +31,12 @@ type CredentialsSecretKeys struct {
 	AccountId string `json:"accountId,omitempty"`
 
 	// +kubebuilder:validation:Optional
-	// +kubebuilder:default="apiToken"
+	// +kubebuilder:default="coordinatorToken"
 	// +kubebuilder:validation:MaxLength=253
-	ApiToken string `json:"apiToken,omitempty"`
+	CoordinatorToken string `json:"coordinatorToken,omitempty"`
 }
 
-// CredentialsSecretRef identifies the Secret holding Cloudflare credentials in
+// CredentialsSecretRef identifies the Secret holding coordinator credentials in
 // the cloudflared namespace.
 type CredentialsSecretRef struct {
 	// +kubebuilder:validation:Required

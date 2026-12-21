@@ -1,0 +1,272 @@
+package cloudflare
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	k8sclient "sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+func TestCoordinatorURL(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint string
+		valid    bool
+	}{
+		{"https://coordinator.example.com", true},
+		{"https://coordinator.example.com/", true},
+		{"https://coordinator.example.com/v1/execute", true},
+		{"https://[::1]:8443", true},
+		{"http://coordinator.example.com", false},
+		{"coordinator.example.com", false},
+		{"https:///v1/execute", false},
+		{"https://site:credential@coordinator.example.com", false},
+		{"https://coordinator.example.com/v1/execute?secret=credential", false},
+		{"https://coordinator.example.com/#credential", false},
+		{"https://coordinator.example.com/v1/%65xecute", false},
+		{"https://coordinator.example.com/other", false},
+	} {
+		err := ValidateCoordinatorURL(tc.endpoint)
+		if (err == nil) != tc.valid || err != nil && strings.Contains(err.Error(), "credential") {
+			t.Errorf("ValidateCoordinatorURL(%q) = %v", tc.endpoint, err)
+		}
+	}
+}
+
+const (
+	wireTestCredential = "wire-test-credential-fixture-0123456789ABCDE"
+	testWireTunnelID   = "tunnel-id"
+)
+
+func TestCoordinatorWireFormat(t *testing.T) {
+	scope := Scope{Kind: scopeKindExposure, UID: "exposure-uid", Hostname: testFailoverHostname, Group: testFailoverGroup, TunnelID: testWireTunnelID, Generation: 7}
+	ctx := WithScope(t.Context(), scope)
+	for _, tc := range []struct {
+		op             string
+		scope          Scope
+		requestFields  string
+		responseResult string
+		call           func(Client) error
+	}{
+		{
+			op: "Tunnels.Get", scope: Scope{Kind: scopeKindTunnel, UID: testTunnelUID},
+			requestFields:  `{"ID":"tunnel-id"}`,
+			responseResult: `{"ID":"tunnel-id","Name":"home"}`,
+			call: func(client Client) error {
+				tunnel, err := client.Tunnels().Get(WithScope(ctx, Scope{Kind: scopeKindTunnel, UID: testTunnelUID}), testWireTunnelID)
+				if err == nil && (tunnel.ID != testWireTunnelID || tunnel.Name != testSiteHome) {
+					t.Errorf("decoded tunnel %#v", tunnel)
+				}
+				return err
+			},
+		},
+		{
+			op:            "DNSRecords.List",
+			requestFields: `{"ZoneID":"zone","Name":"app.example.com","Type":"CNAME"}`, responseResult: testNullResult,
+			call: func(client Client) error {
+				records, err := client.DNSRecords().List(ctx, "zone", testFailoverHostname, dnsTypeCNAME)
+				if err == nil && len(records) != 0 {
+					t.Errorf("decoded record list %#v", records)
+				}
+				return err
+			},
+		},
+		{
+			op:             "DNSRecords.Update",
+			requestFields:  `{"ID":"record-id","Input":{"ZoneID":"zone","Name":"app.example.com","Type":"CNAME","Content":"tunnel-id.cfargotunnel.com","Proxied":true,"Comment":"owner"}}`,
+			responseResult: `{"ID":"record-id"}`,
+			call: func(client Client) error {
+				_, err := client.DNSRecords().Update(ctx, "record-id", DNSRecordInput{
+					ZoneID: "zone", Name: testFailoverHostname, Type: dnsTypeCNAME, Content: "tunnel-id.cfargotunnel.com", Proxied: true, Comment: "owner",
+				})
+				return err
+			},
+		},
+		{
+			op:             "AccessApplications.Update",
+			requestFields:  `{"ID":"app-id","Input":{"Name":"app","Domains":["app.example.com/path"],"PolicyUUIDs":["policy-id"],"Tags":["tag"]}}`,
+			responseResult: `{"ID":"app-id","PolicyUUIDs":["policy-id"]}`,
+			call: func(client Client) error {
+				app, err := client.AccessApplications().Update(ctx, "app-id", AccessApplicationInput{
+					Name: "app", Domains: []string{"app.example.com/path"}, PolicyUUIDs: []string{"policy-id"}, Tags: []string{"tag"},
+				})
+				if err == nil && !reflect.DeepEqual(app.PolicyUUIDs, []string{"policy-id"}) {
+					t.Errorf("decoded app %#v", app)
+				}
+				return err
+			},
+		},
+		{
+			op: "AccessTags.Delete", requestFields: `{"Name":"tag"}`, responseResult: testNullResult,
+			call: func(client Client) error { return client.AccessTags().Delete(ctx, "tag") },
+		},
+		{
+			op:             "Failover.Decide",
+			requestFields:  `{"Input":{"Policy":"Manual","LeaseSeconds":90,"ForceToken":"promote"}}`,
+			responseResult: `{"Owner":"home","TunnelID":"tunnel-id","Generation":8,"RenewedAt":100,"ExpiresAt":190,"Action":"Acquire","RetryAfterSeconds":45,"DNSClaimed":true,"AccessClaimed":true}`,
+			call: func(client Client) error {
+				state, err := client.Failover().Decide(ctx, FailoverInput{Policy: failoverPolicyManual, LeaseSeconds: 90, ForceToken: "promote", SiteID: testLocalSite})
+				want := FailoverState{Owner: testSiteHome, TunnelID: testWireTunnelID, Generation: 8, RenewedAt: 100, ExpiresAt: 190, Action: FailoverAcquire, RetryAfterSeconds: 45, DNSClaimed: true, AccessClaimed: true}
+				if err == nil && *state != want {
+					t.Errorf("decoded state %#v, want %#v", state, want)
+				}
+				return err
+			},
+		},
+		{
+			op: "Failover.Inspect", requestFields: `{}`, responseResult: `{"Action":"Wait"}`,
+			call: func(client Client) error {
+				_, err := client.Failover().Inspect(ctx, FailoverInput{SiteID: testLocalSite})
+				return err
+			},
+		},
+		{
+			op: "Failover.Release", requestFields: `{"Input":{"CheckDNS":true,"CheckAccess":false}}`, responseResult: `{"Action":"Released"}`,
+			call: func(client Client) error {
+				_, err := client.Failover().Release(ctx, FailoverInput{CheckDNS: true, SiteID: testLocalSite})
+				return err
+			},
+		},
+		{
+			op: "TunnelRoutes.CleanupPending", scope: Scope{Kind: scopeKindTunnelRoute, UID: testRouteUID},
+			requestFields: `{}`, responseResult: testNullResult,
+			call: func(client Client) error {
+				return CleanupPending(WithScope(ctx, Scope{Kind: scopeKindTunnelRoute, UID: testRouteUID}), client)
+			},
+		},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/execute" ||
+					r.Header.Get("Authorization") != "Bearer "+wireTestCredential ||
+					r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Accept") != "application/json" ||
+					r.Header.Get("Cache-Control") != "no-store" {
+					t.Error("coordinator request has incorrect method, path or headers")
+				}
+				var got map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+					t.Error(err)
+				}
+				var want map[string]any
+				if err := json.Unmarshal([]byte(tc.requestFields), &want); err != nil {
+					t.Error(err)
+				}
+				want["AccountID"], want["SiteID"], want["Op"] = "account", testSiteHome, tc.op
+				wantScope := tc.scope
+				if wantScope.Kind == "" {
+					wantScope = scope
+				}
+				body, _ := json.Marshal(wantScope)
+				var scopeFields map[string]any
+				_ = json.Unmarshal(body, &scopeFields)
+				want["Scope"] = scopeFields
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("request = %#v, want %#v", got, want)
+				}
+				_, _ = io.WriteString(w, `{"Result":`+tc.responseResult+`}`)
+			}))
+			defer server.Close()
+			client := coordinatorForTest(t, server, "account", testSiteHome, wireTestCredential)
+			if err := tc.call(client); err != nil {
+				t.Fatalf("%s: %v", tc.op, err)
+			}
+		})
+	}
+}
+
+func TestCoordinatorSanitizesErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"NotFound", 404, `{"Code":"NotFound","Message":"sensitive"}`, ErrNotFound},
+		{"Conflict", 409, `{"Code":"Conflict","Message":"sensitive"}`, ErrConflict},
+		{"UnsupportedAccessRule", 422, `{"Code":"UnsupportedAccessRule"}`, ErrUnsupportedAccessRule},
+		{"Forbidden", 403, `{"Code":"Forbidden"}`, ErrForbidden},
+		{"Invalid", 400, `{"Code":"Invalid"}`, ErrInvalid},
+		{"RateLimited", 429, `{"Code":"RateLimited"}`, ErrRateLimited},
+		{"Unavailable", 503, `{"Code":"Unavailable"}`, ErrUnavailable},
+		{"unknown", 500, `{"Code":"sensitive"}`, ErrUnavailable},
+		{"malformed JSON", 200, `{"Result":"sensitive"`, ErrUnavailable},
+		{"wrong result type", 200, `{"Result":"sensitive"}`, ErrUnavailable},
+		{"null object", 200, `{"Result":null}`, ErrUnavailable},
+		{"missing result", 200, `{"Other":"sensitive"}`, ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			client := coordinatorForTest(t, server, "account", testSiteHome, wireTestCredential)
+			ctx := WithScope(t.Context(), Scope{Kind: scopeKindTunnel, UID: testTunnelUID})
+			result, err := client.Tunnels().Get(ctx, testWireTunnelID)
+			if result != nil || !errors.Is(err, tc.want) || strings.Contains(err.Error(), "sensitive") || strings.Contains(err.Error(), wireTestCredential) {
+				t.Fatalf("Get = %#v, %v, want %v without response details", result, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCoordinatorRejectsRedirectsAndUnscopedCalls(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Redirect(w, r, "/credential-sink", http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	client := coordinatorForTest(t, server, "account", testSiteHome, wireTestCredential)
+	if _, err := client.Tunnels().Get(t.Context(), testWireTunnelID); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unscoped Get = %v, want ErrInvalid", err)
+	}
+	ctx := WithScope(t.Context(), Scope{Kind: scopeKindTunnel, UID: testTunnelUID})
+	if _, err := client.Tunnels().Get(ctx, testWireTunnelID); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("redirected Get = %v, want ErrUnavailable", err)
+	}
+	if total := requests.Load(); total != 1 {
+		t.Fatalf("made %d requests, want 1", total)
+	}
+}
+
+func TestLoadRequiresCoordinatorToken(t *testing.T) {
+	reader := credentialsTestReader{secret: &corev1.Secret{
+		Data: map[string][]byte{defaultAccountIDKey: []byte("account"), "apiToken": []byte("legacy-token")},
+	}}
+	ref := CredentialsRef{Namespace: "operator", Name: "credentials"}
+	account, token, err := Load(t.Context(), reader, ref)
+	if err == nil || account != "" || token != "" || !strings.Contains(err.Error(), defaultCoordinatorTokenKey) || strings.Contains(err.Error(), "legacy-token") {
+		t.Fatalf("Load returned account %q and error %v, want missing coordinatorToken", account, err)
+	}
+}
+
+type credentialsTestReader struct {
+	k8sclient.Reader
+	secret *corev1.Secret
+}
+
+func (r credentialsTestReader) Get(_ context.Context, _ k8sclient.ObjectKey, dest k8sclient.Object, _ ...k8sclient.GetOption) error {
+	r.secret.DeepCopyInto(dest.(*corev1.Secret))
+	return nil
+}
+
+func coordinatorForTest(t *testing.T, server *httptest.Server, accountID, siteID, token string) Client {
+	t.Helper()
+	client, err := NewCoordinator(server.URL, accountID, siteID, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpClient := *coordinatorHTTPClient
+	httpClient.Transport = server.Client().Transport
+	client.(*coordinatorClient).httpClient = &httpClient
+	return client
+}

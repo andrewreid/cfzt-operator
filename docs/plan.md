@@ -1,5 +1,11 @@
 # cfzt-operator implementation plan
 
+## Active programme
+
+The [coordinator contract](coordinator.md) supersedes the historic DNS design in slice 7. The first delivery replaces TXT and moves Cloudflare mutations into a mandatory Worker with a SQLite Durable Object per account. Parallel work covers the coordinator, tunnel and public resource adapters, Go client and fake, controller arbitration and the chart. Validate the full path before a coordinated cutover. Next come verified HTTPS, connector probes, readiness evidence and cross-site security checks. Enable HealthAware after observation and fault testing, then planned switchover and profiles.
+
+See the [roadmap](roadmap.md) for the full delivery sequence, dependencies and acceptance criteria. The implementation history below records the earlier releases.
+
 ## 1. Context
 
 Operational plan for shipping the cfzt-operator MVP in five original product slices (Tunnel/connector → Exposure → sourceRef derivation → managed Access policies → private network CIDR routes), plus an interstitial engineering cleanup slice, a DR-failover slice, and a path-scoped Access applications slice. Source of truth for architecture, decisions D1–D27, CRD shapes, RBAC, and DoD lists is `spec.md`. Operating handbook (bootstrap, commands, delegation, code rules) is `AGENTS.md`. This plan turns those into ordered, single-session subtasks with cited spec sections and test names.

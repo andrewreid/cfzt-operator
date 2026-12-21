@@ -43,6 +43,13 @@ jobs:
     env:
       CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
       CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      CF_COORDINATOR_URL: ${{ vars.CF_COORDINATOR_URL }}
+      CF_COORDINATOR_TOKEN: ${{ secrets.CF_COORDINATOR_TOKEN }}
+      CF_COORDINATOR_SITE_ID: ${{ vars.CF_COORDINATOR_SITE_ID }}
+      CF_COORDINATOR_PEER_TOKEN: ${{ secrets.CF_COORDINATOR_PEER_TOKEN }}
+      CF_COORDINATOR_PEER_SITE_ID: ${{ vars.CF_COORDINATOR_PEER_SITE_ID }}
+      CF_SMOKE_FAILOVER_GROUP: ${{ vars.CF_SMOKE_FAILOVER_GROUP }}
+      CF_SMOKE_FAILOVER_HOSTNAME: ${{ vars.CF_SMOKE_FAILOVER_HOSTNAME }}
       CF_TEST_ZONE: ${{ secrets.CF_TEST_ZONE || vars.CF_TEST_ZONE }}
       CF_ZONE_ID: ${{ secrets.CF_ZONE_ID || vars.CF_ZONE_ID }}
       CF_SMOKE_ROUTE_CIDR: ${{ vars.CF_SMOKE_ROUTE_CIDR }}
@@ -144,7 +151,7 @@ jobs:
         run: make test
 
       - name: helm lint
-        run: helm lint charts/cfzt-operator
+        run: make helm-lint
 
       - name: package candidate chart
         run: |
@@ -178,6 +185,8 @@ jobs:
           helm install cfzt-operator "dist/${{ steps.version.outputs.chart_package_name }}" \
             --namespace cfzt-system \
             --create-namespace \
+            --set-string coordinator.url=https://coordinator.example.com \
+            --set-string site.id=chart-smoke \
             --set image.repository="${CANDIDATE_IMAGE_REPOSITORY}" \
             --set image.tag="${CANDIDATE_IMAGE_TAG}" \
             --set image.pullPolicy=Never \
@@ -209,7 +218,7 @@ jobs:
           CHART_REF: ./dist/${{ steps.version.outputs.chart_package_name }}
           IMAGE_REPOSITORY: ${{ env.CANDIDATE_IMAGE_REPOSITORY }}
           IMAGE_TAG: ${{ env.CANDIDATE_IMAGE_TAG }}
-        run: go test -tags=live ./test/live -run '^TestCloudflareLifecycle$' -count=1 -timeout=30m -v
+        run: go test -tags=live ./test/live -run '^Test(CloudflareLifecycle|FailoverLifecycle)$' -count=1 -timeout=30m -v
 
       - name: upload release chart package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

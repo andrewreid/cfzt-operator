@@ -7,8 +7,6 @@ const (
 	testNetwork1            = "172.16.0.0/24"
 	testNetwork2            = "172.16.1.0/24"
 	testRecordTypeCNAME     = "CNAME"
-	testRecordTypeTXT       = "TXT"
-	testLeaseRecordName     = "_cfzt-lease.deadbeef.example.com"
 	testDecisionAllow       = "allow"
 	testAppsZoneID          = "apps"
 	testConfigSrcCloudflare = "cloudflare"

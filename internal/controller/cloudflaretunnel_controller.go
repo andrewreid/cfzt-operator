@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -65,6 +66,7 @@ func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err := r.Get(ctx, req.NamespacedName, &tunnel); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	ctx = cloudflare.WithScope(ctx, cloudflare.Scope{Kind: "Tunnel", UID: string(tunnel.UID)})
 
 	if !tunnel.DeletionTimestamp.IsZero() {
 		return r.reconcileDelete(ctx, &tunnel)
@@ -87,9 +89,15 @@ func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
+	if err := r.protectCoordinatorCleanup(ctx, &tunnel); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	cfTunnel, action, err := r.reconcileCloudflareTunnel(ctx, &tunnel, cfClient)
 	if err != nil {
+		if errors.Is(err, cloudflare.ErrConflict) {
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setTunnelStatus(ctx, &tunnel, tunnel.Status.TunnelId, naming.TokenSecretName(tunnel.Name), false, ReasonForeignTunnel, err.Error())
+		}
 		if errors.Is(err, errForeignTunnel) {
 			return ctrl.Result{}, r.setTunnelStatus(ctx, &tunnel, tunnel.Status.TunnelId, naming.TokenSecretName(tunnel.Name), false, ReasonForeignTunnel, err.Error())
 		}
@@ -100,6 +108,8 @@ func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			return ctrl.Result{}, err
 		}
 		tunnel.Status.TunnelId = cfTunnel.ID
+		tunnel.Status.IngressDocHash = ""
+		tunnel.Status.Routes = nil
 	}
 	switch action {
 	case tunnelActionCreated:
@@ -154,7 +164,7 @@ func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Req
 }
 
 func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(tunnel, naming.Finalizer) {
+	if !hasCloudflareFinalizer(tunnel) {
 		return ctrl.Result{}, nil
 	}
 	exposures, err := r.referencingExposures(ctx, tunnel.Name)
@@ -193,8 +203,8 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 		}
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
-	deletedTunnel := false
-	if tunnel.Status.TunnelId != "" {
+	needsCleanup := controllerutil.ContainsFinalizer(tunnel, coordinatorCleanupFinalizer)
+	if tunnel.Status.TunnelId != "" || needsCleanup {
 		cfClient, err := r.CloudflareClient(ctx, credentialsRefFromTunnel(tunnel))
 		if err != nil {
 			if statusErr := r.setTunnelStatus(ctx, tunnel, tunnel.Status.TunnelId, naming.TokenSecretName(tunnel.Name), false, ReasonCredentialsMissing, err.Error()); statusErr != nil {
@@ -202,29 +212,42 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 			}
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
-		cfTunnel, err := cfClient.Tunnels().Get(ctx, tunnel.Status.TunnelId)
-		if err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
-			return ctrl.Result{}, err
+		if tunnel.Status.TunnelId != "" {
+			err := r.deleteTrackedTunnel(ctx, tunnel, cfClient)
+			if errors.Is(err, errForeignTunnel) {
+				return ctrl.Result{RequeueAfter: 30 * time.Second}, r.SetReady(ctx, tunnel, &tunnel.Status.Conditions, tunnel.Generation, false, ReasonForeignTunnel, "deletion blocked because ownership of the Cloudflare tunnel could not be established")
+			}
+			if err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
+				return ctrl.Result{}, err
+			}
+			if err == nil {
+				r.Recorder.Eventf(tunnel, corev1.EventTypeNormal, EventDeletedTunnel, "Deleted Cloudflare tunnel %s", tunnel.Status.TunnelId)
+			}
 		}
-		if err == nil && cfTunnel.Name != desiredCloudflareTunnelName(tunnel) && cfTunnel.Name != tunnel.Spec.TunnelName {
-			setCondition(&tunnel.Status.Conditions, ConditionReady, metav1.ConditionFalse, ReasonForeignTunnel, "tracked Cloudflare tunnel name does not match desired or legacy tunnel name", tunnel.Generation)
-			setCondition(&tunnel.Status.Conditions, ConditionProgressing, metav1.ConditionTrue, ReasonForeignTunnel, "deletion blocked to avoid deleting a foreign Cloudflare tunnel", tunnel.Generation)
-			return ctrl.Result{}, r.Status().Update(ctx, tunnel)
+		if needsCleanup {
+			if err := cloudflare.CleanupPending(ctx, cfClient); err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
+				return ctrl.Result{}, fmt.Errorf("clean up pending Cloudflare tunnel: %w", err)
+			}
 		}
-		err = cfClient.Tunnels().Delete(ctx, tunnel.Status.TunnelId)
-		if err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
-			return ctrl.Result{}, err
-		}
-		deletedTunnel = err == nil
 	}
 	if err := r.deleteNamespaced(ctx, &corev1.Secret{}, tunnel.Spec.Cloudflared.Namespace, naming.TokenSecretName(tunnel.Name)); err != nil {
 		return ctrl.Result{}, err
 	}
-	if deletedTunnel {
-		r.Recorder.Eventf(tunnel, corev1.EventTypeNormal, EventDeletedTunnel, "Deleted Cloudflare tunnel %s", tunnel.Status.TunnelId)
+	return ctrl.Result{}, r.removeCloudflareFinalizers(ctx, tunnel)
+}
+
+func (r *CloudflareTunnelReconciler) deleteTrackedTunnel(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client) error {
+	cfTunnel, err := cfClient.Tunnels().Get(ctx, tunnel.Status.TunnelId)
+	if errors.Is(err, cloudflare.ErrConflict) {
+		return errForeignTunnel
 	}
-	controllerutil.RemoveFinalizer(tunnel, naming.Finalizer)
-	return ctrl.Result{}, r.Update(ctx, tunnel)
+	if err != nil {
+		return err
+	}
+	if cfTunnel.Name != desiredCloudflareTunnelName(tunnel) && cfTunnel.Name != tunnel.Spec.TunnelName {
+		return errForeignTunnel
+	}
+	return cfClient.Tunnels().Delete(ctx, tunnel.Status.TunnelId)
 }
 
 func (r *CloudflareTunnelReconciler) ensureCloudflaredStopped(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel) (bool, error) {
@@ -419,6 +442,10 @@ func (r *CloudflareTunnelReconciler) setTunnelStatus(ctx context.Context, tunnel
 		return err
 	}
 	return r.setReady(ctx, latest, &latest.Status.Conditions, latest.Generation, ready, reason, message, func() {
+		if latest.Status.TunnelId != tunnelID {
+			latest.Status.IngressDocHash = ""
+			latest.Status.Routes = nil
+		}
 		latest.Status.TunnelId = tunnelID
 		latest.Status.TokenSecretRef.Name = tokenSecretName
 		if latest.Spec.Dns.Manage {
@@ -506,7 +533,7 @@ func (r *CloudflareTunnelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return nil
 			}
 			return []types.NamespacedName{{Name: exposure.Spec.TunnelRef.Name}}
-		}))).
+		})), builder.WithPredicates(exposureDependencyChanges)).
 		Watches(&cfztv1alpha1.CloudflareTunnelRoute{}, handler.EnqueueRequestsFromMapFunc(enqueueNamed(func(route *cfztv1alpha1.CloudflareTunnelRoute) []types.NamespacedName {
 			if route.Spec.TunnelRef.Name == "" {
 				return nil

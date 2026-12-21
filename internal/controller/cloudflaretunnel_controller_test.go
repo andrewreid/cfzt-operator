@@ -138,6 +138,55 @@ var _ = Describe("CloudflareTunnel Controller", func() {
 		Expect(tunnels).To(BeEmpty())
 	})
 
+	It("cleans up a tunnel whose create response never reached status", func() {
+		tunnel := createTunnel(ctx, "pending-tunnel-delete", "pending-delete")
+		createCredentials(ctx)
+		request := reconcile.Request{Name: tunnel.Name}
+		_, err := reconciler.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+
+		reconciler.NewCloudflareClient = func(context.Context, CredentialsRef) (cloudflare.Client, error) {
+			return ambiguousTunnelClient{Client: fakeCF}, nil
+		}
+		_, err = reconciler.Reconcile(ctx, request)
+		Expect(err).To(MatchError(cloudflare.ErrUnavailable))
+		current := fetchTunnel(ctx, tunnel.Name)
+		Expect(current.Status.TunnelId).To(BeEmpty())
+		Expect(current.Finalizers).To(ContainElement(coordinatorCleanupFinalizer))
+		tunnels, err := fakeCF.Tunnels().List(ctx, desiredCloudflareTunnelName(current))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(tunnels).To(HaveLen(1))
+
+		reconciler.NewCloudflareClient = newFakeCloudflareClient(indexedClient, fakeCF)
+		Expect(k8sClient.Delete(ctx, &corev1.Secret{Name: testCredsSecretName, Namespace: namespace})).To(Succeed())
+		Expect(k8sClient.Delete(ctx, current)).To(Succeed())
+		result, err := reconciler.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).NotTo(BeZero())
+		Expect(fetchTunnel(ctx, tunnel.Name).Finalizers).To(ContainElement(coordinatorCleanupFinalizer))
+
+		createCredentials(ctx)
+		_, err = reconciler.Reconcile(ctx, request)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = fakeCF.Tunnels().Get(ctx, tunnels[0].ID)
+		Expect(err).To(MatchError(cloudflare.ErrNotFound))
+		Expect(k8sClient.Get(ctx, request.NamespacedName, &cfztv1alpha1.CloudflareTunnel{})).To(MatchError(apierrors.IsNotFound, "IsNotFound"))
+	})
+
+	It("removes the finalizer from a tunnel that never had valid credentials", func() {
+		tunnel := createTunnel(ctx, "unstarted-tunnel-delete", "unstarted-delete")
+		tunnel.Spec.CredentialsSecretRef.Name = "unconfigured-tunnel-secret"
+		Expect(k8sClient.Update(ctx, tunnel)).To(Succeed())
+		reconcileTunnel(ctx, reconciler, tunnel.Name)
+		current := fetchTunnel(ctx, tunnel.Name)
+		Expect(current.Finalizers).To(ConsistOf(naming.Finalizer))
+		Expect(meta.FindStatusCondition(current.Status.Conditions, ConditionReady).Reason).To(Equal(ReasonCredentialsMissing))
+		Expect(k8sClient.Delete(ctx, current)).To(Succeed())
+		reconcileTunnel(ctx, reconciler, tunnel.Name)
+		key := types.NamespacedName{Name: tunnel.Name}
+		Expect(k8sClient.Get(ctx, key, &cfztv1alpha1.CloudflareTunnel{})).To(MatchError(apierrors.IsNotFound, "IsNotFound"))
+	})
+
 	It("TestTunnelNameLengthValidation", func() {
 		tunnel := &cfztv1alpha1.CloudflareTunnel{
 			Name: "too-long-tunnel-name",
@@ -155,17 +204,20 @@ var _ = Describe("CloudflareTunnel Controller", func() {
 	It("TestTunnelStaleStatusIDRecreates", func() {
 		tunnel := createTunnel(ctx, "stale-id-tunnel", "stale-id")
 		createCredentials(ctx)
-		tunnel.Status.TunnelId = "missing-cloudflare-tunnel"
-		Expect(k8sClient.Status().Update(ctx, tunnel)).To(Succeed())
+		reconcileTunnel(ctx, reconciler, tunnel.Name)
+		previous := fetchTunnel(ctx, tunnel.Name)
+		Expect(previous.Status.IngressDocHash).NotTo(BeEmpty())
+		Expect(fakeCF.Tunnels().Delete(ctx, previous.Status.TunnelId)).To(Succeed())
 
 		reconcileTunnel(ctx, reconciler, tunnel.Name)
 
 		current := fetchTunnel(ctx, tunnel.Name)
 		Expect(current.Status.TunnelId).NotTo(BeEmpty())
-		Expect(current.Status.TunnelId).NotTo(Equal("missing-cloudflare-tunnel"))
+		Expect(current.Status.TunnelId).NotTo(Equal(previous.Status.TunnelId))
 		cfTunnel, err := fakeCF.Tunnels().Get(ctx, current.Status.TunnelId)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cfTunnel.Name).To(Equal(desiredCloudflareTunnelName(current)))
+		Expect(fakeCF.ConfigurationUpdateCalls(current.Status.TunnelId)).To(Equal(1))
 	})
 
 	It("TestTunnelFinalizerBlocksForeignStatusID", func() {
@@ -313,6 +365,25 @@ var _ = Describe("CloudflareTunnel Controller", func() {
 	})
 })
 
+type ambiguousTunnelClient struct {
+	cloudflare.Client
+}
+
+func (c ambiguousTunnelClient) Tunnels() cloudflare.Tunnels {
+	return ambiguousTunnelCreate{Tunnels: c.Client.Tunnels()}
+}
+
+type ambiguousTunnelCreate struct {
+	cloudflare.Tunnels
+}
+
+func (c ambiguousTunnelCreate) Create(ctx context.Context, input cloudflare.CreateTunnelInput) (*cloudflare.Tunnel, error) {
+	if _, err := c.Tunnels.Create(ctx, input); err != nil {
+		return nil, err
+	}
+	return nil, cloudflare.ErrUnavailable
+}
+
 func ensureNamespace(ctx context.Context, name string) {
 	ns := &corev1.Namespace{Name: name}
 	err := k8sClient.Create(ctx, ns)
@@ -327,8 +398,8 @@ func createCredentials(ctx context.Context) {
 	secret := &corev1.Secret{
 		Name: name, Namespace: namespace,
 		Data: map[string][]byte{
-			"accountId": []byte("account-1"),
-			"apiToken":  []byte("token-1"),
+			testAccountIDKey:        []byte("account-1"),
+			testCoordinatorTokenKey: []byte("token-1"),
 		},
 	}
 	err := k8sClient.Create(ctx, secret)

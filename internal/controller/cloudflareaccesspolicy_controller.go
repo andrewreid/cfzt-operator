@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -58,6 +59,7 @@ func (r *CloudflareAccessPolicyReconciler) Reconcile(ctx context.Context, req ct
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	ctx = cloudflare.WithScope(ctx, cloudflare.Scope{Kind: "AccessPolicy", UID: string(policy.UID)})
 
 	if !policy.DeletionTimestamp.IsZero() {
 		return r.reconcileDelete(ctx, &policy)
@@ -87,41 +89,12 @@ func (r *CloudflareAccessPolicyReconciler) Reconcile(ctx context.Context, req ct
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.protectCoordinatorCleanup(ctx, &policy); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	if policy.Status.PolicyId == "" {
-		existing, err := cfClient.AccessPolicies().List(ctx)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		for _, p := range existing {
-			if p.Name == policyName {
-				cfPolicy, err := cfClient.AccessPolicies().Get(ctx, p.ID)
-				if err != nil {
-					if errors.Is(err, cloudflare.ErrUnsupportedAccessRule) {
-						return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, "", "", references, false, ReasonForeignPolicy, fmt.Sprintf("Cloudflare Access policy %q already exists without local ownership record and has unsupported rules", policyName))
-					}
-					return ctrl.Result{}, err
-				}
-				if accessPolicyMatches(cfPolicy, &policy, policyName) {
-					if err := r.setPolicyStatus(ctx, &policy, cfPolicy.ID, desiredHash, references, true, ReasonReconciled, "Cloudflare Access policy identity recovered"); err != nil {
-						return ctrl.Result{}, err
-					}
-					r.Recorder.Eventf(&policy, corev1.EventTypeNormal, EventRecoveredAccessPolicy, "Recovered Cloudflare Access policy %s from exact name and rules match", cfPolicy.ID)
-					return ctrl.Result{}, nil
-				}
-				return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, "", "", references, false, ReasonForeignPolicy, fmt.Sprintf("Cloudflare Access policy %q already exists without local ownership record", policyName))
-			}
-		}
-		created, err := cfClient.AccessPolicies().Create(ctx, buildAccessPolicyInput(&policy, policyName))
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.setPolicyStatus(ctx, &policy, created.ID, desiredHash, references, true, ReasonReconciled, "Cloudflare Access policy reconciled"); err != nil {
-			return ctrl.Result{}, err
-		}
-		r.Recorder.Eventf(&policy, corev1.EventTypeNormal, EventCreatedAccessPolicy, "Created Cloudflare Access policy %s", created.ID)
-		log.V(1).Info("CloudflareAccessPolicy created", "policyID", created.ID)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.reconcileUntrackedPolicy(ctx, &policy, cfClient.AccessPolicies(), policyName, desiredHash, references)
 	}
 
 	cfPolicy, err := cfClient.AccessPolicies().Get(ctx, policy.Status.PolicyId)
@@ -133,6 +106,9 @@ func (r *CloudflareAccessPolicyReconciler) Reconcile(ctx context.Context, req ct
 		return ctrl.Result{RequeueAfter: immediateRequeueDelay}, nil
 	}
 	if err != nil {
+		if errors.Is(err, cloudflare.ErrConflict) {
+			return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonForeignPolicy, err.Error())
+		}
 		if errors.Is(err, cloudflare.ErrUnsupportedAccessRule) {
 			return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonUnsupportedDrift, err.Error())
 		}
@@ -144,6 +120,9 @@ func (r *CloudflareAccessPolicyReconciler) Reconcile(ctx context.Context, req ct
 
 	if policy.Status.ObservedRulesHash != desiredHash || !accessPolicyMatches(cfPolicy, &policy, policyName) {
 		updated, err := cfClient.AccessPolicies().Update(ctx, policy.Status.PolicyId, buildAccessPolicyInput(&policy, policyName))
+		if errors.Is(err, cloudflare.ErrConflict) {
+			return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonForeignPolicy, err.Error())
+		}
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -156,8 +135,51 @@ func (r *CloudflareAccessPolicyReconciler) Reconcile(ctx context.Context, req ct
 	return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, desiredHash, references, true, ReasonReconciled, "Cloudflare Access policy reconciled")
 }
 
+func (r *CloudflareAccessPolicyReconciler) reconcileUntrackedPolicy(ctx context.Context, policy *cfztv1alpha1.CloudflareAccessPolicy, policies cloudflare.AccessPolicies, name, desiredHash string, references []cfztv1alpha1.ReferencedExposure) error {
+	existing, err := policies.List(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range existing {
+		if p.Name != name {
+			continue
+		}
+		cfPolicy, err := policies.Get(ctx, p.ID)
+		if err != nil {
+			if errors.Is(err, cloudflare.ErrConflict) {
+				return r.setPolicyStatus(ctx, policy, "", "", references, false, ReasonForeignPolicy, fmt.Sprintf("Cloudflare Access policy %q already exists without a coordinator ownership binding", name))
+			}
+			if errors.Is(err, cloudflare.ErrUnsupportedAccessRule) {
+				return r.setPolicyStatus(ctx, policy, "", "", references, false, ReasonForeignPolicy, fmt.Sprintf("Cloudflare Access policy %q already exists without local ownership record and has unsupported rules", name))
+			}
+			return err
+		}
+		if accessPolicyMatches(cfPolicy, policy, name) {
+			if err := r.setPolicyStatus(ctx, policy, cfPolicy.ID, desiredHash, references, true, ReasonReconciled, "Cloudflare Access policy identity recovered"); err != nil {
+				return err
+			}
+			r.Recorder.Eventf(policy, corev1.EventTypeNormal, EventRecoveredAccessPolicy, "Recovered Cloudflare Access policy %s from exact name and rules match", cfPolicy.ID)
+			return nil
+		}
+		return r.setPolicyStatus(ctx, policy, "", "", references, false, ReasonForeignPolicy, fmt.Sprintf("Cloudflare Access policy %q already exists without local ownership record", name))
+	}
+	created, err := policies.Create(ctx, buildAccessPolicyInput(policy, name))
+	if errors.Is(err, cloudflare.ErrConflict) {
+		return r.setPolicyStatus(ctx, policy, "", "", references, false, ReasonForeignPolicy, err.Error())
+	}
+	if err != nil {
+		return err
+	}
+	if err := r.setPolicyStatus(ctx, policy, created.ID, desiredHash, references, true, ReasonReconciled, "Cloudflare Access policy reconciled"); err != nil {
+		return err
+	}
+	r.Recorder.Eventf(policy, corev1.EventTypeNormal, EventCreatedAccessPolicy, "Created Cloudflare Access policy %s", created.ID)
+	logf.FromContext(ctx).V(1).Info("CloudflareAccessPolicy created", "policyID", created.ID)
+	return nil
+}
+
 func (r *CloudflareAccessPolicyReconciler) reconcileDelete(ctx context.Context, policy *cfztv1alpha1.CloudflareAccessPolicy) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(policy, naming.Finalizer) {
+	if !hasCloudflareFinalizer(policy) {
 		return ctrl.Result{}, nil
 	}
 	references, err := r.referencedBy(ctx, policy.Name)
@@ -175,7 +197,8 @@ func (r *CloudflareAccessPolicyReconciler) reconcileDelete(ctx context.Context, 
 		r.Recorder.Eventf(policy, corev1.EventTypeWarning, EventBlockedByExposures, "Deletion blocked by %d CloudflareExposure resources", len(references))
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
-	if policy.Status.PolicyId != "" {
+	needsCleanup := controllerutil.ContainsFinalizer(policy, coordinatorCleanupFinalizer)
+	if policy.Status.PolicyId != "" || needsCleanup {
 		cfClient, err := r.CloudflareClient(ctx, credentialsRefFromAccessPolicy(policy))
 		if err != nil {
 			if statusErr := r.setPolicyStatus(ctx, policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonCredentialsMissing, err.Error()); statusErr != nil {
@@ -183,25 +206,41 @@ func (r *CloudflareAccessPolicyReconciler) reconcileDelete(ctx context.Context, 
 			}
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
-		cfPolicy, err := cfClient.AccessPolicies().GetMetadata(ctx, policy.Status.PolicyId)
-		if err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
-			return ctrl.Result{}, err
+		if policy.Status.PolicyId != "" {
+			err := r.deleteTrackedPolicy(ctx, policy, cfClient)
+			if errors.Is(err, errForeignPolicy) {
+				return ctrl.Result{RequeueAfter: 30 * time.Second}, r.SetReady(ctx, policy, &policy.Status.Conditions, policy.Generation, false, ReasonForeignPolicy, "deletion blocked because ownership of the Cloudflare Access policy could not be established")
+			}
+			if err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
+				return ctrl.Result{}, err
+			}
+			if err == nil {
+				r.Recorder.Eventf(policy, corev1.EventTypeNormal, EventDeletedAccessPolicy, "Deleted Cloudflare Access policy %s", policy.Status.PolicyId)
+			}
 		}
-		if err == nil && cfPolicy.Name != desiredPolicyName(policy) {
-			setCondition(&policy.Status.Conditions, ConditionReady, metav1.ConditionFalse, ReasonForeignPolicy, "tracked Cloudflare Access policy name does not match desired policy name", policy.Generation)
-			setCondition(&policy.Status.Conditions, ConditionProgressing, metav1.ConditionTrue, ReasonForeignPolicy, "deletion blocked to avoid deleting a foreign Cloudflare Access policy", policy.Generation)
-			return ctrl.Result{}, r.Status().Update(ctx, policy)
-		}
-		err = cfClient.AccessPolicies().Delete(ctx, policy.Status.PolicyId)
-		if err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
-			return ctrl.Result{}, err
-		}
-		if err == nil {
-			r.Recorder.Eventf(policy, corev1.EventTypeNormal, EventDeletedAccessPolicy, "Deleted Cloudflare Access policy %s", policy.Status.PolicyId)
+		if needsCleanup {
+			if err := cloudflare.CleanupPending(ctx, cfClient); err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
+				return ctrl.Result{}, fmt.Errorf("clean up pending Cloudflare Access policy: %w", err)
+			}
 		}
 	}
-	controllerutil.RemoveFinalizer(policy, naming.Finalizer)
-	return ctrl.Result{}, r.Update(ctx, policy)
+	return ctrl.Result{}, r.removeCloudflareFinalizers(ctx, policy)
+}
+
+var errForeignPolicy = errors.New("foreign Cloudflare Access policy")
+
+func (r *CloudflareAccessPolicyReconciler) deleteTrackedPolicy(ctx context.Context, policy *cfztv1alpha1.CloudflareAccessPolicy, cfClient cloudflare.Client) error {
+	cfPolicy, err := cfClient.AccessPolicies().GetMetadata(ctx, policy.Status.PolicyId)
+	if errors.Is(err, cloudflare.ErrConflict) {
+		return errForeignPolicy
+	}
+	if err != nil {
+		return err
+	}
+	if cfPolicy.Name != desiredPolicyName(policy) {
+		return errForeignPolicy
+	}
+	return cfClient.AccessPolicies().Delete(ctx, policy.Status.PolicyId)
 }
 
 func (r *CloudflareAccessPolicyReconciler) setPolicyStatus(ctx context.Context, policy *cfztv1alpha1.CloudflareAccessPolicy, policyID, observedRulesHash string, referencedBy []cfztv1alpha1.ReferencedExposure, ready bool, reason, message string) error {
@@ -231,7 +270,7 @@ func (r *CloudflareAccessPolicyReconciler) SetupWithManager(mgr ctrl.Manager) er
 				requests = append(requests, types.NamespacedName{Name: name})
 			}
 			return requests
-		}))).
+		})), builder.WithPredicates(exposureDependencyChanges)).
 		Named("cloudflareaccesspolicy").
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
 		Complete(r)

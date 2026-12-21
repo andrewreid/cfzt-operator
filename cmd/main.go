@@ -18,10 +18,8 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"os"
-	"strings"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -37,6 +35,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
+	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
 	"github.com/andrewreid/cfzt-operator/internal/controller"
 	// +kubebuilder:scaffold:imports
 )
@@ -53,22 +52,13 @@ func init() {
 	// +kubebuilder:scaffold:scheme
 }
 
-// validateSiteID enforces the D26 invariant that every operator process carries
-// a non-empty --site-id. Identity is a process-level invariant; the per-Exposure
-// reasons surface lease/role state, not missing identity.
-func validateSiteID(siteID string) error {
-	if strings.TrimSpace(siteID) == "" {
-		return errors.New("--site-id is required (D26: every operator process must carry a stable site identity)")
-	}
-	return nil
-}
-
 func main() {
 	var metricsAddr string
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
 	var siteID string
+	var coordinatorURL string
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -80,11 +70,9 @@ func main() {
 			"Enabling this will ensure there is only one active controller manager.")
 	flag.BoolVar(&secureMetrics, "metrics-secure", true,
 		"If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
-	// D26: stable identity this operator process uses when arbitrating
-	// per-Exposure failover leases. Required; empty is a fatal start-up error.
 	flag.StringVar(&siteID, "site-id", "",
-		"Stable identity for this operator process. Written into the DR failover lease record "+
-			"and compared on every reconcile. Required (D26).")
+		"Stable site identity registered with the Cloudflare coordinator. Required.")
+	flag.StringVar(&coordinatorURL, "coordinator-url", "", "HTTPS URL of the Cloudflare coordinator. Required.")
 	// Default to production-grade logging. Override via --zap-log-level=debug.
 	opts := zap.Options{
 		Development: false,
@@ -94,8 +82,12 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
-	if err := validateSiteID(siteID); err != nil {
+	if err := cloudflare.ValidateSiteID(siteID); err != nil {
 		setupLog.Error(err, "Invalid --site-id")
+		os.Exit(1)
+	}
+	if err := cloudflare.ValidateCoordinatorURL(coordinatorURL); err != nil {
+		setupLog.Error(err, "Invalid --coordinator-url")
 		os.Exit(1)
 	}
 
@@ -139,10 +131,22 @@ func main() {
 		os.Exit(1)
 	}
 
+	newBase := func(recorderName string) controller.Base {
+		return controller.Base{
+			Client:   mgr.GetClient(),
+			Scheme:   mgr.GetScheme(),
+			Recorder: controller.NewEventRecorder(mgr.GetEventRecorder(recorderName)),
+			NewCloudflareClient: func(ctx context.Context, ref controller.CredentialsRef) (cloudflare.Client, error) {
+				accountID, token, err := cloudflare.Load(ctx, mgr.GetAPIReader(), ref)
+				if err != nil {
+					return nil, err
+				}
+				return cloudflare.NewCoordinator(coordinatorURL, accountID, siteID, token)
+			},
+		}
+	}
 	if err := (&controller.CloudflareTunnelReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: controller.NewEventRecorder(mgr.GetEventRecorder("cloudflaretunnel-controller")),
+		Base: newBase("cloudflaretunnel-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "cloudflaretunnel")
 		os.Exit(1)
@@ -157,9 +161,7 @@ func main() {
 	}
 
 	if err := (&controller.CloudflareExposureReconciler{
-		Client:                 mgr.GetClient(),
-		Scheme:                 mgr.GetScheme(),
-		Recorder:               controller.NewEventRecorder(mgr.GetEventRecorder("cloudflareexposure-controller")),
+		Base:                   newBase("cloudflareexposure-controller"),
 		HTTPRouteSourceEnabled: httpRouteSourceEnabled,
 		SiteID:                 siteID,
 	}).SetupWithManager(mgr); err != nil {
@@ -168,17 +170,13 @@ func main() {
 	}
 
 	if err := (&controller.CloudflareAccessPolicyReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: controller.NewEventRecorder(mgr.GetEventRecorder("cloudflareaccesspolicy-controller")),
+		Base: newBase("cloudflareaccesspolicy-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "cloudflareaccesspolicy")
 		os.Exit(1)
 	}
 	if err := (&controller.CloudflareTunnelRouteReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: controller.NewEventRecorder(mgr.GetEventRecorder("cloudflaretunnelroute-controller")),
+		Base: newBase("cloudflaretunnelroute-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "cloudflaretunnelroute")
 		os.Exit(1)

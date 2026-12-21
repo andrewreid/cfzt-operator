@@ -104,7 +104,7 @@ jobs:
         run: make test
 
       - name: helm lint
-        run: helm lint charts/cfzt-operator
+        run: make helm-lint
 
       - name: package dev chart
         run: |

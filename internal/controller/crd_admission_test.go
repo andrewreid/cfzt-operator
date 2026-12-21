@@ -13,6 +13,9 @@ import (
 )
 
 var _ = Describe("CRD admission", func() {
+	const initialFailoverGroup = "original"
+	const immutableFailoverMembership = "failover membership is immutable"
+
 	BeforeEach(func() {
 		ensureNamespace(ctx, testDefaultNamespace)
 	})
@@ -36,16 +39,16 @@ var _ = Describe("CRD admission", func() {
 			t := obj.(*cfztv1alpha1.CloudflareTunnel)
 			Expect(t.Spec.Cloudflared.Namespace).To(Equal(testCredsNamespace))
 			Expect(t.Spec.Dns.Manage).To(BeTrue())
-			Expect(t.Spec.CredentialsSecretRef.Keys.AccountId).To(Equal("accountId"))
-			Expect(t.Spec.CredentialsSecretRef.Keys.ApiToken).To(Equal("apiToken"))
+			Expect(t.Spec.CredentialsSecretRef.Keys.AccountId).To(Equal(testAccountIDKey))
+			Expect(t.Spec.CredentialsSecretRef.Keys.CoordinatorToken).To(Equal(testCoordinatorTokenKey))
 		}},
 		{"defaults YAML-shaped CloudflareTunnel nested settings", yamlDefaultedTunnel("yaml-defaulted-tunnel"), "", func(client.Object) {
 			created := &cfztv1alpha1.CloudflareTunnel{}
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "yaml-defaulted-tunnel"}, created)).To(Succeed())
 			Expect(created.Spec.Cloudflared.Namespace).To(Equal(testCredsNamespace))
 			Expect(created.Spec.Dns.Manage).To(BeTrue())
-			Expect(created.Spec.CredentialsSecretRef.Keys.AccountId).To(Equal("accountId"))
-			Expect(created.Spec.CredentialsSecretRef.Keys.ApiToken).To(Equal("apiToken"))
+			Expect(created.Spec.CredentialsSecretRef.Keys.AccountId).To(Equal(testAccountIDKey))
+			Expect(created.Spec.CredentialsSecretRef.Keys.CoordinatorToken).To(Equal(testCoordinatorTokenKey))
 		}},
 		{"accepts a valid CloudflareExposure", validAdmissionExposure("valid-exposure"), "", nil},
 		{"rejects invalid exposure hostname", exposureWith("bad-hostname", func(e *cfztv1alpha1.CloudflareExposure) {
@@ -237,6 +240,26 @@ var _ = Describe("CRD admission", func() {
 		{"rejects CloudflareExposure hostname update", validAdmissionExposure("immutable-hostname"), func(obj client.Object) {
 			obj.(*cfztv1alpha1.CloudflareExposure).Spec.Hostname = testChangedHostname
 		}, "hostname is immutable"},
+		{"rejects adding failover membership", validAdmissionExposure("immutable-failover-add"), func(obj client.Object) {
+			obj.(*cfztv1alpha1.CloudflareExposure).Spec.Failover = &cfztv1alpha1.FailoverSpec{Group: initialFailoverGroup}
+		}, immutableFailoverMembership},
+		{"rejects removing failover membership", exposureWith("immutable-failover-remove", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Failover = &cfztv1alpha1.FailoverSpec{Group: initialFailoverGroup}
+		}), func(obj client.Object) {
+			obj.(*cfztv1alpha1.CloudflareExposure).Spec.Failover = nil
+		}, immutableFailoverMembership},
+		{"rejects changing failover group", exposureWith("immutable-failover-group", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Failover = &cfztv1alpha1.FailoverSpec{Group: initialFailoverGroup}
+		}), func(obj client.Object) {
+			obj.(*cfztv1alpha1.CloudflareExposure).Spec.Failover.Group = "updated"
+		}, immutableFailoverMembership},
+		{"allows changes to failover lease and policy", exposureWith("mutable-failover-settings", func(e *cfztv1alpha1.CloudflareExposure) {
+			e.Spec.Failover = &cfztv1alpha1.FailoverSpec{Group: initialFailoverGroup, LeaseSeconds: 60}
+		}), func(obj client.Object) {
+			settings := obj.(*cfztv1alpha1.CloudflareExposure).Spec.Failover
+			settings.LeaseSeconds = 90
+			settings.PromotionPolicy = cfztv1alpha1.PromotionManual
+		}, ""},
 		{"rejects CloudflareExposure tunnelRef update", validAdmissionExposure("immutable-tunnelref"), func(obj client.Object) {
 			obj.(*cfztv1alpha1.CloudflareExposure).Spec.TunnelRef.Name = "other-tunnel"
 		}, "tunnelRef.name is immutable"},

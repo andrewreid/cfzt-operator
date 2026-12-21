@@ -132,7 +132,7 @@ type AccessSpec struct {
 	Applications []AccessApplicationTarget `json:"applications,omitempty"`
 }
 
-// PromotionPolicy controls how a Standby is allowed to become Primary (D26).
+// PromotionPolicy controls how a Standby is allowed to become Primary.
 type PromotionPolicy string
 
 const (
@@ -151,38 +151,31 @@ const (
 	PromotionManual PromotionPolicy = "Manual"
 )
 
-// FailoverSpec opts a CloudflareExposure into D26 active-passive multi-cluster
-// DR. Two Exposures applied to two clusters with matching spec.failover.group
-// and distinct --site-id cooperate over one hostname via a Cloudflare DNS TXT
-// lease record; exactly one cluster is Primary and writes the shared CNAME +
-// Access app, the other warms its tunnel and waits.
+// FailoverSpec opts an Exposure into active-passive failover. Exposures with
+// matching spec.failover.group and distinct site IDs share a hostname. The
+// coordinator grants the primary site a lease to manage the shared CNAME and
+// Access applications.
 type FailoverSpec struct {
 	// Group is the cross-cluster identity for this logical exposure. It is
-	// explicitly user-supplied (not derived from hostname) so renaming a
-	// hostname does not silently break the failover relationship. RFC 1123
-	// label, min 3 / max 63 chars.
+	// an immutable RFC 1123 label of 3 to 63 characters.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=3
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Group string `json:"group"`
 
-	// LeaseSeconds is the TTL of the DNS TXT lease record. The Primary
-	// renews at leaseSeconds/2. Default 60s; min 30s (Cloudflare DNS TTL
-	// floor + safe renewer headroom); max 600s (caps split-brain window).
+	// LeaseSeconds is the coordinator lease duration. The primary renews
+	// after half the interval. Defaults to 60 seconds, with a range of 30 to 600.
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:default=60
 	// +kubebuilder:validation:Minimum=30
 	// +kubebuilder:validation:Maximum=600
 	LeaseSeconds int32 `json:"leaseSeconds,omitempty"`
 
-	// PromotionPolicy controls how this site becomes Primary. Automatic
-	// (default) auto-acquires the lease on TTL expiry — the liveness-driven
-	// D26 behaviour. Manual never auto-acquires (on expiry or on an absent
-	// day-1 lease); the only promotion trigger, including the first election,
-	// is the cfzt.reid.ee/force-promote token. Use Manual for stateful
-	// services whose failover must follow out-of-band recovery and be
-	// deliberate.
+	// PromotionPolicy controls how this site becomes primary. Automatic
+	// (the default) acquires a lease when one is absent or expired. Manual
+	// requires a fresh cfzt.reid.ee/force-promote annotation token for every
+	// promotion, including the initial election.
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:Enum=Automatic;Manual
 	// +kubebuilder:default=Automatic
@@ -199,6 +192,7 @@ type FailoverSpec struct {
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.hostname) ? (has(self.hostname) && self.hostname == oldSelf.hostname) : (!has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind == 'HTTPRoute'))",message="hostname is immutable except when initially derived from an HTTPRoute sourceRef"
 // +kubebuilder:validation:XValidation:rule="self.tunnelRef.name == oldSelf.tunnelRef.name",message="tunnelRef.name is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.sourceRef) == has(oldSelf.sourceRef) && (!has(self.sourceRef) || self.sourceRef == oldSelf.sourceRef)",message="sourceRef is immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.failover) == has(oldSelf.failover) && (!has(self.failover) || self.failover.group == oldSelf.failover.group)",message="failover membership is immutable"
 type CloudflareExposureSpec struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxLength=120
@@ -229,6 +223,8 @@ type CloudflareExposureSpec struct {
 	// +kubebuilder:default={}
 	Access AccessSpec `json:"access,omitempty"`
 
+	// Failover configures shared ownership through the coordinator. Set membership
+	// when creating the Exposure. Lease duration and promotion policy can change.
 	// +kubebuilder:validation:Optional
 	Failover *FailoverSpec `json:"failover,omitempty"`
 }
@@ -261,8 +257,8 @@ type ExposureAccessApplicationStatus struct {
 	PolicyHash string `json:"policyHash,omitempty"`
 }
 
-// ExposureFailoverStatus records this site's view of the D26 failover lease
-// for one Exposure. Empty when spec.failover is unset.
+// ExposureFailoverStatus records the last observed coordinator lease state.
+// Empty when spec.failover is unset.
 type ExposureFailoverStatus struct {
 	// Role is this site's current failover role.
 	// +kubebuilder:validation:Enum=Unknown;Standby;Primary
@@ -276,8 +272,7 @@ type ExposureFailoverStatus struct {
 	// this site or a peer).
 	LeaseOwner string `json:"leaseOwner,omitempty"`
 
-	// LeaseExpiresAt is the lease expiry read from / written to the
-	// lease TXT record.
+	// LeaseExpiresAt is the lease expiry reported by the coordinator.
 	LeaseExpiresAt *metav1.Time `json:"leaseExpiresAt,omitempty"`
 
 	// LeaseRenewedAt is the last successful renewal by this site as
@@ -289,13 +284,12 @@ type ExposureFailoverStatus struct {
 	LastRoleTransitionAt *metav1.Time `json:"lastRoleTransitionAt,omitempty"`
 
 	// ObservedPrimaryTunnelID is the Cloudflare tunnel ID the current
-	// Primary published in the lease record (split-brain diagnostic).
+	// primary registered with the coordinator.
 	ObservedPrimaryTunnelID string `json:"observedPrimaryTunnelId,omitempty"`
 
 	// LastForcePromoteToken is the most recent cfzt.reid.ee/force-promote
-	// annotation value this site has honored. A force-promote fires only
-	// when the annotation token differs from this, so a GitOps re-apply of
-	// the same token does not replay the emergency promotion (D26).
+	// annotation value the coordinator honored for this site. The
+	// coordinator deduplicates force-promote tokens per site.
 	LastForcePromoteToken string `json:"lastForcePromoteToken,omitempty"`
 }
 
@@ -303,8 +297,8 @@ type ExposureFailoverStatus struct {
 type CloudflareExposureStatus struct {
 	Cloudflare ExposureCloudflareStatus `json:"cloudflare,omitempty"`
 
-	// Failover is this site's view of the D26 failover lease. Empty
-	// (zero-valued) when spec.failover is unset.
+	// Failover is this site's last observation of the coordinator lease.
+	// Empty when spec.failover is unset.
 	Failover ExposureFailoverStatus `json:"failover,omitempty"`
 
 	// +listType=map

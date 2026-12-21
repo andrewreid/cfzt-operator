@@ -16,6 +16,8 @@ const (
 	testKeyMetadata          = "metadata"
 	testKeySpec              = "spec"
 	testKeyName              = "name"
+	testAccountIDKey         = "accountId"
+	testCoordinatorTokenKey  = "coordinatorToken"
 	testJellyfinName         = "jellyfin"
 	testCfztAPIVersion       = "cfzt.reid.ee/v1alpha1"
 	testCredsNamespace       = "cfzt-system"

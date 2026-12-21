@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -80,11 +81,13 @@ func (r *CloudflareTunnelRouteReconciler) Reconcile(ctx context.Context, req ctr
 		}
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
-
 	network, err := canonicalNetwork(route.Spec.Network)
 	if err != nil {
 		return ctrl.Result{}, r.setRouteStatus(ctx, &route, route.Status.RouteId, route.Status.VirtualNetworkId, false, ReasonNetworkInvalid, err.Error())
 	}
+	ctx = cloudflare.WithScope(ctx, cloudflare.Scope{
+		Kind: "TunnelRoute", UID: string(route.UID), TunnelID: tunnel.Status.TunnelId,
+	})
 
 	cfClient, err := r.CloudflareClient(ctx, credentialsRefFromTunnel(tunnel))
 	if err != nil {
@@ -93,15 +96,21 @@ func (r *CloudflareTunnelRouteReconciler) Reconcile(ctx context.Context, req ctr
 		}
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
+	if err := r.protectCoordinatorCleanup(ctx, &route); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	desired := cloudflare.TunnelRouteInput{
 		Network:          network,
 		TunnelID:         tunnel.Status.TunnelId,
-		VirtualNetworkID: route.Spec.VirtualNetworkId,
+		VirtualNetworkID: strings.ToLower(route.Spec.VirtualNetworkId),
 		Comment:          routeOwnershipComment(&route),
 	}
 	cfRoute, action, err := r.reconcileCloudflareRoute(ctx, &route, cfClient, desired)
 	if err != nil {
+		if errors.Is(err, cloudflare.ErrConflict) {
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setRouteStatus(ctx, &route, route.Status.RouteId, route.Status.VirtualNetworkId, false, ReasonForeignRoute, "coordinator could not establish ownership of the Cloudflare tunnel route")
+		}
 		if errors.Is(err, errForeignRoute) {
 			r.Recorder.Eventf(&route, corev1.EventTypeWarning, EventForeignRoute, "Cloudflare tunnel route already exists without local ownership record")
 			return ctrl.Result{}, r.setRouteStatus(ctx, &route, route.Status.RouteId, route.Status.VirtualNetworkId, false, ReasonForeignRoute, "Cloudflare tunnel route already exists without local ownership record")
@@ -123,20 +132,24 @@ func (r *CloudflareTunnelRouteReconciler) Reconcile(ctx context.Context, req ctr
 }
 
 func (r *CloudflareTunnelRouteReconciler) reconcileDelete(ctx context.Context, route *cfztv1alpha1.CloudflareTunnelRoute) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(route, naming.Finalizer) {
+	if !hasCloudflareFinalizer(route) {
 		return ctrl.Result{}, nil
 	}
-	if route.Status.RouteId != "" {
-		tunnel, ok, err := r.referencedTunnel(ctx, route, true)
+	needsCleanup := controllerutil.ContainsFinalizer(route, coordinatorCleanupFinalizer)
+	if route.Status.RouteId != "" || needsCleanup {
+		tunnel, _, err := r.referencedTunnel(ctx, route, true)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if !ok {
+		if tunnel == nil {
 			if statusErr := r.setRouteStatus(ctx, route, route.Status.RouteId, route.Status.VirtualNetworkId, false, ReasonTunnelNotReady, "referenced CloudflareTunnel is not ready"); statusErr != nil {
 				return ctrl.Result{}, statusErr
 			}
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
+		ctx = cloudflare.WithScope(ctx, cloudflare.Scope{
+			Kind: "TunnelRoute", UID: string(route.UID), TunnelID: tunnel.Status.TunnelId,
+		})
 		cfClient, err := r.CloudflareClient(ctx, credentialsRefFromTunnel(tunnel))
 		if err != nil {
 			if statusErr := r.setRouteStatus(ctx, route, route.Status.RouteId, route.Status.VirtualNetworkId, false, ReasonCredentialsMissing, err.Error()); statusErr != nil {
@@ -144,19 +157,28 @@ func (r *CloudflareTunnelRouteReconciler) reconcileDelete(ctx context.Context, r
 			}
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
-		cfRoute, err := cfClient.TunnelRoutes().Get(ctx, route.Status.RouteId)
-		if err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
-			return ctrl.Result{}, err
-		}
-		if err == nil && ownership.From(route.UID).MatchesComment(cfRoute.Comment) {
-			if err := cfClient.TunnelRoutes().Delete(ctx, route.Status.RouteId); err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
+		if route.Status.RouteId != "" {
+			cfRoute, err := cfClient.TunnelRoutes().Get(ctx, route.Status.RouteId)
+			if errors.Is(err, cloudflare.ErrConflict) {
+				return ctrl.Result{RequeueAfter: 30 * time.Second}, r.SetReady(ctx, route, &route.Status.Conditions, route.Generation, false, ReasonForeignRoute, "deletion blocked because ownership of the Cloudflare tunnel route could not be established")
+			}
+			if err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
 				return ctrl.Result{}, err
 			}
-			r.Recorder.Eventf(route, corev1.EventTypeNormal, EventDeletedRoute, "Deleted Cloudflare tunnel route %s", route.Status.RouteId)
+			if err == nil && ownership.From(route.UID).MatchesComment(cfRoute.Comment) {
+				if err := cfClient.TunnelRoutes().Delete(ctx, route.Status.RouteId); err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
+					return ctrl.Result{}, err
+				}
+				r.Recorder.Eventf(route, corev1.EventTypeNormal, EventDeletedRoute, "Deleted Cloudflare tunnel route %s", route.Status.RouteId)
+			}
+		}
+		if needsCleanup {
+			if err := cloudflare.CleanupPending(ctx, cfClient); err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
+				return ctrl.Result{}, fmt.Errorf("clean up pending Cloudflare tunnel route: %w", err)
+			}
 		}
 	}
-	controllerutil.RemoveFinalizer(route, naming.Finalizer)
-	return ctrl.Result{}, r.Update(ctx, route)
+	return ctrl.Result{}, r.removeCloudflareFinalizers(ctx, route)
 }
 
 func (r *CloudflareTunnelRouteReconciler) referencedTunnel(ctx context.Context, route *cfztv1alpha1.CloudflareTunnelRoute, allowDeleting bool) (*cfztv1alpha1.CloudflareTunnel, bool, error) {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -29,6 +30,12 @@ type FakeClient struct {
 	zoneCacheReady            bool
 	zoneListCalls             int
 	dnsWriteCalls             int
+	failoverNow               func() time.Time
+	failoverGroups            map[string]*fakeFailoverGroup
+	standaloneClaims          map[string]string
+	standaloneResources       map[fakeStandaloneIdentity]fakePublicResources
+	retiredStandalone         map[fakeStandaloneIdentity]struct{}
+	pendingResources          map[fakePendingScope][]string
 }
 
 // NewFake returns a ready-to-use FakeClient.
@@ -45,6 +52,12 @@ func NewFake() *FakeClient {
 		tunnelRoutes:              make(map[string]*TunnelRoute),
 		dnsRecords:                make(map[string]*DNSRecord),
 		zones:                     make(map[string]*Zone),
+		failoverNow:               time.Now,
+		failoverGroups:            make(map[string]*fakeFailoverGroup),
+		standaloneClaims:          make(map[string]string),
+		standaloneResources:       make(map[fakeStandaloneIdentity]fakePublicResources),
+		retiredStandalone:         make(map[fakeStandaloneIdentity]struct{}),
+		pendingResources:          make(map[fakePendingScope][]string),
 	}
 }
 
@@ -146,12 +159,13 @@ type fakeTunnels struct {
 	fc *FakeClient
 }
 
-func (t *fakeTunnels) Create(_ context.Context, in CreateTunnelInput) (*Tunnel, error) {
+func (t *fakeTunnels) Create(ctx context.Context, in CreateTunnelInput) (*Tunnel, error) {
 	t.fc.mu.Lock()
 	defer t.fc.mu.Unlock()
 	id := uuid.New().String()
 	tun := &Tunnel{ID: id, Name: in.Name}
 	t.fc.tunnels[id] = tun
+	t.fc.rememberCreatedResourceLocked(ctx, scopeKindTunnel, id)
 	copy := *tun
 	return &copy, nil
 }
@@ -199,6 +213,9 @@ func (t *fakeTunnels) Delete(_ context.Context, id string) error {
 	if _, ok := t.fc.tunnels[id]; !ok {
 		return ErrNotFound
 	}
+	if t.fc.tunnelHasFailoverOwnerLocked(id) {
+		return ErrConflict
+	}
 	delete(t.fc.tunnels, id)
 	return nil
 }
@@ -241,16 +258,22 @@ type fakeAccessTags struct {
 	fc *FakeClient
 }
 
-func (t *fakeAccessTags) Ensure(_ context.Context, name string) error {
+func (t *fakeAccessTags) Ensure(ctx context.Context, name string) error {
 	t.fc.mu.Lock()
 	defer t.fc.mu.Unlock()
+	if err := t.fc.checkExposureWriteLocked(ctx, fakeAccess, false); err != nil {
+		return err
+	}
 	t.fc.accessTags[name] = true
 	return nil
 }
 
-func (t *fakeAccessTags) Delete(_ context.Context, name string) error {
+func (t *fakeAccessTags) Delete(ctx context.Context, name string) error {
 	t.fc.mu.Lock()
 	defer t.fc.mu.Unlock()
+	if err := t.fc.checkExposureWriteLocked(ctx, fakeAccess, true); err != nil {
+		return err
+	}
 	if !t.fc.accessTags[name] {
 		return ErrNotFound
 	}
@@ -272,9 +295,12 @@ func (a *fakeAccessApplications) List(_ context.Context, domain string) ([]Acces
 	return out, nil
 }
 
-func (a *fakeAccessApplications) Create(_ context.Context, in AccessApplicationInput) (*AccessApplication, error) {
+func (a *fakeAccessApplications) Create(ctx context.Context, in AccessApplicationInput) (*AccessApplication, error) {
 	a.fc.mu.Lock()
 	defer a.fc.mu.Unlock()
+	if err := a.fc.checkExposureWriteLocked(ctx, fakeAccess, false); err != nil {
+		return nil, err
+	}
 	id := uuid.New().String()
 	app := &AccessApplication{ID: id}
 	ensureFakeAccessTagsLocked(a.fc, in.Tags)
@@ -284,9 +310,12 @@ func (a *fakeAccessApplications) Create(_ context.Context, in AccessApplicationI
 	return &copy, nil
 }
 
-func (a *fakeAccessApplications) Update(_ context.Context, id string, in AccessApplicationInput) (*AccessApplication, error) {
+func (a *fakeAccessApplications) Update(ctx context.Context, id string, in AccessApplicationInput) (*AccessApplication, error) {
 	a.fc.mu.Lock()
 	defer a.fc.mu.Unlock()
+	if err := a.fc.checkExposureWriteLocked(ctx, fakeAccess, false); err != nil {
+		return nil, err
+	}
 	app, ok := a.fc.accessApps[id]
 	if !ok {
 		return nil, ErrNotFound
@@ -297,9 +326,12 @@ func (a *fakeAccessApplications) Update(_ context.Context, id string, in AccessA
 	return &copy, nil
 }
 
-func (a *fakeAccessApplications) Delete(_ context.Context, id string) error {
+func (a *fakeAccessApplications) Delete(ctx context.Context, id string) error {
 	a.fc.mu.Lock()
 	defer a.fc.mu.Unlock()
+	if err := a.fc.checkExposureWriteLocked(ctx, fakeAccess, true); err != nil {
+		return err
+	}
 	if _, ok := a.fc.accessApps[id]; !ok {
 		return ErrNotFound
 	}
@@ -335,13 +367,14 @@ func (r *fakeTunnelRoutes) List(_ context.Context, filter ListTunnelRoutesFilter
 	return out, nil
 }
 
-func (r *fakeTunnelRoutes) Create(_ context.Context, in TunnelRouteInput) (*TunnelRoute, error) {
+func (r *fakeTunnelRoutes) Create(ctx context.Context, in TunnelRouteInput) (*TunnelRoute, error) {
 	r.fc.mu.Lock()
 	defer r.fc.mu.Unlock()
 	id := uuid.New().String()
 	route := &TunnelRoute{ID: id}
 	applyTunnelRoute(route, in)
 	r.fc.tunnelRoutes[id] = route
+	r.fc.rememberCreatedResourceLocked(ctx, scopeKindTunnelRoute, id)
 	copy := *route
 	return &copy, nil
 }
@@ -406,9 +439,15 @@ func (d *fakeDNSRecords) List(_ context.Context, zoneID, name, recordType string
 	return out, nil
 }
 
-func (d *fakeDNSRecords) Create(_ context.Context, in DNSRecordInput) (*DNSRecord, error) {
+func (d *fakeDNSRecords) Create(ctx context.Context, in DNSRecordInput) (*DNSRecord, error) {
 	d.fc.mu.Lock()
 	defer d.fc.mu.Unlock()
+	if in.Type != dnsTypeCNAME {
+		return nil, ErrInvalid
+	}
+	if err := d.fc.checkExposureWriteLocked(ctx, fakeDNS, false); err != nil {
+		return nil, err
+	}
 	id := uuid.New().String()
 	record := &DNSRecord{ID: id}
 	applyDNSRecord(record, in)
@@ -418,9 +457,15 @@ func (d *fakeDNSRecords) Create(_ context.Context, in DNSRecordInput) (*DNSRecor
 	return &copy, nil
 }
 
-func (d *fakeDNSRecords) Update(_ context.Context, id string, in DNSRecordInput) (*DNSRecord, error) {
+func (d *fakeDNSRecords) Update(ctx context.Context, id string, in DNSRecordInput) (*DNSRecord, error) {
 	d.fc.mu.Lock()
 	defer d.fc.mu.Unlock()
+	if in.Type != dnsTypeCNAME {
+		return nil, ErrInvalid
+	}
+	if err := d.fc.checkExposureWriteLocked(ctx, fakeDNS, false); err != nil {
+		return nil, err
+	}
 	record, ok := d.fc.dnsRecords[id]
 	if !ok {
 		return nil, ErrNotFound
@@ -431,9 +476,12 @@ func (d *fakeDNSRecords) Update(_ context.Context, id string, in DNSRecordInput)
 	return &copy, nil
 }
 
-func (d *fakeDNSRecords) Delete(_ context.Context, zoneID, id string) error {
+func (d *fakeDNSRecords) Delete(ctx context.Context, zoneID, id string) error {
 	d.fc.mu.Lock()
 	defer d.fc.mu.Unlock()
+	if err := d.fc.checkExposureWriteLocked(ctx, fakeDNS, true); err != nil {
+		return err
+	}
 	record, ok := d.fc.dnsRecords[id]
 	if !ok || record.ZoneID != zoneID {
 		return ErrNotFound
@@ -563,13 +611,14 @@ func (p *fakeAccessPolicies) Get(_ context.Context, id string) (*AccessPolicy, e
 	return &c, nil
 }
 
-func (p *fakeAccessPolicies) Create(_ context.Context, in AccessPolicyInput) (*AccessPolicy, error) {
+func (p *fakeAccessPolicies) Create(ctx context.Context, in AccessPolicyInput) (*AccessPolicy, error) {
 	p.fc.mu.Lock()
 	defer p.fc.mu.Unlock()
 	id := uuid.New().String()
 	pol := &AccessPolicy{ID: id}
 	applyAccessPolicy(pol, in)
 	p.fc.accessPolicies[id] = pol
+	p.fc.rememberCreatedResourceLocked(ctx, scopeKindAccessPolicy, id)
 	c := copyAccessPolicy(pol)
 	return &c, nil
 }

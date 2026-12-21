@@ -42,8 +42,7 @@ type zoneCache struct {
 	ready bool
 }
 
-// RealClient wraps the cloudflare-go/v4 SDK behind the Client interface.
-// All SDK imports are confined to this file; controllers never see cloudflare-go.
+// RealClient wraps the Cloudflare SDK for independent live test setup and inspection.
 type RealClient struct {
 	api       *cf.Client
 	accountID string
@@ -51,7 +50,7 @@ type RealClient struct {
 	cacheKey  cacheKey
 }
 
-// New constructs a RealClient authenticated with apiToken for accountID.
+// New constructs a live test client authenticated with apiToken for accountID.
 func New(accountID, apiToken string) (*RealClient, error) {
 	if accountID == "" {
 		return nil, errors.New("cloudflare: accountID required")
@@ -123,6 +122,24 @@ func (c *RealClient) DNSRecords() DNSRecords {
 
 func (c *RealClient) Zones() Zones {
 	return &realZones{client: c}
+}
+
+func (c *RealClient) Failover() Failover {
+	return unavailableFailover{}
+}
+
+type unavailableFailover struct{}
+
+func (unavailableFailover) Decide(context.Context, FailoverInput) (*FailoverState, error) {
+	return nil, ErrUnavailable
+}
+
+func (unavailableFailover) Inspect(context.Context, FailoverInput) (*FailoverState, error) {
+	return nil, ErrUnavailable
+}
+
+func (unavailableFailover) Release(context.Context, FailoverInput) (*FailoverState, error) {
+	return nil, ErrUnavailable
 }
 
 // withRetry waits for the rate limiter then calls fn, retrying on 429 / 5xx
@@ -623,7 +640,7 @@ func (d *realDNSRecords) Create(ctx context.Context, in DNSRecordInput) (*DNSRec
 		}
 		resp, err := d.client.api.DNS.Records.New(ctx, cfdns.RecordNewParams{
 			ZoneID: cf.F(in.ZoneID),
-			Body:   body.(cfdns.RecordNewParamsBodyUnion),
+			Body:   body,
 		})
 		if err != nil {
 			return mapAPIError(err)
@@ -643,7 +660,7 @@ func (d *realDNSRecords) Update(ctx context.Context, id string, in DNSRecordInpu
 		}
 		resp, err := d.client.api.DNS.Records.Update(ctx, id, cfdns.RecordUpdateParams{
 			ZoneID: cf.F(in.ZoneID),
-			Body:   body.(cfdns.RecordUpdateParamsBodyUnion),
+			Body:   body,
 		})
 		if err != nil {
 			return mapAPIError(err)
@@ -664,44 +681,18 @@ func (d *realDNSRecords) Delete(ctx context.Context, zoneID, id string) error {
 	})
 }
 
-// CNAMERecordParam and TXTRecordParam from cfdns satisfy both the New and
-// Update body unions, so dnsRecordBody returns one concrete value and each
-// call site casts to the union it needs. Compile-time asserts make the dual
-// conformance load-bearing — if a future SDK version splits the param shape
-// per verb, the build fails here instead of at a runtime cast.
-var (
-	_ cfdns.RecordNewParamsBodyUnion    = cfdns.CNAMERecordParam{}
-	_ cfdns.RecordUpdateParamsBodyUnion = cfdns.CNAMERecordParam{}
-	_ cfdns.RecordNewParamsBodyUnion    = cfdns.TXTRecordParam{}
-	_ cfdns.RecordUpdateParamsBodyUnion = cfdns.TXTRecordParam{}
-)
-
-// dnsRecordBody dispatches on in.Type so failover lease writes (TXT) and the
-// public-hostname CNAME path share one write boundary. Unknown types are a
-// programmer error and reach this code only on a controller bug.
-func dnsRecordBody(in DNSRecordInput) (any, error) {
-	switch in.Type {
-	case "CNAME":
-		return cfdns.CNAMERecordParam{
-			Name:    cf.F(in.Name),
-			TTL:     cf.F(cfdns.TTL1),
-			Type:    cf.F(cfdns.CNAMERecordTypeCNAME),
-			Content: cf.F(in.Content),
-			Proxied: cf.F(in.Proxied),
-			Comment: cf.F(in.Comment),
-		}, nil
-	case "TXT":
-		return cfdns.TXTRecordParam{
-			Name:    cf.F(in.Name),
-			TTL:     cf.F(cfdns.TTL1),
-			Type:    cf.F(cfdns.TXTRecordTypeTXT),
-			Content: cf.F(in.Content),
-			Proxied: cf.F(in.Proxied),
-			Comment: cf.F(in.Comment),
-		}, nil
-	default:
-		return nil, fmt.Errorf("cloudflare: unsupported DNS record type %q for CAS write", in.Type)
+func dnsRecordBody(in DNSRecordInput) (cfdns.CNAMERecordParam, error) {
+	if in.Type != dnsTypeCNAME {
+		return cfdns.CNAMERecordParam{}, ErrInvalid
 	}
+	return cfdns.CNAMERecordParam{
+		Name:    cf.F(in.Name),
+		TTL:     cf.F(cfdns.TTL1),
+		Type:    cf.F(cfdns.CNAMERecordTypeCNAME),
+		Content: cf.F(in.Content),
+		Proxied: cf.F(in.Proxied),
+		Comment: cf.F(in.Comment),
+	}, nil
 }
 
 type realZones struct {
