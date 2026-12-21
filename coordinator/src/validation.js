@@ -11,6 +11,14 @@ export function isGroup(value) {
   return typeof value === "string" && value.length >= 3 && label.test(value);
 }
 
+export function allowsAllGroups(groups) {
+  return groups.length === 1 && groups[0] === "*";
+}
+
+export function authorizesGroup(site, group) {
+  return isGroup(group) && Boolean(site && (allowsAllGroups(site.groups) || site.groups.includes(group)));
+}
+
 export function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }

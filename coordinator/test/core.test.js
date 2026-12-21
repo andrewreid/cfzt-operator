@@ -46,6 +46,29 @@ function client(storage, env, site) {
   return (op, opts) => dispatch(storage, env, request(env, site, op, opts), site);
 }
 
+function workerFixture(sites) {
+  const token = (site) => `example_test_coordinator_bearer_token_for_site_${site.id}`;
+  const env = {
+    ACCOUNT_ID: "auth-test",
+    CF_API_TOKEN: "dummy",
+    SITES_JSON: JSON.stringify(sites.map((site) => ({
+      ...site, tokenSHA256: createHash("sha256").update(token(site)).digest("hex"),
+    }))),
+  };
+  const object = new AccountCoordinator({ storage: new Storage() }, env);
+  env.COORDINATOR = {
+    idFromName(id) { assert.equal(id, env.ACCOUNT_ID); return id; },
+    get() { return { fetch: (url, init) => object.fetch(new Request(url, init)) }; },
+  };
+  const send = (site, envelope, opts = {}) => worker.fetch(new Request(opts.url ?? "https://example.com/v1/execute", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: opts.auth ?? `Bearer ${token(site)}` },
+    body: typeof envelope === "string" ? envelope : JSON.stringify(envelope),
+  }), env);
+  const execute = async (site, op, opts) => (await send(site, request(env, site, op, opts))).json();
+  return { env, send, execute };
+}
+
 function cloud(result, status = 200) {
   return Response.json({ success: status < 400, result }, { status });
 }
@@ -630,37 +653,106 @@ test("the account coordinator orders an upstream request and a forced takeover",
 });
 
 test("the Worker authenticates one site and rejects alternate accounts, transports, and oversized bodies", async () => {
-  const token = "example_test_token_1234567890_1234567890_abc";
-  const digest = createHash("sha256").update(token).digest("hex");
-  const env = {
-    ACCOUNT_ID: "auth-test",
-    SITES_JSON: JSON.stringify([
-      { ...primary, tokenSHA256: digest },
-      { ...standby, groups: ["peer-only-group"], tokenSHA256: "f".repeat(64) },
-    ]),
-  };
-  const object = new AccountCoordinator({ storage: new Storage() }, env);
-  env.COORDINATOR = {
-    idFromName(id) { assert.equal(id, env.ACCOUNT_ID); return id; },
-    get() { return { fetch: (url, init) => object.fetch(new Request(url, init)) }; },
-  };
-  const send = (envelope, opts = {}) => worker.fetch(new Request(opts.url ?? "https://example.com/v1/execute", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: opts.auth ?? `Bearer ${token}` },
-    body: typeof envelope === "string" ? envelope : JSON.stringify(envelope),
-  }), env);
+  const { env, send } = workerFixture([primary, { ...standby, groups: ["peer-only-group"] }]);
   const envelope = request(env, primary, "Failover.Decide");
 
-  const valid = await send(envelope);
+  const valid = await send(primary, envelope);
   assert.equal(valid.status, 200);
   assert.equal(valid.headers.get("Cache-Control"), "no-store");
   assert.equal((await valid.json()).Result.Owner, primary.id);
-  assert.equal((await send({ ...envelope, SiteID: standby.id })).status, 403);
-  assert.equal((await send({ ...envelope, AccountID: "other" })).status, 403);
-  assert.equal((await send(envelope, { auth: `Bearer ${"A".repeat(43)}` })).status, 403);
+  assert.equal((await send(primary, { ...envelope, SiteID: standby.id })).status, 403);
+  assert.equal((await send(primary, { ...envelope, AccountID: "other" })).status, 403);
+  assert.equal((await send(primary, envelope, { auth: `Bearer ${"A".repeat(43)}` })).status, 403);
   const forgedUID = request(env, primary, "AccessTags.Ensure", { scope: { Group: "", UID: "peer-only-group" } });
-  assert.equal((await send(forgedUID)).status, 403);
-  assert.equal((await send(envelope, { url: "http://example.com/v1/execute" })).status, 400);
-  assert.equal((await send(envelope, { url: "https://example.com/api" })).status, 404);
-  assert.equal((await send("a".repeat(1024 * 1024 + 1))).status, 400);
+  assert.equal((await send(primary, forgedUID)).status, 403);
+  assert.equal((await send(primary, envelope, { url: "http://example.com/v1/execute" })).status, 400);
+  assert.equal((await send(primary, envelope, { url: "https://example.com/api" })).status, 404);
+  assert.equal((await send(primary, "a".repeat(1024 * 1024 + 1))).status, 400);
+});
+
+test("the group wildcard allows new leases within the site's existing authority", async (t) => {
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  const wildcard = { id: primary.id, groups: ["*"], suffixes: primary.suffixes };
+  const standalone = { id: "standalone", groups: [], suffixes: primary.suffixes };
+  const { execute } = workerFixture([wildcard, standby, standalone]);
+  const scope = { Group: "new-dr-group" };
+  const forbidden = { Code: "Forbidden" };
+
+  assert.deepEqual(await execute(standby, "Failover.Decide", { scope }), forbidden);
+  assert.deepEqual(await execute(standalone, "Failover.Inspect"), forbidden);
+  assert.equal((await execute(standby, "Failover.Inspect")).Result.Action, "Wait");
+  assert.equal((await execute(standalone, "Failover.Inspect", { scope: { Group: "" } })).Result.Action, "Wait");
+  assert.deepEqual(await execute(wildcard, "Failover.Decide", { scope: { Group: "*" } }), { Code: "Invalid" });
+  assert.deepEqual(await execute(wildcard, "Failover.Decide", { scope: { ...scope, Hostname: "app.otherexample.com" } }), forbidden);
+  assert.deepEqual(await execute(wildcard, "Failover.Decide", { scope: { ...scope, TunnelID: "backup-tunnel" } }), forbidden);
+  assert.deepEqual(await execute(wildcard, "Failover.Decide", { scope, Input: { ForceToken: "promote" } }), forbidden);
+
+  const acquired = (await execute(wildcard, "Failover.Decide", { scope })).Result;
+  assert.equal(acquired.Action, "Acquire");
+  assert.equal(acquired.Owner, wildcard.id);
+  assert.equal(acquired.Generation, 1);
+  assert.deepEqual(await execute(wildcard, "Groups.Unreserve", { scope }), forbidden);
+  assert.deepEqual(await execute(wildcard, "Failover.Inspect", { scope: { ...scope, Hostname: "another.example.com" } }), { Code: "Conflict" });
+  assert.deepEqual(await execute(wildcard, "Failover.Decide", { scope: { Group: "another-group" } }), { Code: "Conflict" });
+  now += 30_000;
+  const renewed = (await execute(wildcard, "Failover.Decide", { scope })).Result;
+  assert.equal(renewed.Action, "Renew");
+  assert.equal(renewed.Generation, acquired.Generation);
+});
+
+test("wildcard group configuration fails closed for mixed, repeated, and partial wildcards", async () => {
+  for (const groups of [["*", "primary-group"], ["primary-group", "*"], ["*", "*"], ["primary-*"], ["*-group"]]) {
+    const { env, send } = workerFixture([primary, { ...standby, groups }]);
+    const response = await send(primary, request(env, primary, "Failover.Inspect"));
+    assert.equal(response.status, 503, JSON.stringify(groups));
+    assert.deepEqual(await response.json(), { Code: "Unavailable" });
+  }
+});
+
+test("standalone publication works with wildcard sites and fences group UIDs across hostnames", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+    const path = "/client/v4/accounts/auth-test/access/tags";
+    if (options.method === "GET") {
+      if (url.pathname === "/client/v4/zones" || url.pathname === "/client/v4/accounts/auth-test/access/apps") return cloud([]);
+      assert.ok(url.pathname.startsWith(`${path}/`));
+      return cloud(null, 404);
+    }
+    assert.equal(options.method, "POST");
+    assert.equal(url.pathname, path);
+    return cloud(JSON.parse(options.body));
+  });
+  const wildcard = { ...primary, groups: ["*"] };
+  const { env, execute } = workerFixture([wildcard, standby]);
+  const UID = "7d5ea323-0f21-4aaa-a2b3-68c2bc209a4f";
+  const scope = { Group: "", UID };
+  const tag = { Name: "managed-by=cfzt-operator" };
+  const group = { Group: UID, Hostname: "failover.example.com" };
+  const unclaimed = { ...scope, Hostname: "unclaimed.example.com" };
+  const forbidden = { Code: "Forbidden" };
+
+  assert.deepEqual(await execute(wildcard, "AccessTags.Ensure", { ...tag, scope: { ...unclaimed, UID: standby.groups[0] } }), forbidden);
+  assert.deepEqual(await execute(wildcard, "AccessTags.Ensure", { ...tag, scope }), { Result: null });
+  assert.equal((await execute(wildcard, "Failover.Decide", { scope: group })).Result.Action, "Acquire");
+  assert.equal((await execute(wildcard, "Failover.Inspect", { scope })).Result.AccessClaimed, true);
+  assert.deepEqual(await execute(wildcard, "AccessTags.Ensure", { ...tag, scope: unclaimed }), forbidden);
+  assert.deepEqual(await execute(standby, "Failover.Inspect", { scope }), forbidden);
+  assert.equal(fetch.mock.callCount(), 2);
+
+  assert.equal((await execute(wildcard, "Failover.Release", { scope })).Result.Action, "Released");
+  assert.equal(fetch.mock.callCount(), 3);
+  for (const op of ["Failover.Inspect", "Failover.Release"]) {
+    assert.equal((await execute(wildcard, op, { scope })).Result.Action, "Released");
+  }
+  assert.deepEqual(await execute(standby, "Failover.Release", { scope }), forbidden);
+  assert.deepEqual(await execute(wildcard, "AccessApplications.List", { scope }), forbidden);
+  assert.deepEqual(await execute(wildcard, "AccessTags.Ensure", { ...tag, scope }), forbidden);
+  assert.equal(fetch.mock.callCount(), 3);
+
+  assert.equal((await execute(wildcard, "Failover.Release", { scope: { ...group, Generation: 1 } })).Result.Action, "Released");
+  assert.equal((await execute(wildcard, "Groups.Unreserve", { scope: group })).Result.Action, "Released");
+  const sites = JSON.parse(env.SITES_JSON);
+  sites[0].groups = [];
+  env.SITES_JSON = JSON.stringify(sites);
+  assert.deepEqual(await execute(wildcard, "Failover.Inspect", { scope: unclaimed }), forbidden);
 });

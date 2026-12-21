@@ -206,6 +206,9 @@ func (f fakeFailover) Inspect(ctx context.Context, in FailoverInput) (*FailoverS
 			return nil, ErrInvalid
 		}
 		identity := fakeStandaloneIdentity{hostname: canonicalFakeHostname(scope.Hostname), uid: scope.UID}
+		if site, retired := f.fc.retiredStandalone[identity]; retired && site == in.SiteID {
+			return &FailoverState{Action: FailoverReleased}, nil
+		}
 		resources := f.fc.standaloneResources[identity]
 		action := FailoverWait
 		if f.fc.standaloneClaims[identity.hostname] == identity.uid {
@@ -248,7 +251,7 @@ func (f fakeFailover) Release(ctx context.Context, in FailoverInput) (*FailoverS
 			delete(f.fc.standaloneClaims, hostname)
 		}
 		delete(f.fc.standaloneResources, identity)
-		f.fc.retiredStandalone[identity] = struct{}{}
+		f.fc.retiredStandalone[identity] = in.SiteID
 		return &FailoverState{Action: FailoverReleased}, nil
 	}
 

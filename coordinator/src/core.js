@@ -5,7 +5,7 @@ import { acquireOwner, groupKey, hostKey, isLive, nextGeneration, renewOwner } f
 import { assertPublicReleased, publish } from "./public.js";
 import { pendingSwitchover, switchover, transferSwitchover } from "./switchover.js";
 import { tunnels } from "./tunnels.js";
-import { authorizesHostname, canonicalHostname, isGroup, isID, isObject } from "./validation.js";
+import { authorizesGroup, authorizesHostname, canonicalHostname, isGroup, isID, isObject } from "./validation.js";
 
 export { Fault } from "./fault.js";
 
@@ -53,7 +53,7 @@ function scopedRequest(env, req, site) {
   const group = scope.Group ?? "";
   if (group !== "") {
     if (!isGroup(group)) throw new Fault("Invalid");
-    if (!site.groups.includes(group)) throw new Fault("Forbidden");
+    if (!authorizesGroup(site, group)) throw new Fault("Forbidden");
   } else if (generation) {
     throw new Fault("Invalid");
   } else if ((site.accountGroups ?? site.groups).includes(scope.UID)) {
@@ -340,18 +340,24 @@ async function standaloneOperation(storage, env, req, site) {
   const scope = req.Scope;
   if (req.Op === "Failover.Decide" || req.Op === "Failover.DecideV2" || req.Op === "Failover.DecideV3" || req.Op === "Failover.Confirm" ||
       req.Op === "Groups.Unreserve") throw new Fault("Invalid");
+  const retirementKey = retiredKey(scope, site);
+  const retired = await storage.get(retirementKey);
+  if (retired && (req.Op === "Failover.Inspect" || req.Op === "Failover.Release")) return groupResult(undefined, "Released");
   const claim = await storage.get(hostKey(scope));
   const claimed = Boolean(claim?.group || claim?.site);
   const own = claimed && matchesClaim(claim, scope, site);
+  if (isGroup(scope.UID)) {
+    const reserved = await storage.get(groupKey({ Group: scope.UID }));
+    // DNS and Access ownership markers share a namespace for group IDs and standalone UIDs.
+    // An existing standalone claim at another hostname can continue to use its UID.
+    if (reserved !== undefined && (!own || reserved?.hostname === scope.Hostname)) throw new Fault("Forbidden");
+  }
   if (req.Op === "Failover.Inspect") return groupResult(own ? claim : undefined, own ? "Hold" : "Wait");
-  const retired = await storage.get(retiredKey(scope, site));
   if (req.Op === "Failover.Release") {
-    if (!retired) {
-      await assertPublicReleased(storage, env, req, site, releaseChecks(req, own ? claim : undefined));
-      const writes = { [retiredKey(scope, site)]: true };
-      if (own) writes[hostKey(scope)] = {};
-      await storage.put(writes);
-    }
+    await assertPublicReleased(storage, env, req, site, releaseChecks(req, own ? claim : undefined));
+    const writes = { [retirementKey]: true };
+    if (own) writes[hostKey(scope)] = {};
+    await storage.put(writes);
     return groupResult(undefined, "Released");
   }
   if (publicReads.has(req.Op)) return publish(storage, env, req, site);

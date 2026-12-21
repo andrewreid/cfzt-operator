@@ -1,5 +1,5 @@
 import { Fault } from "./fault.js";
-import { authorizesHostname, canonicalHostname, isGroup, isID, isObject } from "./validation.js";
+import { allowsAllGroups, authorizesGroup, authorizesHostname, canonicalHostname, isGroup, isID, isObject } from "./validation.js";
 
 function configuredSites(env) {
   if (!isID(env.ACCOUNT_ID) || typeof env.SITES_JSON !== "string") throw new Fault("Unavailable");
@@ -11,7 +11,7 @@ function configuredSites(env) {
     return sites.map((entry) => {
       if (!isObject(entry) || !isID(entry.id) || ids.has(entry.id) ||
           typeof entry.tokenSHA256 !== "string" || !/^[0-9a-f]{64}$/.test(entry.tokenSHA256) || digests.has(entry.tokenSHA256) ||
-          !Array.isArray(entry.groups) || !entry.groups.every(isGroup) || !Array.isArray(entry.suffixes)) {
+          !Array.isArray(entry.groups) || !(allowsAllGroups(entry.groups) || entry.groups.every(isGroup)) || !Array.isArray(entry.suffixes)) {
         throw new Error();
       }
       const suffixes = entry.suffixes.map(canonicalHostname);
@@ -39,7 +39,7 @@ function configuredSites(env) {
 
 export function authorizesSwitchover(env, scope, sourceID, targetID) {
   const sites = configuredSites(env);
-  const permitsScope = (site) => site?.groups.includes(scope.Group) && authorizesHostname(site, scope.Hostname);
+  const permitsScope = (site) => authorizesGroup(site, scope.Group) && authorizesHostname(site, scope.Hostname);
   const source = sites.find((site) => site.id === sourceID);
   const target = sites.find((site) => site.id === targetID);
   return source?.switchover === true && permitsScope(source) && permitsScope(target);
@@ -65,7 +65,7 @@ export async function authorize(env, authorization) {
   if (!authenticated) throw new Fault("Forbidden");
   return {
     ...authenticated,
-    accountGroups: [...new Set(sites.flatMap((site) => site.groups))],
+    accountGroups: [...new Set(sites.flatMap((site) => site.groups).filter(isGroup))],
     accountSiteIDs: sites.map((site) => site.id),
   };
 }

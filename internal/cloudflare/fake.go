@@ -37,7 +37,7 @@ type FakeClient struct {
 	switchoverEndpointProof   map[string]bool
 	standaloneClaims          map[string]string
 	standaloneResources       map[fakeStandaloneIdentity]fakePublicResources
-	retiredStandalone         map[fakeStandaloneIdentity]struct{}
+	retiredStandalone         map[fakeStandaloneIdentity]string
 	pendingResources          map[fakePendingScope][]string
 }
 
@@ -62,7 +62,7 @@ func NewFake() *FakeClient {
 		switchoverEndpointProof:   make(map[string]bool),
 		standaloneClaims:          make(map[string]string),
 		standaloneResources:       make(map[fakeStandaloneIdentity]fakePublicResources),
-		retiredStandalone:         make(map[fakeStandaloneIdentity]struct{}),
+		retiredStandalone:         make(map[fakeStandaloneIdentity]string),
 		pendingResources:          make(map[fakePendingScope][]string),
 	}
 }

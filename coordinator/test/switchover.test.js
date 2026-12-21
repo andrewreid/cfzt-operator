@@ -144,7 +144,7 @@ test("an authenticated pending request hands off once through a fresh, eligible 
   const f = fixture(t);
   await f.bootstrap();
   f.configure("home", { force: false });
-  f.configure("backup", { force: false, switchover: false });
+  f.configure("backup", { groups: ["*"], suffixes: [hostname], force: false, switchover: false });
   assert.equal((await f.decide("backup")).Action, "Wait");
   const op = f.operation();
   const waiting = phase("AwaitingTarget", "WaitingForTarget");
@@ -198,8 +198,9 @@ test("an authenticated pending request hands off once through a fresh, eligible 
   assert.equal((await f.decide("home", { Priority: 1000 })).HealthDecision, "Cooldown");
 
   f.advance(1000);
-  f.configure("backup", { switchover: true });
   const failback = f.operation("backup", { requestID: "reverse", targetID: "home", generation: 2 });
+  await assert.rejects(failback("Start"), { code: "Forbidden" });
+  f.configure("backup", { switchover: true });
   assert.deepEqual(await failback("Start"), waiting);
   f.advance(1);
   const returned = await f.decide("home");
@@ -222,9 +223,9 @@ test("authorization, immutable bindings and missing-receipt cancellation are enf
   await assert.rejects(f.operation("home", { targetID: "unconfigured" })("Start"), { code: "Forbidden" });
   f.configure("backup", { groups: [] });
   await assert.rejects(start("Start"), { code: "Forbidden" });
-  f.configure("backup", { groups: [group], suffixes: ["elsewhere.example"] });
+  f.configure("backup", { groups: ["*"], suffixes: ["elsewhere.example"] });
   await assert.rejects(start("Start"), { code: "Forbidden" });
-  f.configure("backup", { suffixes: ["example.com"] });
+  f.configure("backup", { groups: [group], suffixes: ["example.com"] });
   await assert.rejects(start("Start", { scope: { Hostname: "*.example.com" } }), { code: "Invalid" });
   await assert.rejects(start("Start", { scope: { Group: "" } }), { code: "Invalid" });
   await assert.rejects(start("Start", { input: { DeadlineMillis: Date.now() + 3_600_001 } }), { code: "Invalid" });
@@ -255,6 +256,31 @@ test("authorization, immutable bindings and missing-receipt cancellation are enf
   f.configure("home", { switchover: true });
   assert.deepEqual(await start("Cancel"), cancelled);
   assert.equal((await f.decide("backup")).Action, "Wait");
+});
+
+test("revoking wildcard access during a planned switchover blocks target acquisition", async (t) => {
+  const f = fixture(t);
+  f.configure("home", { groups: ["*"] });
+  f.configure("backup", { groups: ["*"], suffixes: [hostname] });
+  await f.bootstrap();
+  const op = f.operation();
+  assert.deepEqual(await op("Start"), phase("AwaitingTarget", "WaitingForTarget"));
+  f.advance(1);
+
+  f.configure("home", { groups: ["other-group"] });
+  assert.equal((await f.decide("backup")).Action, "Wait");
+  await assert.rejects(op("Poll"), { code: "Forbidden" });
+  f.configure("home", { groups: [group], suffixes: ["elsewhere.example"] });
+  assert.equal((await f.decide("backup")).Action, "Wait");
+  f.configure("home", { suffixes: [hostname] });
+
+  f.configure("backup", { groups: ["other-group"] });
+  await assert.rejects(f.decide("backup"), { code: "Forbidden" });
+  f.configure("backup", { groups: ["*"], suffixes: ["elsewhere.example"] });
+  await assert.rejects(f.decide("backup"), { code: "Forbidden" });
+  assert.equal((await f.storage.get(groupKey)).owner, "home");
+  f.configure("backup", { suffixes: [hostname] });
+  assert.equal((await f.decide("backup")).Action, "Acquire");
 });
 
 test("source proof failure is durable, including when DNS does not point to the incumbent", async (t) => {

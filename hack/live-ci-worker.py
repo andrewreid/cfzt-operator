@@ -149,7 +149,7 @@ def setup(state_path, run_suffix, account, deploy_token):
          "suffixes": [zone], "groups": list(groups.values()),
          "policyAdmin": True, "force": True, "switchover": True},
         {"id": peer_id, "tokenSHA256": hashlib.sha256(peer_token.encode()).hexdigest(),
-         "suffixes": list(hosts.values()), "groups": list(groups.values()), "force": True},
+         "suffixes": list(hosts.values()), "groups": ["*"], "force": True},
     ]
     # Persist ownership before uploading so the separate cleanup step can handle partial deploys.
     if workers_api(account, deploy_token, f"services/{name}", missing_ok=True) is not None:
