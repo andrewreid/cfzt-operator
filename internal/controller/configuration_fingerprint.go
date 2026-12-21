@@ -204,7 +204,7 @@ func fingerprintGates(gates []cfztv1alpha1.ReadinessGate) []fingerprintReadiness
 			Kind:       gate.Kind,
 			Condition:  gate.Condition,
 			Status:     cmp.Or(gate.Status, string(metav1.ConditionTrue)),
-			MaxAge:     cmp.Or(gate.MaxAge.Duration, 5*time.Minute),
+			MaxAge:     gate.EffectiveMaxAge(),
 		}
 		if gate.MaxDataAge != nil {
 			entry.MaxDataAge = gate.MaxDataAge.Duration

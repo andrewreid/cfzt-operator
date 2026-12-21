@@ -99,9 +99,7 @@ func (ev *Evaluator) evaluateGate(ctx context.Context, namespace string, gate cf
 	if gate.Status == "" {
 		gate.Status = string(metav1.ConditionTrue)
 	}
-	if gate.MaxAge.Duration == 0 {
-		gate.MaxAge.Duration = 5 * time.Minute
-	}
+	gate.MaxAge.Duration = gate.EffectiveMaxAge()
 	if !validGate(gate) {
 		result.Reason = "InvalidGate"
 		return

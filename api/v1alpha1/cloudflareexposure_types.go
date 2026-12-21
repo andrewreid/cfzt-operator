@@ -442,6 +442,11 @@ type ReadinessGate struct {
 	MaxDataAge *metav1.Duration `json:"maxDataAge,omitempty"`
 }
 
+// EffectiveMaxAge returns the configured assessment age limit or its default.
+func (g ReadinessGate) EffectiveMaxAge() time.Duration {
+	return cmp.Or(g.MaxAge.Duration, 5*time.Minute)
+}
+
 // CloudflareExposureSpec defines the desired state of CloudflareExposure.
 //
 // +kubebuilder:validation:XValidation:rule="(has(self.sourceRef) && self.sourceRef.kind == 'Service') || (has(self.origin) && (has(self.origin.routingMode) || (has(self.origin.protocol) && has(self.origin.host) && has(self.origin.port))))",message="origin protocol, host, and port are required unless sourceRef.kind is Service or origin.routingMode is set"

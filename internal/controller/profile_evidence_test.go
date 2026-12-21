@@ -1,12 +1,15 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
@@ -85,6 +88,37 @@ func TestProfileHealthStatusRevalidatesBeforeWrite(t *testing.T) {
 	}
 	if raw.Status.HealthCheck == nil || raw.Status.HealthCheck.RouteHash != "" || raw.Status.HealthCheck.RespondingConnectors != 0 {
 		t.Fatalf("stale evidence remained after the profile edit: %+v", raw.Status.HealthCheck)
+	}
+}
+
+func TestProfilePublicationPreservesInheritedProbeEvidence(t *testing.T) {
+	raw, _, tunnel, profile := profiledEvidenceInputs(t, time.Now().Truncate(time.Second))
+	raw.Spec.Failover = nil
+	raw.Status.Cloudflare.DnsRecordId = ""
+	tunnel.Spec.Dns.Manage = false
+	setExposureCondition(raw, ConditionPublicationReady, metav1.ConditionUnknown, reasonPublicationPending, "Waiting for publication")
+	want := raw.Status.HealthCheck.DeepCopy()
+	kube := geographicTestReader(t, raw, tunnel, profile)
+	coordinator := cloudflare.NewFake()
+	r := &CloudflareExposureReconciler{
+		Client:    kube,
+		APIReader: kube,
+		NewCloudflareClient: func(context.Context, CredentialsRef) (cloudflare.Client, error) {
+			return coordinator, nil
+		},
+	}
+	t.Cleanup(func() { deletePromotionMetrics(raw.Namespace, raw.Name) })
+	key := client.ObjectKeyFromObject(raw)
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(t.Context(), key, raw); err != nil {
+		t.Fatal(err)
+	}
+	requireHealthCondition(t, raw, ConditionPublicationReady, metav1.ConditionTrue, ReasonReconciled)
+	requireHealthCondition(t, raw, ConditionReady, metav1.ConditionTrue, ReasonReconciled)
+	if raw.Spec.HealthCheck != nil || !equality.Semantic.DeepEqual(raw.Status.HealthCheck, want) {
+		t.Fatalf("publication changed the inline check or inherited probe evidence: spec = %+v, status = %+v, want status %+v", raw.Spec.HealthCheck, raw.Status.HealthCheck, want)
 	}
 }
 

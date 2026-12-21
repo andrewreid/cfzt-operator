@@ -43,6 +43,21 @@ func TestPromotionAcquisitionDeadlineUsesEarliestGateExpiration(t *testing.T) {
 	}
 }
 
+func TestReadinessGateDefaultExpiration(t *testing.T) {
+	observedAt := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	observed := cfztv1alpha1.ReadinessGateStatus{Status: metav1.ConditionTrue, ObservedAt: &observedAt}
+	want := observedAt.Add(5 * time.Minute)
+	for _, age := range []time.Duration{0, 5 * time.Minute} {
+		gate := cfztv1alpha1.ReadinessGate{MaxAge: metav1.Duration{Duration: age}}
+		if got := gateObservationDeadline(gate, observed, want.Add(-time.Second)); !got.Equal(want) {
+			t.Errorf("observation deadline with maxAge %s = %s, want %s", age, got, want)
+		}
+		if got := gateObservationDeadline(gate, observed, want); !got.IsZero() {
+			t.Errorf("expired observation with maxAge %s still has a deadline of %s", age, got)
+		}
+	}
+}
+
 func TestPromotionRejectsSupersededSnapshots(t *testing.T) {
 	const changedToken = "replaced-force-token"
 	for _, tc := range []struct {

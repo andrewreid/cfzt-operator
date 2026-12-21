@@ -200,7 +200,7 @@ func gateObservationDeadline(gate cfztv1alpha1.ReadinessGate, observed cfztv1alp
 	if (observed.Status != metav1.ConditionTrue && observed.Status != metav1.ConditionFalse) || observed.ObservedAt == nil || observed.ObservedAt.After(now) {
 		return time.Time{}
 	}
-	deadline := observed.ObservedAt.Add(gateMaxAge(gate))
+	deadline := observed.ObservedAt.Add(gate.EffectiveMaxAge())
 	if gate.MaxDataAge != nil {
 		verified := observed.LastVerifiedTime
 		if verified == nil || verified.After(now) {
@@ -214,13 +214,6 @@ func gateObservationDeadline(gate cfztv1alpha1.ReadinessGate, observed cfztv1alp
 		return time.Time{}
 	}
 	return deadline
-}
-
-func gateMaxAge(gate cfztv1alpha1.ReadinessGate) time.Duration {
-	if gate.MaxAge.Duration == 0 {
-		return 5 * time.Minute
-	}
-	return gate.MaxAge.Duration
 }
 
 func readinessGateMessage(reason string) string {
@@ -240,7 +233,7 @@ func (p *promotionEvaluation) gateRequeue(exposure *cfztv1alpha1.CloudflareExpos
 	for i, gate := range exposure.Spec.Failover.ReadinessGates {
 		// Poll boundedly even when the producer is missing or no timestamp is
 		// current. Poll earlier when a passing observation will age out.
-		gateDelay := min(30*time.Second, gateMaxAge(gate))
+		gateDelay := min(30*time.Second, gate.EffectiveMaxAge())
 		if i < len(p.status.ReadinessGates) {
 			if deadline := gateObservationDeadline(gate, p.status.ReadinessGates[i], now); !deadline.IsZero() {
 				gateDelay = min(gateDelay, deadline.Sub(now))
