@@ -471,7 +471,7 @@ func waitFeatureWithdrawal(h *smokeHarness, exposure *cfztv1alpha1.CloudflareExp
 
 func waitFeatureEdgeResponse(h *smokeHarness, hostname, expectedBody string) {
 	h.t.Helper()
-	httpClient := smokeHTTPClient()
+	httpClient := smokeHTTPClient(true)
 	defer httpClient.CloseIdleConnections()
 	h.waitFor("HTTPS response from the feature origin through Cloudflare", hostnameHTTPTimeout, func() (bool, error) {
 		req, err := http.NewRequestWithContext(h.ctx, http.MethodGet, "https://"+hostname+featureStatusPath, nil)

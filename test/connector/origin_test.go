@@ -56,8 +56,7 @@ func TestPinnedRemoteTLSOrigin(t *testing.T) {
 	server.StartTLS()
 	t.Cleanup(server.Close)
 
-	good := remoteProxy(t, server.URL, originName, firstPath, true, false)
-	assertResponse(t, good, originName+"|"+hostHeader+"|"+publicName+"|HTTP/2.0")
+	assertResponse(t, remoteProxy(t, server.URL, originName, firstPath, true, false), originName+"|"+hostHeader+"|"+publicName+"|HTTP/2.0")
 	assertResponse(t, remoteProxy(t, server.URL, originName, firstPath, false, false), originName+"|"+hostHeader+"|"+publicName+"|HTTP/1.1")
 	_, err := request(t, remoteProxy(t, server.URL, "wrong.example.test", firstPath, true, false))
 	var nameErr x509.HostnameError
@@ -68,9 +67,10 @@ func TestPinnedRemoteTLSOrigin(t *testing.T) {
 	assertUnknownAuthority(t, remoteProxy(t, server.URL, originName, secondPath, true, false))
 	assertResponse(t, remoteProxy(t, server.URL, originName, "", true, true), originName+"|"+hostHeader+"|"+publicName+"|HTTP/2.0")
 
+	// Load the old CA before rotating and save the first handshake for after rotation.
+	oldCAProxy := remoteProxy(t, server.URL, originName, firstPath, true, false)
 	active.Store(&second)
-	server.CloseClientConnections()
-	assertUnknownAuthority(t, good)
+	assertUnknownAuthority(t, oldCAProxy)
 	assertResponse(t, remoteProxy(t, server.URL, originName, secondPath, true, false), originName+"|"+hostHeader+"|"+publicName+"|HTTP/2.0")
 }
 

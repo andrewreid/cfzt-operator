@@ -33,6 +33,7 @@ const (
 	ReasonHostnameConflict              = "HostnameConflict"
 	ReasonForeignResource               = "ForeignResource"
 	ReasonAccessAppPending              = "AccessAppPending"
+	ReasonAccessPending                 = "AccessPending"
 	ReasonAccessApplicationsUnsupported = "AccessApplicationsUnsupported"
 	ReasonPolicyNotFound                = "PolicyNotFound"
 	ReasonPolicyNotReady                = "PolicyNotReady"

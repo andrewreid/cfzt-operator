@@ -132,8 +132,16 @@ func TestCloudflareLifecycle(t *testing.T) {
 
 	t.Log("creating public and Access exposures")
 	h.createExposures()
+	pendingDNSID := h.waitAccessPublicationPending(resourceReadyTimeout)
+	access := h.waitAccessReadyAndChallenged(resourceReadyTimeout, "/hostname", "/admin/hostname")
+	activeAccessTarget := tunnelIDBefore + ".cfargotunnel.com"
+	accessDNS := h.waitDNSCNAME(ctx, "active Access CNAME", h.cfg.accessHostname, activeAccessTarget, resourceReadyTimeout)
+	assertEqual(t, "Access CNAME ID across publication", pendingDNSID, accessDNS.ID)
+	assertEqual(t, "published Access CNAME status ID", accessDNS.ID, access.Status.Cloudflare.DnsRecordId)
+	if !accessDNS.Proxied {
+		t.Fatalf("published Access CNAME for %s is not proxied", h.cfg.accessHostname)
+	}
 	public := h.waitExposureReady(publicExposure, resourceReadyTimeout)
-	access := h.waitExposureReady(accessExposure, resourceReadyTimeout)
 	publicDNSBefore := public.Status.Cloudflare.DnsRecordId
 	publicRouteBefore := public.Status.Cloudflare.PublicHostnameRouteHash
 	accessDNSBefore := access.Status.Cloudflare.DnsRecordId
@@ -155,8 +163,6 @@ func TestCloudflareLifecycle(t *testing.T) {
 	// Slice 6 adjustment: subtask 7 split write PolicyUUID from read
 	// PolicyUUIDs, so live smoke reads the CF app back through the slice shape.
 	h.assertAccessApplications(access.Status.Cloudflare.AccessApplications, policyIDBefore)
-	h.assertAccessChallenged("/hostname")
-	h.assertAccessChallenged("/admin/hostname")
 
 	t.Log("checking idempotency after re-apply and operator restart")
 	h.updateAccessPolicyNoop()

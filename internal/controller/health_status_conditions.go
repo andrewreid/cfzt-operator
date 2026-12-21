@@ -75,6 +75,8 @@ func invalidatesPromotionEvidence(reason string) bool {
 func setHealthDNSCondition(exposure *cfztv1alpha1.CloudflareExposure, managed, managementKnown bool) {
 	publication := meta.FindStatusCondition(exposure.Status.Conditions, ConditionPublicationReady)
 	switch {
+	case publication != nil && publication.ObservedGeneration == exposure.Generation && publication.Reason == ReasonAccessPending:
+		setExposureCondition(exposure, ConditionDNSReady, metav1.ConditionFalse, ReasonAccessPending, publication.Message)
 	case publication != nil && publication.ObservedGeneration == exposure.Generation && publication.Reason == ReasonDNSWriteFailed:
 		setExposureCondition(exposure, ConditionDNSReady, metav1.ConditionFalse, ReasonDNSWriteFailed, "Managed DNS reconciliation failed")
 	case managementKnown && !managed:
@@ -144,6 +146,10 @@ func localHealthStatus(tunnel, origin metav1.ConditionStatus) metav1.ConditionSt
 }
 
 func setHealthServing(exposure *cfztv1alpha1.CloudflareExposure, publication *metav1.Condition, localStatus metav1.ConditionStatus, now time.Time) {
+	if publication.Reason == ReasonAccessPending {
+		setExposureCondition(exposure, ConditionServing, metav1.ConditionFalse, ReasonAccessPending, publication.Message)
+		return
+	}
 	role := exposure.Status.Failover
 	if exposure.Spec.Failover != nil {
 		switch {

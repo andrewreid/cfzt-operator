@@ -15,6 +15,7 @@ const operations = new Map([
   ["AccessPolicy", ["AccessPolicies.List", "AccessPolicies.GetMetadata", "AccessPolicies.Get", "AccessPolicies.Create", "AccessPolicies.Update", "AccessPolicies.Delete", "AccessPolicies.CleanupPending"]],
   ["Exposure", [
     "Zones.Resolve", "Zones.List", "DNSRecords.List", "DNSRecords.Create", "DNSRecords.Update", "DNSRecords.Delete",
+    "DNSRecords.CreateProtected", "DNSRecords.UpdateProtected",
     "AccessApplications.List", "AccessApplications.Create", "AccessApplications.Update", "AccessApplications.Delete",
     "AccessTags.Ensure", "AccessTags.Delete", "Failover.Decide", "Failover.DecideV2", "Failover.DecideV3", "Failover.Confirm",
     "Failover.Inspect", "Failover.Release", "Failover.Switchover", "Groups.Unreserve",

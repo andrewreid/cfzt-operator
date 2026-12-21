@@ -13,6 +13,10 @@ var ErrNotFound = errors.New("cloudflare: resource not found")
 // variant outside the MVP rule set supported by this operator.
 var ErrUnsupportedAccessRule = errors.New("cloudflare: unsupported access rule")
 
+// ErrAccessPending is returned when the coordinator is waiting to confirm
+// Access enforcement before publishing managed DNS.
+var ErrAccessPending = errors.New("cloudflare: Access enforcement pending")
+
 var (
 	ErrConflict    = errors.New("cloudflare: resource conflict")
 	ErrForbidden   = errors.New("cloudflare: operation forbidden")

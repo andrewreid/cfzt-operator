@@ -3,6 +3,7 @@ const statuses = new Map([
   ["Forbidden", 403],
   ["NotFound", 404],
   ["Conflict", 409],
+  ["AccessPending", 409],
   ["UnsupportedAccessRule", 422],
   ["RateLimited", 429],
   ["Unavailable", 503],

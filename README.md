@@ -36,6 +36,8 @@ The Worker needs the following Cloudflare token permissions.
 
 When upgrading for HTTPS origin options, deploy the updated coordinator first, then apply the new CRDs and upgrade the chart including its ConfigMap permissions. An older coordinator cannot process the new configuration operation.
 
+Deploy the updated coordinator before upgrading operators that publish managed DNS for Access-enabled Exposures. See [first publication and troubleshooting](coordinator/README.md#first-publication-with-access).
+
 Deploy the [coordinator](coordinator/README.md) once per account. Authorize the site ID, hostname suffixes and failover groups for each cluster. Substitute the actual HTTPS endpoint and site ID below. For the change to centralised writes, see the [capacity and failure model](docs/coordinator.md#operating-limits). Existing installations should follow the [migration procedure](#migration-from-the-dns-lease-release) before starting a new operator.
 
 ```sh
