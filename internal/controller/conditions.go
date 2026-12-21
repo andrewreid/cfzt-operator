@@ -29,6 +29,7 @@ const (
 	ReasonIngressWritePending           = "IngressWritePending"
 	ReasonWorkloadNotReady              = "WorkloadNotReady"
 	ReasonOriginInvalid                 = "OriginInvalid"
+	ReasonProfileInvalid                = "ProfileInvalid"
 	ReasonHostnameConflict              = "HostnameConflict"
 	ReasonForeignResource               = "ForeignResource"
 	ReasonAccessAppPending              = "AccessAppPending"

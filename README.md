@@ -9,6 +9,7 @@ Kubernetes operator for managing Cloudflare Tunnel, public hostname exposure, Cl
 |---|---|---|---|
 | `CloudflareTunnel` | Cluster | `cft` | Creates or adopts a remotely managed Cloudflare Tunnel, stores its token, deploys `cloudflared`, and writes the tunnel ingress config. |
 | `CloudflareExposure` | Namespaced | `cfe` | Publishes one hostname through a tunnel, optionally creating a proxied DNS CNAME and one or more Access applications. |
+| `CloudflareExposureProfile` | Namespaced | `cfep` | Shares origin and health defaults and enforces verified HTTPS or Access requirements. |
 | `CloudflareFailoverRequest` | Namespaced | `cfr` | Requests and verifies a [planned HealthAware switchover](docs/switchover.md) from the current primary. |
 | `CloudflareAccessPolicy` | Cluster | `cfap` | Manages one reusable account-level Access policy that Exposures can reference by name. |
 | `CloudflareTunnelRoute` | Cluster | `cftr` | Registers one private-network CIDR route on a tunnel. |
@@ -205,6 +206,33 @@ Status records `status.tunnelId`, `status.tokenSecretRef.name`, `status.dnsMode`
 
 A name collision without a matching durable binding blocks management. Follow [resource import](coordinator/MIGRATION.md) for existing tunnels. Patching Kubernetes status alone cannot authorize adoption.
 
+### CloudflareExposureProfile
+
+Use a [namespaced profile](docs/exposure-profiles.md) to share requirements across applications. This example requires a verified HTTPS origin, defaults the connect timeout to 10 seconds and checks `/status`.
+
+```yaml
+apiVersion: cfzt.reid.ee/v1alpha1
+kind: CloudflareExposureProfile
+metadata:
+  name: identity-provider
+  namespace: kanidm
+spec:
+  origin:
+    tls:
+      verify: true
+    timeouts:
+      connect: 10s
+  healthCheck:
+    httpGet:
+      path: /status
+    interval: 15s
+    failureThreshold: 3
+```
+
+Add `spec.profileRef.name: identity-provider` to an HTTPS Exposure in `kanidm`. An inline health check replaces the entire profile check. Each explicit timeout overrides its corresponding default. A conflicting security setting blocks publication.
+
+Apply the operator CRDs and upgrade the chart and RBAC on every site before using profiles. Removing a referenced profile withdraws its consumers' ingress rules. Migrate those consumers first.
+
 ### CloudflareExposure
 
 `CloudflareExposure` is namespaced and publishes one hostname. `spec.origin` can point at an in-cluster Service DNS name, LAN hostname, or public host reachable from `cloudflared`.
@@ -216,6 +244,7 @@ Field notes:
 | `spec.hostname` | Public hostname. A [Gateway API source](docs/gateway-api.md) may supply one unambiguous hostname when Access is disabled. Access always requires an explicit hostname. Native routing modes require a concrete name. Other origins support [wildcards](#wildcard-hostnames). |
 | `spec.tunnelRef.name` | Referenced `CloudflareTunnel`. Immutable. |
 | `spec.origin.protocol`, `host`, `port` | Use an explicit destination or derive it from a Service or [Gateway API source](docs/gateway-api.md). |
+| `spec.profileRef.name` | Optional [CloudflareExposureProfile](docs/exposure-profiles.md) in this namespace. |
 | `spec.origin.routingMode` | `Gateway` routes through the selected listener. `Backend` connects directly to a route backend. |
 | `spec.sourceRef.sectionName` | Optional Gateway listener name when a routing mode is set. |
 | `spec.origin.tls` | HTTPS server name, certificate verification and optional CA bundle. |
@@ -404,14 +433,15 @@ The operator refuses to mutate Cloudflare resources it cannot prove it owns:
 | Access policy | Durable binding plus `CloudflareAccessPolicy.status.policyId` | `ForeignPolicy` |
 | Tunnel route | `CloudflareTunnelRoute.status.routeId` plus comment `managed-by=cfzt source-uid=<route-uid>` | `ForeignRoute` |
 
-The Tunnel controller publishes one complete ingress document. If a previously accepted origin becomes invalid, the controller retains its last accepted rule for the same Exposure UID and hostname. Other valid routes can change independently. A new invalid origin gets no upstream. If a broader wildcard covers its hostname, an explicit 503 rule prevents fallback. Deleting the Exposure withdraws its rule. The [publication contract](docs/https-origins.md) describes exceptions and recovery.
+The Tunnel controller publishes one complete ingress document. The controller can retain a previously accepted rule for the same Exposure UID and hostname when an origin becomes invalid. A revoked Gateway attachment or an invalid profile withdraws the rule. Other valid routes can change independently. A new invalid origin gets no upstream. If a broader wildcard covers its hostname, an explicit 503 rule prevents fallback. Deleting the Exposure withdraws its rule. The [publication contract](docs/https-origins.md) describes exceptions and recovery.
 
 For a failover Exposure (`spec.failover`) the shared Access app set and DNS CNAME carry the **failover-group ID** as their `source-uid` instead of the per-CR uid, so either cluster's operator recognizes them as owned. A promoted standby re-lists the group-owned Access applications remotely and discovers the live shared set from Cloudflare rather than trusting stale local status. Deletion of a failover Exposure proves **current** lease ownership before tearing down the shared CNAME / Access set: a standby — or a former primary whose peer has taken over — leaves the shared resources for the live owner.
 
-Deletion is finalizer-driven:
+Profiles own no Cloudflare resources. Other resource types use finalizers for cleanup.
 
 | Delete | What happens |
 |---|---|
+| `CloudflareExposureProfile` | Leaves referencing Exposures in place and blocks their publication until the reference is valid again. |
 | `CloudflareExposure` | Removes owned Access applications, DNS CNAME, and tunnel ingress rule. |
 | `CloudflareTunnelRoute` | Deletes the owned Cloudflare private-network route. |
 | `CloudflareAccessPolicy` | Blocks with `BlockedByExposures` until no Exposure references it. |

@@ -98,6 +98,7 @@ rules:
   - cfzt.reid.ee
   resources:
   - cloudflareaccesspolicies/status
+  - cloudflareexposureprofiles/status
   - cloudflareexposures/status
   - cloudflarefailoverrequests/status
   - cloudflaretunnelroutes/status
@@ -106,6 +107,14 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - cfzt.reid.ee
+  resources:
+  - cloudflareexposureprofiles
+  verbs:
+  - get
+  - list
+  - watch
 - apiGroups:
   - cfzt.reid.ee
   resources:

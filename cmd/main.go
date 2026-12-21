@@ -200,6 +200,13 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "cloudflareexposure")
 		os.Exit(1)
 	}
+	if err := (&controller.CloudflareExposureProfileReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "cloudflareexposureprofile")
+		os.Exit(1)
+	}
 
 	if err := (&controller.CloudflareFailoverRequestReconciler{
 		Base:       newBase("cloudflarefailoverrequest-controller"),

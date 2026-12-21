@@ -61,6 +61,47 @@ type HealthCheckSpec struct {
 	SuccessThreshold int32 `json:"successThreshold,omitempty"`
 }
 
+// ExposureProfileHealthCheck configures defaults for periodic origin probes.
+// It matches HealthCheckSpec and defaults the HTTP GET method when omitted.
+//
+// +kubebuilder:validation:XValidation:rule="duration(self.timeout) <= duration(self.interval)",message="timeout must not exceed interval"
+type ExposureProfileHealthCheck struct {
+	// HTTPGet checks that the origin returns one of the expected status codes.
+	// +kubebuilder:default={}
+	// +optional
+	HTTPGet HTTPGetHealthCheck `json:"httpGet,omitzero"`
+
+	// Interval is the time between probe rounds, in whole seconds from 5s to 1h.
+	// +kubebuilder:default="15s"
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="[duration(self)].all(d, d >= duration('5s') && d <= duration('1h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="interval must be a whole number of seconds between 5s and 1h"
+	// +optional
+	Interval metav1.Duration `json:"interval,omitzero"`
+
+	// Timeout bounds a probe round, in whole seconds from 1s to 30s.
+	// +kubebuilder:default="5s"
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="[duration(self)].all(d, d >= duration('1s') && d <= duration('30s') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="timeout must be a whole number of seconds between 1s and 30s"
+	// +optional
+	Timeout metav1.Duration `json:"timeout,omitzero"`
+
+	// FailureThreshold is the number of consecutive failed rounds required to report an unhealthy origin.
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=20
+	// +optional
+	FailureThreshold int32 `json:"failureThreshold,omitempty"`
+
+	// SuccessThreshold is the number of consecutive successful rounds required to report a healthy origin.
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=20
+	// +optional
+	SuccessThreshold int32 `json:"successThreshold,omitempty"`
+}
+
 // HTTPGetHealthCheck describes a direct HTTP GET to the configured origin.
 type HTTPGetHealthCheck struct {
 	// Path is an absolute URL path without an authority, query string or fragment.

@@ -458,7 +458,7 @@ type ReadinessGate struct {
 // +kubebuilder:validation:XValidation:rule="self.tunnelRef.name == oldSelf.tunnelRef.name",message="tunnelRef.name is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.sourceRef) == has(oldSelf.sourceRef) && (!has(self.sourceRef) || self.sourceRef == oldSelf.sourceRef)",message="sourceRef is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.failover) == has(oldSelf.failover) && (!has(self.failover) || self.failover.group == oldSelf.failover.group)",message="failover membership is immutable"
-// +kubebuilder:validation:XValidation:rule="has(self.healthCheck) || !has(self.failover) || (!has(self.failover.health) && (!has(self.failover.promotionPolicy) || self.failover.promotionPolicy != 'HealthAware'))",message="HealthAware and failover.health require spec.healthCheck"
+// +kubebuilder:validation:XValidation:rule="has(self.healthCheck) || has(self.profileRef) || !has(self.failover) || (!has(self.failover.health) && (!has(self.failover.promotionPolicy) || self.failover.promotionPolicy != 'HealthAware'))",message="HealthAware and failover.health require spec.healthCheck or spec.profileRef"
 type CloudflareExposureSpec struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxLength=120
@@ -481,6 +481,10 @@ type CloudflareExposureSpec struct {
 
 	// +kubebuilder:validation:Optional
 	SourceRef *SourceRef `json:"sourceRef,omitempty"`
+
+	// ProfileRef names a CloudflareExposureProfile in this namespace.
+	// +optional
+	ProfileRef *ExposureProfileRef `json:"profileRef,omitempty"`
 
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:XValidation:rule="!has(self.routingMode) || has(self.protocol)",message="origin.protocol is required with origin.routingMode"

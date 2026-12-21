@@ -1326,8 +1326,9 @@ spec:
                       type: string
                     sourceHash:
                       description: |-
-                        SourceHash is the lowercase SHA-256 hex digest of the Gateway API
-                        dependencies used to bind health evidence independently of the ingress rule hash.
+                        SourceHash binds health evidence to the Gateway API dependencies and the
+                        exposure profile's UID and generation, when present. It is a lowercase
+                        SHA-256 hex digest independent of the ingress rule hash.
                       pattern: ^[0-9a-f]{64}$
                       type: string
                   required:

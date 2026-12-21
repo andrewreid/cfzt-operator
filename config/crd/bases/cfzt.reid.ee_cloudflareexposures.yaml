@@ -545,6 +545,17 @@ spec:
                     [duration(self.timeouts.tlsHandshake)].all(d, d >= duration(''1s'')
                     && d <= duration(''1h'') && (d - duration(''1ns'')).getSeconds()
                     < d.getSeconds())'
+              profileRef:
+                description: ProfileRef names a CloudflareExposureProfile in this
+                  namespace.
+                properties:
+                  name:
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                required:
+                - name
+                type: object
               sourceRef:
                 description: SourceRef identifies a same-namespace source object used
                   for origin resolution.
@@ -645,10 +656,11 @@ spec:
             - message: failover membership is immutable
               rule: has(self.failover) == has(oldSelf.failover) && (!has(self.failover)
                 || self.failover.group == oldSelf.failover.group)
-            - message: HealthAware and failover.health require spec.healthCheck
-              rule: has(self.healthCheck) || !has(self.failover) || (!has(self.failover.health)
-                && (!has(self.failover.promotionPolicy) || self.failover.promotionPolicy
-                != 'HealthAware'))
+            - message: HealthAware and failover.health require spec.healthCheck or
+                spec.profileRef
+              rule: has(self.healthCheck) || has(self.profileRef) || !has(self.failover)
+                || (!has(self.failover.health) && (!has(self.failover.promotionPolicy)
+                || self.failover.promotionPolicy != 'HealthAware'))
           status:
             description: CloudflareExposureStatus defines the observed state of CloudflareExposure.
             properties:

@@ -17,8 +17,6 @@ import (
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/health"
 	"github.com/andrewreid/cfzt-operator/internal/naming"
-	"github.com/andrewreid/cfzt-operator/internal/origin"
-	"github.com/andrewreid/cfzt-operator/internal/tunnelconfig"
 	"github.com/andrewreid/cfzt-operator/internal/workload"
 )
 
@@ -58,7 +56,7 @@ func (r *HealthReconciler) observeHealth(ctx context.Context, exposure *cfztv1al
 		return inputs.observation
 	}
 	started := time.Now()
-	results := r.collectConnectorHealth(ctx, inputs, check.Timeout.Duration)
+	results := r.collectConnectorHealth(ctx, inputs, inputs.request.Check.Timeout.Duration)
 	duration := time.Since(started)
 	// Source objects, routes, credentials and pods can change during a probe.
 	// Only use responses that still apply to the current route and connectors.
@@ -110,7 +108,7 @@ func (r *HealthReconciler) readHealthInputs(ctx context.Context, exposure *cfztv
 	inputs.tunnelUID = tunnel.UID
 	obs.DNSManaged = tunnel.Spec.Dns.Manage
 	inputs.request, obs.RouteHash, inputs.sourceOwners, obs.UnknownReason = healthRequestForRoute(ctx, reader, r.GatewayAPI, exposure, &tunnel, check)
-	geographic := geographicHealthEnabled(exposure)
+	geographic := geographicHealthConfigured(exposure)
 	inputs.readConnectorTargets(ctx, connectorReader, &tunnel, geographic)
 	if obs.UnknownReason != "" {
 		return inputs
@@ -139,17 +137,22 @@ func healthRequestForRoute(ctx context.Context, reader client.Reader, available 
 	if err != nil {
 		return health.Request{}, "", nil, healthOriginUnavailable
 	}
-	caHash, _, err := origin.ResolveCA(ctx, reader, resolved)
+	caHash, _, err := resolveExposureCA(ctx, reader, resolved)
 	if err != nil {
 		return health.Request{}, "", nil, healthOriginUnavailable
 	}
-	rule, err := tunnelconfig.Rule(resolved.Spec.Hostname, resolved.Spec.Origin, caHash)
+	hash, err := exposureRouteHash(resolved, sourceHash, caHash)
 	if err != nil {
 		return health.Request{}, "", nil, healthOriginUnavailable
 	}
-	hash := acceptedExposureRouteHash(tunnelconfig.HashRule(rule), sourceHash)
 	if tunnel.Status.TunnelId == "" || tunnel.Status.IngressDocHash == "" || tunnel.Status.PendingIngressDocHash != "" || routeHashForExposure(tunnel, exposure) != hash {
 		return health.Request{}, "", nil, healthWaitingForRoute
+	}
+	if profiledExposure(exposure) {
+		if resolved.Spec.HealthCheck == nil {
+			return health.Request{}, "", nil, healthOriginUnavailable
+		}
+		check = resolved.Spec.HealthCheck.Effective()
 	}
 	request := health.Request{
 		Origin: *resolved.Spec.Origin, Hostname: resolved.Spec.Hostname, CAHash: caHash, Check: check,

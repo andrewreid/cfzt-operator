@@ -1,6 +1,6 @@
 # HTTPS origins and shared tunnel updates
 
-Use the [Exposure example](../README.md#verified-https-origins) for a private Service. The settings control the connection **from cloudflared to the origin**. Cloudflare terminates the public TLS session separately.
+Use the [Exposure example](../README.md#verified-https-origins) for a private Service. The settings control the connection **from cloudflared to the origin**. A namespaced [exposure profile](exposure-profiles.md) can require verified HTTPS, set the trusted CA and supply timeout defaults. Cloudflare terminates the public TLS session separately.
 
 ## Choosing names and trust
 
@@ -32,7 +32,8 @@ The tunnel's accepted hash records a successful Cloudflare API write. It cannot 
 
 | Observation | Behavior and response |
 |---|---|
-| `OriginInvalid` on an Exposure | Check the Service or HTTPRoute, target fields and CA key. A previously accepted rule remains eligible for reuse only for the same namespace, name, UID and public hostname. Correct the source to resume updates. **Deleting the CA source is not revocation.** Delete the Exposure to withdraw its route. |
+| `OriginInvalid` on an Exposure | Check the Service or HTTPRoute, target fields and CA key. A previously accepted rule remains eligible for reuse only for the same namespace, name, UID and public hostname. Correct the source to resume updates. For an unprofiled origin, delete the Exposure to withdraw its rule. A missing CA can leave the accepted rule serving. |
+| `ProfileInvalid` on an Exposure | Check the referenced profile, access requirements and CA. A missing or invalid CA on a profiled Exposure withdraws its rule. Restore the CA and check the rollout. |
 | Duplicate hostname or invalid new origin | The accepted owner keeps its rule. Without an accepted rule the origin is omitted. A named 503 rule blocks traffic that would otherwise fall through to a broader wildcard. Resolve the conflict before relying on the new hostname. |
 | `WorkloadNotReady` during CA staging | Check scheduling, pod readiness and the projected ConfigMaps. A connector in the old namespace can block migration. Restore a missing accepted CA copy from the original source bytes. |
 | Pending ingress hash | The write is unconfirmed. The operator retries the complete desired document even after restart or a return to the previous desired hash. Check coordinator version, site permissions and Cloudflare availability. |
@@ -40,4 +41,4 @@ The tunnel's accepted hash records a successful Cloudflare API write. It cannot 
 
 The controller isolates deterministic invalid origins. Transient Kubernetes read errors, a failed connector rollout, an unauthorized hostname or a rejected Cloudflare write can delay updates to the entire tunnel. The last confirmed ingress document remains the recovery point. The operator does not periodically read the remote document to detect dashboard edits.
 
-For HTTPS, advanced HTTP options and changes to established routes, public DNS and Access changes wait for an accepted matching rule. An unconfirmed write also blocks new failover acquisition. A valid active primary can renew its existing lease during a rollout. An invalid origin can prevent renewal. Both native Gateway API modes require an accepted matching rule even for initial HTTP. A rejected or invalid Gateway API attachment withdraws its rule to avoid forwarding traffic through a revoked listener or backend. See [Gateway API failure handling](gateway-api.md#failure-handling).
+For HTTPS, advanced HTTP options and changes to established routes, public DNS and Access changes wait for an accepted matching rule. An unconfirmed write also blocks new failover acquisition. A valid active primary can renew its existing lease during a rollout. An invalid origin can prevent renewal. Both native Gateway API modes and all profiled Exposures require an accepted matching rule even for initial HTTP. A missing or conflicting profile withdraws the affected rule. A rejected or invalid Gateway API attachment withdraws its rule to avoid forwarding traffic through a revoked listener or backend. See [Gateway API failure handling](gateway-api.md#failure-handling).

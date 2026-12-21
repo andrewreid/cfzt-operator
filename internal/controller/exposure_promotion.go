@@ -60,7 +60,7 @@ func requiresConfigurationMatch(exposure *cfztv1alpha1.CloudflareExposure) bool 
 }
 
 func requiresReadyPromotionRoute(exposure *cfztv1alpha1.CloudflareExposure) bool {
-	return exposure.Spec.Failover != nil && (nativeGatewaySource(exposure) || len(exposure.Spec.Failover.ReadinessGates) > 0 || requiresConfigurationMatch(exposure))
+	return exposure.Spec.Failover != nil && (boundExposureSource(exposure) || len(exposure.Spec.Failover.ReadinessGates) > 0 || requiresConfigurationMatch(exposure))
 }
 
 func (p *promotionEvaluation) acquisitionEvidence(exposure *cfztv1alpha1.CloudflareExposure, now time.Time) (blocked bool, expiresAtMillis int64) {
@@ -266,10 +266,15 @@ func (r *CloudflareExposureReconciler) verifyPromotionAcquisition(ctx context.Co
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	current, err := r.currentPromotionExposure(ctx, exposure)
-	if err != nil || !requireRoute || fingerprint == "" {
+	if err != nil || !requireRoute || (fingerprint == "" && !profiledExposure(exposure)) {
 		return err
 	}
-	return r.verifyPromotionPublications(ctx, current, tunnel, exposure.Status.Cloudflare.PublicHostnameRouteHash, fingerprint)
+	route := exposure.Status.Cloudflare.PublicHostnameRouteHash
+	if fingerprint == "" {
+		_, err := r.currentPromotionRoute(ctx, current, tunnel, route)
+		return err
+	}
+	return r.verifyPromotionPublications(ctx, current, tunnel, route, fingerprint)
 }
 
 func (r *CloudflareExposureReconciler) confirmPromotion(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, status cfztv1alpha1.ExposureCloudflareStatus, state *cloudflare.FailoverState, promotion *promotionEvaluation, requeue ctrl.Result) (ctrl.Result, error) {
@@ -281,7 +286,7 @@ func (r *CloudflareExposureReconciler) confirmPromotion(ctx context.Context, exp
 	}
 	fingerprint := promotion.status.ConfigurationFingerprint
 	if err := r.verifyPromotionConfirmation(ctx, exposure, tunnel, promotion, state); err != nil {
-		if nativeGatewaySource(exposure) && errors.Is(err, origin.ErrInvalidOrigin) {
+		if boundExposureSource(exposure) && errors.Is(err, origin.ErrInvalidOrigin) {
 			return r.rejectGatewaySource(ctx, exposure, err)
 		}
 		reason, message := geographicPreflightReason(err)
@@ -337,22 +342,30 @@ func (r *CloudflareExposureReconciler) currentPromotionExposure(ctx context.Cont
 }
 
 func (r *CloudflareExposureReconciler) verifyPromotionPublications(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, publishedRoute, fingerprint string) error {
-	if err := r.verifyPromotionRoute(ctx, exposure, tunnel, publishedRoute); err != nil {
+	resolved, err := r.currentPromotionRoute(ctx, exposure, tunnel, publishedRoute)
+	if err != nil {
+		return err
+	}
+	if profiledExposure(exposure) {
+		if err := r.verifyPromotionFingerprint(ctx, resolved, fingerprint); err != nil {
+			return err
+		}
+		_, err = r.currentPromotionRoute(ctx, exposure, tunnel, publishedRoute)
 		return err
 	}
 	return r.verifyPromotionFingerprint(ctx, exposure, fingerprint)
 }
 
-func (r *CloudflareExposureReconciler) verifyPromotionRoute(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, publishedRoute string) error {
+func (r *CloudflareExposureReconciler) currentPromotionRoute(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, publishedRoute string) (*cfztv1alpha1.CloudflareExposure, error) {
 	reader := r.exposureReader()
 	var currentTunnel cfztv1alpha1.CloudflareTunnel
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(tunnel), &currentTunnel); err != nil {
-		return err
+		return nil, err
 	}
 	if !samePromotionTunnel(tunnel, &currentTunnel) {
-		return errPromotionInputsChanged
+		return nil, errPromotionInputsChanged
 	}
-	return verifyExpectedPromotionRoute(ctx, reader, r.GatewayAPI, exposure, &currentTunnel, publishedRoute)
+	return resolveExpectedPromotionRoute(ctx, reader, r.GatewayAPI, exposure, &currentTunnel, publishedRoute)
 }
 
 func (r *CloudflareExposureReconciler) verifyGatewayPublicationRoute(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel) error {
@@ -380,7 +393,7 @@ func samePromotionTunnel(expected, current *cfztv1alpha1.CloudflareTunnel) bool 
 }
 
 // acceptedExposureRouteHash binds publication and health evidence to both the
-// ingress rule and any Gateway API routing dependencies accepted by the tunnel.
+// ingress rule and the source and profile revisions accepted by the tunnel.
 func acceptedExposureRouteHash(ruleHash, sourceHash string) string {
 	if ruleHash == "" || sourceHash == "" {
 		return ruleHash
@@ -390,28 +403,45 @@ func acceptedExposureRouteHash(ruleHash, sourceHash string) string {
 }
 
 func verifyExpectedPromotionRoute(ctx context.Context, reader client.Reader, available GatewayAPIAvailability, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, publishedRoute string) error {
+	_, err := resolveExpectedPromotionRoute(ctx, reader, available, exposure, tunnel, publishedRoute)
+	return err
+}
+
+func resolveExpectedPromotionRoute(ctx context.Context, reader client.Reader, available GatewayAPIAvailability, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, publishedRoute string) (*cfztv1alpha1.CloudflareExposure, error) {
 	if tunnel.Status.PendingIngressDocHash != "" || tunnel.Status.IngressDocHash == "" {
-		return errPromotionInputsChanged
+		return nil, errPromotionInputsChanged
 	}
 	resolved, sourceHash, err := currentExposureOrigin(ctx, reader, available, exposure)
 	if err != nil {
-		if !nativeGatewaySource(exposure) || errors.Is(err, errExposureSourceDefaultsPending) {
-			return errPromotionInputsChanged
+		if !boundExposureSource(exposure) || errors.Is(err, errExposureSourceDefaultsPending) {
+			return nil, errPromotionInputsChanged
 		}
-		return fmt.Errorf("verify current Gateway API source: %w", err)
+		return nil, fmt.Errorf("verify current exposure source: %w", err)
 	}
-	caHash, _, err := origin.ResolveCA(ctx, reader, resolved)
+	hash, err := resolvedExposureRouteHash(ctx, reader, resolved, sourceHash)
 	if err != nil {
-		return fmt.Errorf("verify current origin CA: %w", err)
+		return nil, err
 	}
+	if hash != publishedRoute || hash != routeHashForExposure(tunnel, resolved) {
+		return nil, errPromotionInputsChanged
+	}
+	return resolved, nil
+}
+
+func resolvedExposureRouteHash(ctx context.Context, reader client.Reader, resolved *cfztv1alpha1.CloudflareExposure, sourceHash string) (string, error) {
+	caHash, _, err := resolveExposureCA(ctx, reader, resolved)
+	if err != nil {
+		return "", fmt.Errorf("verify current origin CA: %w", err)
+	}
+	return exposureRouteHash(resolved, sourceHash, caHash)
+}
+
+func exposureRouteHash(resolved *cfztv1alpha1.CloudflareExposure, sourceHash, caHash string) (string, error) {
 	rule, err := tunnelconfig.Rule(resolved.Spec.Hostname, resolved.Spec.Origin, caHash)
 	if err != nil {
-		return fmt.Errorf("verify current origin route: %w", err)
+		return "", fmt.Errorf("verify current origin route: %w", err)
 	}
-	if hash := acceptedExposureRouteHash(tunnelconfig.HashRule(rule), sourceHash); hash != publishedRoute || hash != routeHashForExposure(tunnel, resolved) {
-		return errPromotionInputsChanged
-	}
-	return nil
+	return acceptedExposureRouteHash(tunnelconfig.HashRule(rule), sourceHash), nil
 }
 
 func (r *CloudflareExposureReconciler) verifyPromotionFingerprint(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, fingerprint string) error {

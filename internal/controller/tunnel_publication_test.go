@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
@@ -38,6 +39,115 @@ var _ = Describe("Tunnel ingress publication", func() {
 			NewCloudflareClient: newFakeCloudflareClient(indexedClient, fakeCF),
 			APIReader:           k8sClient,
 		}
+	})
+
+	It("rejects a staged ingress change when its profile is deleted before publication", func() {
+		const name = "publication-profile-revoked"
+		tunnel := readyTunnel(ctx, reconciler, name, name)
+		profile := &cfztv1alpha1.CloudflareExposureProfile{
+			Name: name, Namespace: exposureTestNamespace,
+			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{Origin: &cfztv1alpha1.ExposureProfileOrigin{
+				Timeouts: &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: 3 * time.Second}},
+			}},
+		}
+		Expect(k8sClient.Create(ctx, profile)).To(Succeed())
+		exposure := createExposure(ctx, name, tunnel.Name, "profile-revoked.example.com", false)
+		exposure.Spec.ProfileRef = &cfztv1alpha1.ExposureProfileRef{Name: profile.Name}
+		Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
+		waitForIndexedTunnelExposures(ctx, reconciler, tunnel.Name, exposure)
+		reconcileTunnel(ctx, reconciler, tunnel.Name)
+		accepted := fetchTunnel(ctx, tunnel.Name).Status.Routes
+		Expect(accepted).To(HaveLen(1))
+		calls := fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)
+
+		profile.Spec.Origin.Timeouts.Connect.Duration = 7 * time.Second
+		Expect(k8sClient.Update(ctx, profile)).To(Succeed())
+		revoked := false
+		reconciler.APIReader = publicationReadHook{Reader: k8sClient, before: func(object client.Object) {
+			if _, isProfile := object.(*cfztv1alpha1.CloudflareExposureProfile); isProfile && !revoked && fetchTunnel(ctx, tunnel.Name).Status.PendingIngressDocHash != "" {
+				Expect(k8sClient.Delete(ctx, profile)).To(Succeed())
+				revoked = true
+			}
+		}}
+		result, err := reconciler.Reconcile(ctx, reconcile.Request{Name: tunnel.Name})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(revoked).To(BeTrue())
+		Expect(result.RequeueAfter).To(Equal(immediateRequeueDelay))
+		Expect(fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)).To(Equal(calls + 1))
+		document, err := fakeCF.Configuration(tunnel.Status.TunnelId)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(document.Ingress).To(Equal([]cloudflare.IngressRule{{Service: tunnelconfig.CatchAllService}}))
+		current := fetchTunnel(ctx, tunnel.Name)
+		Expect(current.Status.Routes).To(BeEmpty())
+		Expect(current.Status.PendingIngressDocHash).To(BeEmpty())
+	})
+
+	It("checks for profile opt-in before publishing an indexed legacy exposure", func() {
+		const name = "publication-profile-opt-in"
+		tunnel := readyTunnel(ctx, reconciler, name, name)
+		exposure := createExposure(ctx, name, tunnel.Name, "profile-opt-in.example.com", false)
+		waitForIndexedTunnelExposures(ctx, reconciler, tunnel.Name, exposure)
+		calls := fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)
+		changed := false
+		reconciler.APIReader = publicationReadHook{Reader: k8sClient, before: func(object client.Object) {
+			if _, isExposure := object.(*cfztv1alpha1.CloudflareExposure); isExposure && !changed {
+				exposure.Spec.ProfileRef = &cfztv1alpha1.ExposureProfileRef{Name: "unavailable"}
+				Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
+				changed = true
+			}
+		}}
+		result, err := reconciler.Reconcile(ctx, reconcile.Request{Name: tunnel.Name})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(BeTrue())
+		Expect(result.RequeueAfter).To(Equal(immediateRequeueDelay))
+		Expect(fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)).To(Equal(calls))
+		Expect(fetchTunnel(ctx, tunnel.Name).Status.Routes).To(BeEmpty())
+	})
+
+	It("keeps inherited probe credentials and ingress during transient profile reads", func() {
+		const name = "publication-profile-pending"
+		tunnel := readyTunnel(ctx, reconciler, name, name)
+		reconciler.ProbeImage = "operator:test"
+		profile := &cfztv1alpha1.CloudflareExposureProfile{
+			Name: name, Namespace: exposureTestNamespace,
+			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
+				HealthCheck: &cfztv1alpha1.ExposureProfileHealthCheck{},
+			},
+		}
+		Expect(k8sClient.Create(ctx, profile)).To(Succeed())
+		exposure := createExposure(ctx, name, tunnel.Name, "profile-pending.example.com", false)
+		exposure.Spec.ProfileRef = &cfztv1alpha1.ExposureProfileRef{Name: profile.Name}
+		Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
+		waitForIndexedTunnelExposures(ctx, reconciler, tunnel.Name, exposure)
+
+		probeKey := probeSecretKey(tunnel)
+		unavailable := unavailableProfileReader{Reader: k8sClient}
+		reconciler.APIReader = unavailable
+		reconcileTunnel(ctx, reconciler, tunnel.Name)
+		Expect(fetchTunnel(ctx, tunnel.Name).Status.Routes).To(BeEmpty())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, probeKey, &corev1.Secret{}))).To(BeTrue())
+		Expect(fetchCATestDaemonSet(ctx, reconciler, tunnel).Spec.Template.Annotations).NotTo(HaveKey(workload.ProbeChecksumAnnotation))
+
+		reconciler.APIReader = k8sClient
+		reconcileTunnel(ctx, reconciler, tunnel.Name)
+		accepted := fetchTunnel(ctx, tunnel.Name).Status.Routes
+		Expect(accepted).To(HaveLen(1))
+		ds := fetchCATestDaemonSet(ctx, reconciler, tunnel)
+		Expect(ds.Spec.Template.Annotations).To(HaveKey(workload.ProbeChecksumAnnotation))
+		var secret corev1.Secret
+		Expect(k8sClient.Get(ctx, probeKey, &secret)).To(Succeed())
+		calls := fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)
+
+		reconciler.APIReader = unavailable
+		result, err := reconciler.Reconcile(ctx, reconcile.Request{Name: tunnel.Name})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(30 * time.Second))
+		Expect(fetchTunnel(ctx, tunnel.Name).Status.Routes).To(Equal(accepted))
+		Expect(fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)).To(Equal(calls))
+		Expect(fetchCATestDaemonSet(ctx, reconciler, tunnel).Generation).To(Equal(ds.Generation))
+		var retainedSecret corev1.Secret
+		Expect(k8sClient.Get(ctx, probeKey, &retainedSecret)).To(Succeed())
+		Expect(retainedSecret.UID).To(Equal(secret.UID))
 	})
 
 	It("retries a missing source and keeps its accepted route while updating siblings", func() {
@@ -344,6 +454,27 @@ var _ = Describe("Tunnel ingress publication", func() {
 		checkTunnelCATestReplica(ctx, tunnel, newDigest, newCA)
 	})
 })
+
+type publicationReadHook struct {
+	client.Reader
+	before func(client.Object)
+}
+
+func (r publicationReadHook) Get(ctx context.Context, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+	r.before(object)
+	return r.Reader.Get(ctx, key, object, options...)
+}
+
+type unavailableProfileReader struct {
+	client.Reader
+}
+
+func (r unavailableProfileReader) Get(ctx context.Context, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+	if _, profile := object.(*cfztv1alpha1.CloudflareExposureProfile); profile {
+		return apierrors.NewServiceUnavailable("profile read temporarily unavailable")
+	}
+	return r.Reader.Get(ctx, key, object, options...)
+}
 
 func waitForIndexedTunnelExposures(ctx context.Context, reconciler *CloudflareTunnelReconciler, tunnelName string, wanted ...*cfztv1alpha1.CloudflareExposure) {
 	Eventually(func(g Gomega) {

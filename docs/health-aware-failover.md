@@ -34,7 +34,7 @@ failover:
 
 Use priority 50 for the OCI standby. A larger number wins among eligible contenders. Priority ranges from 0 through 1000 and defaults to 0. The hold durations and cooldown in the example are the defaults. Each accepts whole seconds from 1s through 24h. The lease defaults to 60s and supports 30–600s.
 
-HealthAware requires `healthCheck` and always enforces configuration matching, including when `configurationPolicy` is omitted. In addition to the [shared security settings](promotion-evidence.md), both sites must agree on the effective probe path, expected status codes, interval, timeout, thresholds, hold durations, failback policy and cooldown. Priority and maintenance are site-specific. A site can use a different local gate object name when it provides the same condition contract.
+HealthAware requires an effective `healthCheck`, supplied inline or by a [profile](exposure-profiles.md), and always enforces configuration matching, including when `configurationPolicy` is omitted. In addition to the [shared security settings](promotion-evidence.md), both sites must agree on the effective probe path, expected status codes, interval, timeout, thresholds, hold durations, failback policy and cooldown. Priority and maintenance are site-specific. A site can use a different local gate object name when it provides the same condition contract.
 
 ## Observe before enabling
 

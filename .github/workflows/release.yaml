@@ -194,6 +194,7 @@ jobs:
           kubectl -n cfzt-system rollout status deploy/cfzt-operator --timeout=180s
           kubectl get crd cloudflaretunnels.cfzt.reid.ee
           kubectl get crd cloudflareexposures.cfzt.reid.ee
+          kubectl get crd cloudflareexposureprofiles.cfzt.reid.ee
           kubectl get crd cloudflareaccesspolicies.cfzt.reid.ee
           kubectl get crd cloudflaretunnelroutes.cfzt.reid.ee
           kubectl -n cfzt-system get pods -l app.kubernetes.io/name=cfzt-operator

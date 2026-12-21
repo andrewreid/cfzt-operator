@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -19,6 +20,7 @@ import (
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/health"
+	"github.com/andrewreid/cfzt-operator/internal/origin"
 )
 
 const (
@@ -75,24 +77,49 @@ func (r *HealthReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 		return ctrl.Result{}, err
 	}
-	if exposure.Spec.HealthCheck == nil || !exposure.DeletionTimestamp.IsZero() {
+	if !exposure.DeletionTimestamp.IsZero() {
 		deleteHealthMetrics(req.Namespace, req.Name)
 		_, err := r.updateHealthStatus(ctx, &exposure, nil)
 		return ctrl.Result{}, err
 	}
 
-	check := exposure.Spec.HealthCheck.Effective()
+	readCtx, cancel = context.WithTimeout(ctx, healthReadTimeout)
+	checkSpec, err := effectiveProfileHealth(readCtx, r.reader(), &exposure)
+	cancel()
+	if err != nil {
+		if errors.Is(err, errInvalidProfile) {
+			deleteHealthMetrics(req.Namespace, req.Name)
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if checkSpec == nil {
+		deleteHealthMetrics(req.Namespace, req.Name)
+		if profiledExposure(&exposure) {
+			// Publication clears health status when it accepts the new route.
+			return ctrl.Result{}, nil
+		}
+		_, err := r.updateHealthStatus(ctx, &exposure, nil)
+		return ctrl.Result{}, err
+	}
+
+	check := checkSpec.Effective()
 	var connectorReader client.Reader = r.Client
-	if geographicHealthEnabled(&exposure) {
+	if geographicHealthConfigured(&exposure) {
 		connectorReader = r.reader()
 	}
 	inputs := r.readHealthInputs(ctx, &exposure, check, connectorReader)
+	if inputs.observation.RouteHash != "" {
+		check = inputs.request.Check
+	}
 	now := r.now()
 	inputs.observation.Now = now.UTC().Truncate(time.Second)
 	if inputs.observation.UnknownReason == "" || inputs.observation.ConnectorsDown {
 		if delay := nextHealthProbeDelay(&exposure, inputs.observation.RouteHash, now, check.Interval.Duration); delay > 0 {
-			recordHealthMetrics(&exposure)
-			recordPromotionMetrics(&exposure)
+			metricsExposure := exposure
+			metricsExposure.Spec.HealthCheck = &check
+			recordHealthMetrics(&metricsExposure)
+			recordPromotionMetrics(&metricsExposure)
 			return ctrl.Result{RequeueAfter: delay}, nil
 		}
 	}
@@ -142,37 +169,83 @@ func (r *HealthReconciler) updateHealthStatus(ctx context.Context, snapshot *cfz
 		}
 
 		before := current.DeepCopy()
+		effective := &current
+		routeChanged := false
+		if profiledExposure(&current) && current.DeletionTimestamp.IsZero() {
+			if obs == nil {
+				discarded = true
+				return nil
+			}
+			var err error
+			effective, routeChanged, err = r.verifyProfiledObservation(ctx, &current, obs.RouteHash)
+			if err != nil {
+				discarded = true
+				if errors.Is(err, origin.ErrInvalidOrigin) || errors.Is(err, errExposureSourceDefaultsPending) {
+					deleteHealthMetrics(key.Namespace, key.Name)
+					return nil
+				}
+				return err
+			}
+			if effective.Spec.HealthCheck == nil {
+				discarded = true
+				deleteHealthMetrics(key.Namespace, key.Name)
+				return nil
+			}
+		}
 		switch {
-		case current.Spec.HealthCheck == nil || !current.DeletionTimestamp.IsZero():
-			clearHealthStatus(&current)
+		case effective.Spec.HealthCheck == nil || !current.DeletionTimestamp.IsZero():
+			clearHealthStatus(effective)
 			deleteHealthMetrics(key.Namespace, key.Name)
 		case obs != nil && equality.Semantic.DeepEqual(current.Status.HealthCheck, snapshot.Status.HealthCheck):
 			observation := *obs
-			if observation.RouteHash != "" && healthPublicationChanged(snapshot, &current, observation.RouteHash) {
+			if observation.RouteHash != "" && (routeChanged || healthPublicationChanged(snapshot, &current, observation.RouteHash)) {
 				discarded = true
 				observation = healthObservation{
 					Now: obs.Now, TunnelReady: obs.TunnelReady, ReadyConnectors: obs.ReadyConnectors,
 					DNSManaged: obs.DNSManaged, UnknownReason: healthWaitingForRoute,
 				}
 			}
-			applyHealthObservation(&current, observation)
+			applyHealthObservation(effective, observation)
 		default:
 			discarded = true
 			return nil
 		}
+		current.Status = effective.Status
 		if !equality.Semantic.DeepEqual(current.Status, before.Status) {
 			patch := client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})
 			if err := r.Client.Status().Patch(ctx, &current, patch); err != nil {
 				return err
 			}
 		}
-		if current.Spec.HealthCheck != nil && current.DeletionTimestamp.IsZero() {
-			recordHealthMetrics(&current)
+		if effective.Spec.HealthCheck != nil && current.DeletionTimestamp.IsZero() {
+			recordHealthMetrics(effective)
 		}
-		recordPromotionMetrics(&current)
+		recordPromotionMetrics(effective)
 		return nil
 	})
 	return discarded, err
+}
+
+func (r *HealthReconciler) verifyProfiledObservation(ctx context.Context, current *cfztv1alpha1.CloudflareExposure, observedRoute string) (*cfztv1alpha1.CloudflareExposure, bool, error) {
+	reader := r.reader()
+	effective, sourceHash, err := currentExposureOrigin(ctx, reader, r.GatewayAPI, current)
+	if err != nil || observedRoute == "" {
+		return effective, false, err
+	}
+	var tunnel cfztv1alpha1.CloudflareTunnel
+	err = reader.Get(ctx, client.ObjectKey{Name: current.Spec.TunnelRef.Name}, &tunnel)
+	if apierrors.IsNotFound(err) {
+		return effective, true, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !tunnel.DeletionTimestamp.IsZero() || tunnel.Status.TunnelId == "" || tunnel.Status.IngressDocHash == "" ||
+		tunnel.Status.PendingIngressDocHash != "" || routeHashForExposure(&tunnel, effective) != observedRoute {
+		return effective, true, nil
+	}
+	hash, err := resolvedExposureRouteHash(ctx, reader, effective, sourceHash)
+	return effective, hash != observedRoute, err
 }
 
 func healthPublicationChanged(snapshot, current *cfztv1alpha1.CloudflareExposure, acceptedHash string) bool {
@@ -185,7 +258,7 @@ func healthPublicationChanged(snapshot, current *cfztv1alpha1.CloudflareExposure
 		return false
 	}
 	switch publication.Reason {
-	case ReasonOriginInvalid, ReasonTunnelNotReady, ReasonHostnameConflict:
+	case ReasonOriginInvalid, ReasonProfileInvalid, ReasonTunnelNotReady, ReasonHostnameConflict:
 		previous := meta.FindStatusCondition(snapshot.Status.Conditions, ConditionPublicationReady)
 		return previous == nil || previous.Reason != publication.Reason || previous.ObservedGeneration != publication.ObservedGeneration
 	default:
@@ -199,6 +272,7 @@ func (r *HealthReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&cfztv1alpha1.CloudflareExposure{}, builder.WithPredicates(exposureDependencyChanges)).
 		Watches(&cfztv1alpha1.CloudflareTunnel{}, handler.EnqueueRequestsFromMapFunc(r.requestsForHealthTunnel), builder.WithPredicates(healthTunnelChanges)).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.requestsForHealthCA)).
+		Watches(&cfztv1alpha1.CloudflareExposureProfile{}, handler.EnqueueRequestsFromMapFunc(r.requestsForHealthProfile), builder.WithPredicates(profileDependencyChanges)).
 		Named("cloudflareexposure-health").
 		WithOptions(controller.Options{MaxConcurrentReconciles: healthReconcileWorkers, NeedLeaderElection: new(true)}).
 		Complete(r)
@@ -226,10 +300,14 @@ func (r *HealthReconciler) requestsForHealthCA(ctx context.Context, obj client.O
 	return requestsForEnabledHealth(exposuresForCAConfigMap(ctx, r.Client, obj))
 }
 
+func (r *HealthReconciler) requestsForHealthProfile(ctx context.Context, obj client.Object) []ctrl.Request {
+	return requestsForEnabledHealth(exposuresForProfile(ctx, r.Client, obj))
+}
+
 func requestsForEnabledHealth(exposures []cfztv1alpha1.CloudflareExposure) []ctrl.Request {
 	requests := make([]ctrl.Request, 0, len(exposures))
 	for _, exposure := range exposures {
-		if exposure.Spec.HealthCheck != nil && exposure.DeletionTimestamp.IsZero() {
+		if (exposure.Spec.HealthCheck != nil || exposure.Spec.ProfileRef != nil) && exposure.DeletionTimestamp.IsZero() {
 			requests = append(requests, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&exposure)})
 		}
 	}

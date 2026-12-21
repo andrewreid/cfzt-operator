@@ -24,6 +24,7 @@ import (
 	"github.com/andrewreid/cfzt-operator/internal/naming"
 	"github.com/andrewreid/cfzt-operator/internal/origin"
 	"github.com/andrewreid/cfzt-operator/internal/tunnelconfig"
+	"github.com/andrewreid/cfzt-operator/internal/workload"
 )
 
 func (r *CloudflareTunnelReconciler) reconcileTunnelConfig(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, token string) (ctrl.Result, error) {
@@ -31,7 +32,7 @@ func (r *CloudflareTunnelReconciler) reconcileTunnelConfig(ctx context.Context, 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	exposures, err = r.currentGatewayExposures(ctx, tunnel.Name, exposures)
+	exposures, err = r.currentBoundExposures(ctx, tunnel.Name, exposures)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -55,11 +56,20 @@ func (r *CloudflareTunnelReconciler) reconcileTunnelConfig(ctx context.Context, 
 	}
 	tunnelID := tunnel.Status.TunnelId
 	tokenSecretName := naming.TokenSecretName(tunnel.Name)
-	probeEnabled := tunnelProbeEnabled(exposures)
-	probe, probeRequeue := r.reconcileTunnelProbe(ctx, tunnel, probeEnabled)
-	rotated, staged, hasExtraPaths, stageErr := r.stageTunnelCAs(ctx, tunnel, token, desired, probe)
+	probeEnabled := tunnelProbeEnabled(exposures, origins.options.Withdrawn)
+	var stageErr error
+	if !probeEnabled && origins.probeConfigurationPending {
+		probeEnabled, stageErr = r.tunnelProbeInstalled(ctx, tunnel)
+	}
+	var probe *workload.OriginProbe
+	var probeRequeue time.Duration
+	var rotated, staged, hasExtraPaths bool
+	if stageErr == nil {
+		probe, probeRequeue = r.reconcileTunnelProbe(ctx, tunnel, probeEnabled)
+		rotated, staged, hasExtraPaths, stageErr = r.stageTunnelCAs(ctx, tunnel, token, desired, probe)
+	}
 	if !staged && origins.needsWithdrawal(tunnel) {
-		if err := r.publishGatewayWithdrawals(ctx, tunnel, cfClient, exposures, origins.options.Withdrawn); err != nil {
+		if err := r.publishRouteWithdrawals(ctx, tunnel, cfClient, exposures, origins.options.Withdrawn); err != nil {
 			return ctrl.Result{}, errors.Join(stageErr, err)
 		}
 	}
@@ -81,7 +91,9 @@ func (r *CloudflareTunnelReconciler) reconcileTunnelConfig(ctx context.Context, 
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, r.setTunnelStatus(ctx, tunnel, tunnelID, tokenSecretName, false, ReasonWorkloadNotReady, "waiting for cloudflared to roll out origin CA bundles")
 	}
 
-	if err := r.publishTunnelPlan(ctx, tunnel, cfClient, plan, hasExtraPaths); err != nil {
+	if err := r.publishCurrentTunnelPlan(ctx, tunnel, cfClient, exposures, origins, plan, hasExtraPaths); err == errTunnelPlanChanged {
+		return ctrl.Result{RequeueAfter: immediateRequeueDelay}, nil
+	} else if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -89,8 +101,8 @@ func (r *CloudflareTunnelReconciler) reconcileTunnelConfig(ctx context.Context, 
 	if origins.pendingSource && (result.RequeueAfter == 0 || result.RequeueAfter > 30*time.Second) {
 		result.RequeueAfter = 30 * time.Second
 	}
-	if origins.nativeSource {
-		result = refreshGatewaySource(result)
+	if origins.boundSource {
+		result = refreshBoundSource(result)
 	}
 	if err := r.pruneTunnelCAs(ctx, tunnel, token, desired, probe); err != nil {
 		if !errors.Is(err, errTunnelCAPruningPending) {
@@ -122,9 +134,9 @@ func (r *CloudflareTunnelReconciler) finishTunnelPublication(ctx context.Context
 	return result, r.setTunnelStatus(ctx, tunnel, tunnelID, tokenSecretName, true, ReasonReconciled, "Tunnel and cloudflared workload reconciled")
 }
 
-// Remove confirmed-invalid Gateway routes even when an unrelated CA rollout
-// blocks the new desired document. Keep only verified accepted routes.
-func (r *CloudflareTunnelReconciler) publishGatewayWithdrawals(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, exposures []cfztv1alpha1.CloudflareExposure, withdrawn map[types.UID]bool) error {
+// Remove confirmed-invalid routes even when an unrelated CA rollout blocks
+// the new desired document. Keep only verified accepted routes.
+func (r *CloudflareTunnelReconciler) publishRouteWithdrawals(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, exposures []cfztv1alpha1.CloudflareExposure, withdrawn map[types.UID]bool) error {
 	replay := make(map[types.UID]bool, len(exposures))
 	for _, exposure := range exposures {
 		replay[exposure.UID] = true
@@ -133,10 +145,23 @@ func (r *CloudflareTunnelReconciler) publishGatewayWithdrawals(ctx context.Conte
 	if err != nil {
 		return err
 	}
-	return r.publishTunnelPlan(ctx, tunnel, cfClient, fallback, false)
+	return r.publishTunnelPlan(ctx, tunnel, cfClient, fallback, false, nil)
 }
 
-func (r *CloudflareTunnelReconciler) publishTunnelPlan(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, plan *tunnelconfig.Result, forceWrite bool) error {
+func (r *CloudflareTunnelReconciler) publishCurrentTunnelPlan(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, exposures []cfztv1alpha1.CloudflareExposure, origins tunnelOriginResolution, plan *tunnelconfig.Result, forceWrite bool) error {
+	check := func(willWrite bool) error {
+		err := r.verifyTunnelProfilePlan(ctx, tunnel, exposures, origins.options, plan.Routes, willWrite)
+		if err != nil && origins.needsWithdrawal(tunnel) {
+			if withdrawalErr := r.publishRouteWithdrawals(ctx, tunnel, cfClient, exposures, origins.options.Withdrawn); withdrawalErr != nil {
+				return errors.Join(err, withdrawalErr)
+			}
+		}
+		return err
+	}
+	return r.publishTunnelPlan(ctx, tunnel, cfClient, plan, forceWrite, check)
+}
+
+func (r *CloudflareTunnelReconciler) publishTunnelPlan(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, plan *tunnelconfig.Result, forceWrite bool, check func(bool) error) error {
 	ingressDocHash, err := tunnelConfigurationHash(plan.Config)
 	if err != nil {
 		return err
@@ -150,6 +175,13 @@ func (r *CloudflareTunnelReconciler) publishTunnelPlan(ctx context.Context, tunn
 		}); err != nil {
 			return err
 		}
+	}
+	if check != nil {
+		if err := check(publish); err != nil {
+			return err
+		}
+	}
+	if publish {
 		if err := cfClient.Configurations().Update(ctx, tunnel.Status.TunnelId, plan.Config); err != nil {
 			return err
 		}
@@ -161,6 +193,76 @@ func (r *CloudflareTunnelReconciler) publishTunnelPlan(ctx context.Context, tunn
 		r.Recorder.Eventf(tunnel, corev1.EventTypeNormal, EventUpdatedTunnelConfig, "Updated Cloudflare tunnel configuration %s with %d hostname routes", tunnel.Status.TunnelId, len(plan.Routes))
 	}
 	return nil
+}
+
+var errTunnelPlanChanged = errors.New("exposure profile inputs changed before tunnel publication")
+
+func (r *CloudflareTunnelReconciler) verifyTunnelProfilePlan(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, exposures []cfztv1alpha1.CloudflareExposure, options tunnelconfig.PlanOptions, routes []tunnelconfig.Route, willWrite bool) error {
+	expected := make(map[types.UID]*cfztv1alpha1.CloudflareExposure, len(exposures))
+	for i := range exposures {
+		expected[exposures[i].UID] = &exposures[i]
+	}
+	accepted := make(map[types.UID]cfztv1alpha1.RouteStatus, len(tunnel.Status.Routes))
+	for _, route := range tunnel.Status.Routes {
+		accepted[route.ExposureUid] = route
+	}
+	for _, route := range routes {
+		if options.Invalid[route.ExposureUID] {
+			continue
+		}
+		exposure := expected[route.ExposureUID]
+		previous := accepted[route.ExposureUID]
+		if !willWrite && (!profiledExposure(exposure) || (route.SourceHash == previous.SourceHash && route.Hash == previous.Hash)) {
+			continue
+		}
+		if err := r.verifyTunnelProfileRoute(ctx, tunnel, exposure, route, options.Withdrawn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *CloudflareTunnelReconciler) verifyTunnelProfileRoute(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, expected *cfztv1alpha1.CloudflareExposure, route tunnelconfig.Route, withdrawn map[types.UID]bool) error {
+	reader := r.tunnelReader()
+	var current cfztv1alpha1.CloudflareExposure
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(expected), &current); err != nil {
+		if apierrors.IsNotFound(err) {
+			if profiledExposure(expected) {
+				withdrawn[route.ExposureUID] = true
+			}
+			return errTunnelPlanChanged
+		}
+		return err
+	}
+	// Legacy routes can opt in while the indexed Exposure list is catching up.
+	if !profiledExposure(expected) && !profiledExposure(&current) {
+		return nil
+	}
+	if !current.DeletionTimestamp.IsZero() {
+		withdrawn[route.ExposureUID] = true
+		return errTunnelPlanChanged
+	}
+	if current.UID != expected.UID || current.Generation != expected.Generation ||
+		current.Spec.TunnelRef.Name != tunnel.Name ||
+		!equality.Semantic.DeepEqual(current.Spec.ProfileRef, expected.Spec.ProfileRef) {
+		return errTunnelPlanChanged
+	}
+	resolved, sourceHash, err := currentExposureOrigin(ctx, reader, r.GatewayAPI, &current)
+	if err == nil {
+		var currentHash string
+		currentHash, err = resolvedExposureRouteHash(ctx, reader, resolved, sourceHash)
+		if err == nil && currentHash != acceptedExposureRouteHash(route.Hash, route.SourceHash) {
+			return errTunnelPlanChanged
+		}
+	}
+	if errors.Is(err, origin.ErrInvalidOrigin) {
+		withdrawn[route.ExposureUID] = true
+		return errTunnelPlanChanged
+	}
+	if errors.Is(err, errExposureSourceDefaultsPending) {
+		return errTunnelPlanChanged
+	}
+	return err
 }
 
 func invalidTunnelHostnames(exposures []cfztv1alpha1.CloudflareExposure) (map[types.UID]bool, []string) {
@@ -211,15 +313,15 @@ func invalidTunnelHostnames(exposures []cfztv1alpha1.CloudflareExposure) (map[ty
 	return invalid, hosts
 }
 
-// Refresh Gateway API Exposures from the API before evaluating intent. An
-// HTTPRoute Exposure may have opted in since the tunnel's indexed cache list.
-func (r *CloudflareTunnelReconciler) currentGatewayExposures(ctx context.Context, tunnelName string, exposures []cfztv1alpha1.CloudflareExposure) ([]cfztv1alpha1.CloudflareExposure, error) {
+// Refresh Exposures with bound routing dependencies before evaluating intent.
+// An HTTPRoute Exposure may have opted in since the indexed cache list.
+func (r *CloudflareTunnelReconciler) currentBoundExposures(ctx context.Context, tunnelName string, exposures []cfztv1alpha1.CloudflareExposure) ([]cfztv1alpha1.CloudflareExposure, error) {
 	if r.APIReader == nil {
 		return exposures, nil
 	}
 	current := exposures[:0]
 	for _, exposure := range exposures {
-		if nativeGatewaySource(&exposure) || (exposure.Spec.SourceRef != nil && exposure.Spec.SourceRef.Kind == origin.HTTPRouteKind) {
+		if boundExposureSource(&exposure) || (exposure.Spec.SourceRef != nil && exposure.Spec.SourceRef.Kind == origin.HTTPRouteKind) {
 			var latest cfztv1alpha1.CloudflareExposure
 			if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(&exposure), &latest); err != nil {
 				if apierrors.IsNotFound(err) {
@@ -238,10 +340,11 @@ func (r *CloudflareTunnelReconciler) currentGatewayExposures(ctx context.Context
 }
 
 type tunnelOriginResolution struct {
-	options       tunnelconfig.PlanOptions
-	bundles       map[string][]byte
-	pendingSource bool
-	nativeSource  bool
+	options                   tunnelconfig.PlanOptions
+	bundles                   map[string][]byte
+	pendingSource             bool
+	boundSource               bool
+	probeConfigurationPending bool
 }
 
 func (o tunnelOriginResolution) needsWithdrawal(tunnel *cfztv1alpha1.CloudflareTunnel) bool {
@@ -263,28 +366,31 @@ func (r *CloudflareTunnelReconciler) resolveTunnelOrigins(ctx context.Context, e
 	reader := r.tunnelReader()
 	for i := range exposures {
 		exposure := &exposures[i]
-		native := nativeGatewaySource(exposure)
+		bound := boundExposureSource(exposure)
 		if !exposure.DeletionTimestamp.IsZero() {
-			if native {
+			if bound {
 				origins.options.Withdrawn[exposure.UID] = true
 			}
 			continue
 		}
-		if invalid[exposure.UID] && !native {
+		if invalid[exposure.UID] && !bound {
 			continue
 		}
-		if native || exposure.Spec.SourceRef != nil {
-			origins.nativeSource = origins.nativeSource || native
+		if bound || exposure.Spec.SourceRef != nil {
+			origins.boundSource = origins.boundSource || bound
 			resolved, sourceHash, err := currentExposureOrigin(ctx, reader, r.GatewayAPI, exposure)
 			if err != nil {
 				invalidSource := errors.Is(err, origin.ErrInvalidOrigin)
+				if profiledExposure(exposure) && !invalidSource {
+					origins.probeConfigurationPending = true
+				}
 				if !invalidSource && !errors.Is(err, errExposureSourceDefaultsPending) {
-					if !native {
+					if !bound {
 						return origins, err
 					}
-					logf.FromContext(ctx).Error(err, "Unable to revalidate Gateway API source", "exposure", client.ObjectKeyFromObject(exposure))
+					logf.FromContext(ctx).Error(err, "Unable to revalidate exposure dependencies", "exposure", client.ObjectKeyFromObject(exposure))
 				}
-				if native && invalidSource {
+				if bound && invalidSource {
 					origins.options.Withdrawn[exposure.UID] = true
 				}
 				origins.pendingSource = true
@@ -292,16 +398,25 @@ func (r *CloudflareTunnelReconciler) resolveTunnelOrigins(ctx context.Context, e
 				continue
 			}
 			exposure.Spec.Origin = resolved.Spec.Origin
+			exposure.Spec.HealthCheck = resolved.Spec.HealthCheck
 			if sourceHash != "" {
 				origins.options.SourceHashes[exposure.UID] = sourceHash
 			}
 		}
-		if exposure.Spec.Hostname == "" || invalid[exposure.UID] {
+		if exposure.Spec.Hostname == "" || (invalid[exposure.UID] && !profiledExposure(exposure)) {
 			continue
 		}
-		hash, bundle, err := origin.ResolveCA(ctx, reader, exposure)
+		hash, bundle, err := resolveExposureCA(ctx, reader, exposure)
 		if err != nil {
-			if !errors.Is(err, origin.ErrInvalidOrigin) {
+			switch {
+			case errors.Is(err, errInvalidProfile):
+				origins.options.Withdrawn[exposure.UID] = true
+				origins.pendingSource = true
+			case profiledExposure(exposure):
+				logf.FromContext(ctx).Error(err, "Unable to read profiled origin CA", "exposure", client.ObjectKeyFromObject(exposure))
+				origins.pendingSource = true
+				origins.probeConfigurationPending = true
+			case !errors.Is(err, origin.ErrInvalidOrigin):
 				return origins, err
 			}
 			invalid[exposure.UID] = true

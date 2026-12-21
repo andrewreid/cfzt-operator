@@ -27,7 +27,11 @@ func healthAware(exposure *cfztv1alpha1.CloudflareExposure) bool {
 }
 
 func geographicHealthEnabled(exposure *cfztv1alpha1.CloudflareExposure) bool {
-	return exposure.Spec.HealthCheck != nil && exposure.Spec.Failover != nil && (healthAware(exposure) || exposure.Spec.Failover.Health != nil)
+	return exposure.Spec.HealthCheck != nil && geographicHealthConfigured(exposure)
+}
+
+func geographicHealthConfigured(exposure *cfztv1alpha1.CloudflareExposure) bool {
+	return exposure.Spec.Failover != nil && (healthAware(exposure) || exposure.Spec.Failover.Health != nil)
 }
 
 // geographicHealth returns only completed, fresh geographic health windows.

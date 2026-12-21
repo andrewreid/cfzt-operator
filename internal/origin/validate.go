@@ -45,13 +45,18 @@ func Validate(o *cfztv1alpha1.OriginSpec) error {
 	if o.HTTP != nil && o.HTTP.HostHeader != "" && !validHTTPAuthority(o.HTTP.HostHeader) {
 		return errors.New("origin.http.hostHeader must be a hostname or IP address with an optional port")
 	}
-	if o.Timeouts == nil {
+	return ValidateTimeouts(o.Timeouts)
+}
+
+// ValidateTimeouts checks the optional connection and TLS handshake durations.
+func ValidateTimeouts(timeouts *cfztv1alpha1.OriginTimeouts) error {
+	if timeouts == nil {
 		return nil
 	}
-	if err := validateTimeout("connect", o.Timeouts.Connect); err != nil {
+	if err := validateTimeout("connect", timeouts.Connect); err != nil {
 		return err
 	}
-	return validateTimeout("tlsHandshake", o.Timeouts.TLSHandshake)
+	return validateTimeout("tlsHandshake", timeouts.TLSHandshake)
 }
 
 func usesTLS(o *cfztv1alpha1.OriginSpec) bool {
@@ -62,12 +67,16 @@ func validateTLS(tls *cfztv1alpha1.OriginTLS) error {
 	if tls.ServerName != "" && !validDNSName(tls.ServerName) {
 		return errors.New("origin.tls.serverName must be a DNS hostname")
 	}
-	ref := tls.CABundleRef
+	if tls.CABundleRef != nil && tls.Verify != nil && !*tls.Verify {
+		return errors.New("origin.tls.caBundleRef requires TLS verification")
+	}
+	return ValidateCABundleRef(tls.CABundleRef)
+}
+
+// ValidateCABundleRef checks the name and optional key of a ConfigMap reference.
+func ValidateCABundleRef(ref *cfztv1alpha1.CABundleRef) error {
 	if ref == nil {
 		return nil
-	}
-	if tls.Verify != nil && !*tls.Verify {
-		return errors.New("origin.tls.caBundleRef requires TLS verification")
 	}
 	if len(validation.IsDNS1123Subdomain(ref.Name)) != 0 {
 		return errors.New("origin.tls.caBundleRef.name must be a valid ConfigMap name")

@@ -30,10 +30,20 @@ const (
 
 var errForeignProbeSecret = errors.New("origin probe Secret is not owned by this tunnel")
 
-func tunnelProbeEnabled(exposures []cfztv1alpha1.CloudflareExposure) bool {
+func tunnelProbeEnabled(exposures []cfztv1alpha1.CloudflareExposure, withdrawn map[types.UID]bool) bool {
 	return slices.ContainsFunc(exposures, func(exposure cfztv1alpha1.CloudflareExposure) bool {
-		return exposure.DeletionTimestamp.IsZero() && exposure.Spec.HealthCheck != nil
+		return exposure.DeletionTimestamp.IsZero() && !withdrawn[exposure.UID] && exposure.Spec.HealthCheck != nil
 	})
+}
+
+func (r *CloudflareTunnelReconciler) tunnelProbeInstalled(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel) (bool, error) {
+	ds, err := r.getTunnelDaemonSet(ctx, tunnel)
+	if err != nil || ds == nil {
+		return false, err
+	}
+	return slices.ContainsFunc(ds.Spec.Template.Spec.Containers, func(container corev1.Container) bool {
+		return container.Name == workload.ProbeContainerName
+	}), nil
 }
 
 func probeSecretName(tunnelName string) string {

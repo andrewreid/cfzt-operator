@@ -69,6 +69,8 @@ Ensure the producer's schema preserves these fields. Many standard Kubernetes co
 
 ## Compare and enforce
 
+[Profiles](exposure-profiles.md) contribute the effective TLS requirements and, for HealthAware, the effective check. Different sites can use different profile names. The profile UID and generation identify local evidence only. A profile update requires fresh evidence even if no ingress write is needed.
+
 The versioned SHA-256 fingerprint covers hostname, Access mode, application primary domains and grouped path coverage, ordered resolved policy UUIDs, origin protocol, TLS verification and use of custom trust, group, lease duration, promotion and comparison policies, and gate semantics including age limits. The site, tunnel, local origin address, SNI, CA names and contents, gate object names, application display names and probe timing may differ. HealthAware additionally compares the effective probe configuration, hold durations, cooldown and failback policy. Matching policy IDs do not establish that the remote policy contents or the Cloudflare configuration are free of drift.
 
 1. Deploy the [updated coordinator](../coordinator/README.md) first. Apply the updated Exposure CRD explicitly on Helm upgrades. Upgrade every participating operator before relying on the new controls. Legacy clients cannot provide the evidence. The new operator requires the new decision API.

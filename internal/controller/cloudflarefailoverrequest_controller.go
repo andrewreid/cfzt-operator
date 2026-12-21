@@ -249,7 +249,8 @@ func (r *CloudflareFailoverRequestReconciler) switchoverAction(ctx context.Conte
 
 func (r *CloudflareFailoverRequestReconciler) sourceServing(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel) (bool, error) {
 	if tunnel == nil || !tunnel.DeletionTimestamp.IsZero() || !tunnel.Spec.Dns.Manage || tunnel.Status.TunnelId == "" ||
-		!healthAware(exposure) || exposure.Spec.HealthCheck == nil || exposure.Spec.Hostname == "" || strings.Contains(exposure.Spec.Hostname, "*") {
+		!healthAware(exposure) || (!profiledExposure(exposure) && exposure.Spec.HealthCheck == nil) ||
+		exposure.Spec.Hostname == "" || strings.Contains(exposure.Spec.Hostname, "*") {
 		return false, nil
 	}
 	status := exposure.Status.Failover
@@ -259,16 +260,24 @@ func (r *CloudflareFailoverRequestReconciler) sourceServing(ctx context.Context,
 		promotion != nil && promotion.ObservedGeneration == exposure.Generation && promotion.ConfigurationFingerprint != "" &&
 		generationConditionStatus(exposure, ConditionConfigurationMatch) == metav1.ConditionTrue &&
 		generationConditionStatus(exposure, ConditionPublicationReady) == metav1.ConditionTrue
-	if !serving || !nativeGatewaySource(exposure) {
+	if !serving || !boundExposureSource(exposure) {
 		return serving, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, switchoverPollInterval)
 	defer cancel()
-	err := verifyExpectedPromotionRoute(ctx, r.reader(), r.GatewayAPI, exposure, tunnel, exposure.Status.Cloudflare.PublicHostnameRouteHash)
+	route := exposure.Status.Cloudflare.PublicHostnameRouteHash
+	effective, err := resolveExpectedPromotionRoute(ctx, r.reader(), r.GatewayAPI, exposure, tunnel, route)
 	if errors.Is(err, origin.ErrInvalidOrigin) || errors.Is(err, errPromotionInputsChanged) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	if profiledExposure(exposure) {
+		state, _ := geographicHealth(effective, route, r.now())
+		return state == cloudflare.FailoverHealthHealthy, nil
+	}
+	return true, nil
 }
 
 func (r *CloudflareFailoverRequestReconciler) sourceExposure(ctx context.Context, request *cfztv1alpha1.CloudflareFailoverRequest) (*cfztv1alpha1.CloudflareExposure, error) {

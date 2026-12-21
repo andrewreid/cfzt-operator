@@ -2,6 +2,7 @@ package origin
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
@@ -38,12 +39,19 @@ func ResolveCA(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1
 	if o.TLS == nil || o.TLS.CABundleRef == nil {
 		return "", nil, nil
 	}
-	ref := o.TLS.CABundleRef
-	key := ref.Key
-	if key == "" {
-		key = defaultCAKey
-	}
-	name := types.NamespacedName{Namespace: exposure.Namespace, Name: ref.Name}
+	return ResolveCABundle(ctx, reader, exposure.Namespace, o.TLS.CABundleRef)
+}
+
+// CABundleKey returns the effective ConfigMap key for a CA bundle reference.
+func CABundleKey(ref *cfztv1alpha1.CABundleRef) string {
+	return cmp.Or(ref.Key, defaultCAKey)
+}
+
+// ResolveCABundle reads a validated CA bundle reference in the given namespace.
+// The digest is calculated over the exact bytes returned to the caller.
+func ResolveCABundle(ctx context.Context, reader client.Reader, namespace string, ref *cfztv1alpha1.CABundleRef) (string, []byte, error) {
+	key := CABundleKey(ref)
+	name := types.NamespacedName{Namespace: namespace, Name: ref.Name}
 	cm := &corev1.ConfigMap{}
 	if err := reader.Get(ctx, name, cm); err != nil {
 		if apierrors.IsNotFound(err) {

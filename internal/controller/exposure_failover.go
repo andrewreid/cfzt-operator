@@ -63,7 +63,7 @@ func (r *CloudflareExposureReconciler) reconcileFailoverRole(ctx context.Context
 
 	input, err := r.failoverDecisionInput(ctx, exposure, tunnel, promotion)
 	if err != nil {
-		if nativeGatewaySource(exposure) && errors.Is(err, origin.ErrInvalidOrigin) {
+		if boundExposureSource(exposure) && errors.Is(err, origin.ErrInvalidOrigin) {
 			result, statusErr := r.rejectGatewaySource(ctx, exposure, err)
 			return nil, result, statusErr
 		}
@@ -189,6 +189,11 @@ func (r *CloudflareExposureReconciler) waitForIngress(ctx context.Context, expos
 		return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonTunnelNotReady, message)
 	}
 	promotion := r.evaluatePromotion(ctx, exposure, tunnel, false)
+	if profiledExposure(exposure) {
+		status := r.failoverStatus(exposure, roleUnknown, nil)
+		return ctrl.Result{RequeueAfter: geographicPollInterval},
+			r.setFailoverStatusAndReady(ctx, exposure, status, false, ReasonTunnelNotReady, message, &promotion)
+	}
 	if healthAware(exposure) {
 		promotion.geoRouteFailure, promotion.geoRouteMessage = ReasonTunnelNotReady, message
 		ctx = cloudflare.WithScope(ctx, exposureScope(exposure, tunnel.Status.TunnelId))

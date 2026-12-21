@@ -6,6 +6,8 @@ Enable a check on the Exposure whose origin you want to observe. The operator pr
 
 ## Configure
 
+A [profile](exposure-profiles.md) can supply the entire check, including the GET path, timings and thresholds. An inline `spec.healthCheck` replaces it as a unit. Changes to a referenced profile invalidate prior observations even if the application address stays the same.
+
 For example, add the following to a Kanidm Exposure with a [verified HTTPS origin](https-origins.md). Choose an endpoint that returns the expected status only when the application can serve users.
 
 ```yaml

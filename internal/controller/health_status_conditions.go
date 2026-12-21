@@ -22,6 +22,21 @@ func (r *CloudflareExposureReconciler) updateExposurePublication(ctx context.Con
 		beforeRoute := latest.Status.Cloudflare.PublicHostnameRouteHash
 		mutate(latest)
 		now := r.promotionTime(latest)
+		if profiledExposure(latest) && (reason == ReasonProfileInvalid || (reason == ReasonOriginInvalid && latest.Status.Cloudflare.PublicHostnameRouteHash == "")) {
+			publication := meta.FindStatusCondition(latest.Status.Conditions, ConditionPublicationReady).DeepCopy()
+			removeHealthStatus(latest)
+			if publication != nil {
+				meta.SetStatusCondition(&latest.Status.Conditions, *publication)
+			}
+			setPromotionConditions(latest, now)
+			setReadinessConditions(&latest.Status.Conditions, latest.Generation, false, reason, message)
+			setExposureCondition(latest, ConditionPublicationReady, metav1.ConditionFalse, reason, message)
+			if latest.Spec.Failover != nil {
+				setExposureCondition(latest, ConditionTunnelReady, metav1.ConditionFalse, reason, message)
+				setExposureCondition(latest, ConditionFailoverEligible, metav1.ConditionFalse, reason, message)
+			}
+			return
+		}
 		if latest.Spec.HealthCheck == nil || !latest.DeletionTimestamp.IsZero() {
 			setPromotionConditions(latest, now)
 			removeHealthStatus(latest)
@@ -50,7 +65,7 @@ func (r *CloudflareExposureReconciler) updateExposurePublication(ctx context.Con
 
 func invalidatesPromotionEvidence(reason string) bool {
 	switch reason {
-	case ReasonHostnameConflict, ReasonOriginInvalid, ReasonTunnelNotReady, ReasonCredentialsMissing, ReasonFailoverGroupConflict, ReasonLeaseConflict:
+	case ReasonHostnameConflict, ReasonOriginInvalid, ReasonProfileInvalid, ReasonTunnelNotReady, ReasonCredentialsMissing, ReasonFailoverGroupConflict, ReasonLeaseConflict:
 		return true
 	default:
 		return false

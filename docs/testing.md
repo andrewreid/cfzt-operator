@@ -53,6 +53,15 @@ make test-e2e
 
 These tests are mostly deployment smoke coverage. They do not exercise real Cloudflare reconciliation.
 
+## Exposure profiles
+
+Run `make test` for profile admission, effective settings, status and reconciliation coverage. Use the [identity service example](exposure-profiles.md) with a disposable tunnel to exercise the installed chart.
+
+1. Confirm the profile and Exposure report Ready. Check the connector's CA mount and the remote ingress timeouts.
+2. Change a profile timeout. Check the remote ingress again and verify the Exposure spec still omits that field.
+3. Change only the profile check interval. Confirm new probe evidence is required and the remote ingress is unchanged.
+4. Delete the profile. Verify that its rule disappears while the Exposure remains. Restore the profile and wait for fresh checks before testing promotion.
+
 ## Gateway API
 
 The normal controller suite runs with and without Gateway API CRDs. It uses small local schemas and writes Gateway controller status to exercise attachment checks, dependency watches and withdrawal. To repeat those scenarios against upstream standard CRDs, use an installed envtest toolchain and run the following from the repository root.

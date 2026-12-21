@@ -74,8 +74,8 @@ func (r *CloudflareExposureReconciler) configurationFingerprint(ctx context.Cont
 	return configurationFingerprintFor(exposure, apps)
 }
 
-// configurationFingerprintFor uses the source-resolved Exposure and the same
-// resolved applications the primary will pass to publication.
+// configurationFingerprintFor uses the effective origin and health check with
+// the applications the primary will publish. Local profile identity is omitted.
 func configurationFingerprintFor(exposure *cfztv1alpha1.CloudflareExposure, apps []desiredAccessApplication) (string, error) {
 	failover := exposure.Spec.Failover
 	hostname := normalizeFingerprintDomain(exposure.Spec.Hostname)

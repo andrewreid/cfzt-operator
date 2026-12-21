@@ -21,11 +21,11 @@ import (
 	"github.com/andrewreid/cfzt-operator/internal/origin"
 )
 
-const gatewaySourceRefreshInterval = time.Minute
+const boundSourceRefreshInterval = time.Minute
 
-func refreshGatewaySource(result ctrl.Result) ctrl.Result {
-	if result.RequeueAfter == 0 || result.RequeueAfter > gatewaySourceRefreshInterval {
-		result.RequeueAfter = gatewaySourceRefreshInterval
+func refreshBoundSource(result ctrl.Result) ctrl.Result {
+	if result.RequeueAfter == 0 || result.RequeueAfter > boundSourceRefreshInterval {
+		result.RequeueAfter = boundSourceRefreshInterval
 	}
 	return result
 }
@@ -40,10 +40,11 @@ func nativeGatewaySource(exposure *cfztv1alpha1.CloudflareExposure) bool {
 
 func (r *CloudflareExposureReconciler) defaultFromSourceRef(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure) (*cfztv1alpha1.OriginSpec, string, bool, error) {
 	reader := client.Reader(r.Client)
-	if nativeGatewaySource(exposure) {
+	if ref := exposure.Spec.SourceRef; ref != nil && ref.Kind == origin.HTTPRouteKind && !r.HTTPRouteSourceEnabled && !nativeGatewaySource(exposure) {
+		return nil, "", false, fmt.Errorf("%w: HTTPRoute CRD not found, controller disabled", origin.ErrInvalidOrigin)
+	}
+	if boundExposureSource(exposure) {
 		reader = r.exposureReader()
-	} else if ref := exposure.Spec.SourceRef; ref != nil && ref.Kind == origin.HTTPRouteKind && !r.HTTPRouteSourceEnabled {
-		return nil, "", false, errors.New("HTTPRoute CRD not found, controller disabled")
 	}
 	before := exposure.DeepCopy()
 	resolved, sourceHash, err := resolveExposureSource(ctx, reader, r.GatewayAPI, exposure)
@@ -59,8 +60,8 @@ func (r *CloudflareExposureReconciler) defaultFromSourceRef(ctx context.Context,
 var errExposureSourceDefaultsPending = errors.New("waiting for exposure source defaults")
 
 // currentExposureOrigin returns the effective routing settings once the
-// Exposure reconciler has persisted defaults. Native destinations are only
-// applied to this in-memory copy.
+// Exposure reconciler has persisted defaults. Native destinations and profile
+// settings are applied only to this in-memory copy.
 func currentExposureOrigin(ctx context.Context, reader client.Reader, available GatewayAPIAvailability, exposure *cfztv1alpha1.CloudflareExposure) (*cfztv1alpha1.CloudflareExposure, string, error) {
 	resolved := exposure.DeepCopy()
 	effective, sourceHash, err := resolveExposureSource(ctx, reader, available, resolved)
@@ -72,6 +73,10 @@ func currentExposureOrigin(ctx context.Context, reader client.Reader, available 
 		return nil, "", errExposureSourceDefaultsPending
 	}
 	resolved.Spec.Origin = effective
+	sourceHash, err = applyExposureProfile(ctx, reader, resolved, sourceHash)
+	if err != nil {
+		return nil, "", err
+	}
 	return resolved, sourceHash, nil
 }
 

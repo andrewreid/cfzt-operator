@@ -33,6 +33,12 @@ rules:
   - apiGroups: ["cfzt.reid.ee"]
     resources: ["cloudflarefailoverrequests/finalizers"]
     verbs: ["update"]
+  - apiGroups: ["cfzt.reid.ee"]
+    resources: ["cloudflareexposureprofiles"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["cfzt.reid.ee"]
+    resources: ["cloudflareexposureprofiles/status"]
+    verbs: ["get", "update", "patch"]
   # Credentials Secrets + operator-managed token Secrets.
   # Contract enforced in code: only writes Secrets named
   # `<CloudflareTunnel.metadata.name>-token` in cloudflared.namespace.

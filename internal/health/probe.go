@@ -158,6 +158,27 @@ func checkedPath(check v1alpha1.HealthCheckSpec) (*url.URL, error) {
 	return url.ParseRequestURI(path)
 }
 
+// ValidateCheck verifies a health check with its defaults already applied.
+func ValidateCheck(check v1alpha1.HealthCheckSpec) error {
+	if _, err := checkedPath(check); err != nil {
+		return err
+	}
+	interval := check.Interval.Duration
+	if interval < 5*time.Second || interval > time.Hour || interval%time.Second != 0 {
+		return errors.New("healthCheck.interval must be a whole number of seconds between 5 and 3600")
+	}
+	if check.Timeout.Duration > interval {
+		return errors.New("healthCheck.timeout must not exceed interval")
+	}
+	if check.FailureThreshold < 1 || check.FailureThreshold > 20 {
+		return errors.New("healthCheck.failureThreshold must be between 1 and 20")
+	}
+	if check.SuccessThreshold < 1 || check.SuccessThreshold > 20 {
+		return errors.New("healthCheck.successThreshold must be between 1 and 20")
+	}
+	return nil
+}
+
 func checkOrigin(parent context.Context, origin v1alpha1.OriginSpec, network probeNetwork, request *http.Request,
 	tlsConfig *tls.Config, expected []int32, result Result,
 ) Result {
