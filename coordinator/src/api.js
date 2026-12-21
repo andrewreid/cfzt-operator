@@ -84,6 +84,7 @@ async function request(env, url, method, body, deadline) {
     if (Date.now() >= deadline) throw new Fault("Unavailable");
     await take(limiter, deadline);
     let code = "Unavailable";
+    let routeCreateRejected = false;
     try {
       const remaining = Math.max(1, Math.min(6000, deadline - Date.now()));
       const response = await fetch(url, {...options, signal: AbortSignal.timeout(remaining)});
@@ -91,13 +92,24 @@ async function request(env, url, method, body, deadline) {
       const envelope = await response.json().catch(() => null);
       if (response.ok && envelope?.success === true && Object.hasOwn(envelope, "result")) return envelope;
       code = errorCode(response.status, envelope?.errors);
+      // Code 1099 on route creation is a validation rejection for an overlapping
+      // network. Generic conflicts can follow a previous successful write.
+      if (method === "POST" && url.pathname === `/client/v4/accounts/${env.ACCOUNT_ID}/teamnet/routes` &&
+          response.status === 409 && envelope?.success === false && envelope.result == null &&
+          Array.isArray(envelope.errors) && envelope.errors.length === 1 && envelope.errors[0]?.code === 1099) {
+        routeCreateRejected = true;
+      }
       if (code === "RateLimited") {
         limiter.blockedUntil = Math.max(limiter.blockedUntil, Date.now() + retryDelay(response.headers));
       }
     } catch {
       // Fetch and parser messages can contain upstream details.
     }
-    if (attempt + 1 === attempts || (code !== "Unavailable" && code !== "RateLimited")) throw new Fault(code);
+    if (attempt + 1 === attempts || (code !== "Unavailable" && code !== "RateLimited")) {
+      const fault = new Fault(code);
+      if (routeCreateRejected) fault.routeCreateRejected = true;
+      throw fault;
+    }
     const delay = Math.max(200, limiter.blockedUntil - Date.now());
     if (Date.now() + delay >= deadline) throw new Fault(code);
     await wait(delay);

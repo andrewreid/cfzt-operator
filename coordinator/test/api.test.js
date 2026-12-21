@@ -46,6 +46,24 @@ test("Cloudflare failures use stable codes and writes run once", async (t) => {
   assert.equal(fetch.mock.callCount(), responses.length);
 });
 
+test("only a structured 409/1099 on route creation proves the request was rejected", async (t) => {
+  const env = {ACCOUNT_ID: "route-errors", CF_API_TOKEN: "token"};
+  const routes = "/accounts/route-errors/teamnet/routes";
+  const overlap = {success: false, errors: [{code: 1099, message: "private details"}]};
+  const responses = [[409, overlap], [409, overlap], [409, overlap], [503, overlap], [409, {success: false}]];
+  t.mock.method(globalThis, "fetch", async () => {
+    const [status, body] = responses.shift();
+    return Response.json(body, {status});
+  });
+  await assert.rejects(api(env, routes, "POST", {}), {code: "Conflict", message: "Conflict", routeCreateRejected: true});
+  for (const [path, method, code] of [
+    [`${routes}/route-id`, "PATCH", "Conflict"], ["/accounts/route-errors/cfd_tunnel", "POST", "Conflict"],
+    [routes, "POST", "Unavailable"], [routes, "POST", "Conflict"],
+  ]) {
+    await assert.rejects(api(env, path, method, {}), (error) => error.code === code && error.routeCreateRejected === undefined);
+  }
+});
+
 test("pagination retains filters and follows numbered and cursor pages", async (t) => {
   const env = {ACCOUNT_ID: "pages", CF_API_TOKEN: "token"};
   const path = "/accounts/pages/cfd_tunnel?is_deleted=false";

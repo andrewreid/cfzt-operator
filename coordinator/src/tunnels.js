@@ -178,7 +178,8 @@ async function postWithIntent(storage, key, pending, create) {
   } catch (error) {
     // An explicit rejection settles this attempt. An earlier ambiguous attempt
     // still needs upstream evidence before it can be cleared.
-    if (!pending.attempted && ["Invalid", "Forbidden", "RateLimited", "NotFound"].includes(error.code)) {
+    if (!pending.attempted && (error.routeCreateRejected ||
+        ["Invalid", "Forbidden", "RateLimited", "NotFound"].includes(error.code))) {
       await storage.delete(key);
     }
     throw error;

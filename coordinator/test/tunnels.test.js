@@ -284,3 +284,35 @@ test("statusless route cleanup retries an ambiguous create and checks the live r
   assert.equal(await run(db, env, "TunnelRoutes.CleanupPending"), null);
   assert.equal(deletes, 1);
 });
+
+test("an overlapping-route rejection settles a fresh intent but preserves an earlier ambiguous attempt", async (t) => {
+  const env = {ACCOUNT_ID: "route-overlap", CF_API_TOKEN: "secret"};
+  const db = storage();
+  await db.put("tunnel:owned", {site: "home", uid: "tunnel-owner", name: "owned"});
+  const Input = {Network: "100.64.1.0/24", TunnelID: "owned", Comment: "managed-by=cfzt source-uid=owner"};
+  const methods = [];
+  let loseResponse = false;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    methods.push(options.method);
+    if (url.pathname.includes("/cfd_tunnel")) return ok(tunnelRecord("owned", "owned"));
+    if (options.method === "POST") {
+      if (loseResponse) throw new Error("route create outcome unknown");
+      return Response.json({success: false, errors: [{code: 1099}]}, {status: 409});
+    }
+    return ok([{id: "foreign", network: "100.64.0.0/12", tunnel_id: "another-tunnel"}]);
+  });
+  const create = () => run(db, env, "TunnelRoutes.Create", {Input});
+  const cleanup = () => run(db, env, "TunnelRoutes.CleanupPending");
+  await assert.rejects(create(), {code: "Conflict"});
+  assert.equal(await db.get("route-create:home:owner"), undefined);
+  await cleanup();
+  assert.deepEqual(methods, ["GET", "GET", "POST"]);
+
+  loseResponse = true;
+  await assert.rejects(create(), {code: "Unavailable"});
+  loseResponse = false;
+  await assert.rejects(create(), {code: "Conflict"});
+  assert.equal((await db.get("route-create:home:owner")).attempted, true);
+  await assert.rejects(cleanup(), {code: "Unavailable"});
+  assert.equal(methods.includes("DELETE"), false);
+});
