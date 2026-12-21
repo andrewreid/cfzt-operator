@@ -1,3 +1,4 @@
+import { accessChallengesReady } from "./access-propagation.js";
 import { api, list } from "./api.js";
 import { Fault } from "./fault.js";
 import { policies } from "./policies.js";
@@ -7,6 +8,8 @@ import { authorizesHostname, canonicalHostname, isID, isObject } from "./validat
 const managedTag = "managed-by=cfzt-operator";
 const sourceUID = "source-uid=";
 const dnsType = "CNAME";
+const stagedContent = "00000000-0000-0000-0000-000000000000.cfargotunnel.com";
+const accessSettleMs = 30_000;
 
 function requireID(id) {
   if (!isID(id)) throw new Fault("Invalid");
@@ -119,17 +122,22 @@ function listCNAMEsAt(env, zoneID, hostname) {
   return list(env, `${dnsPath(zoneID)}?${query}`);
 }
 
-async function recordsAt(env, zoneID, hostname) {
-  const records = await listCNAMEsAt(env, zoneID, hostname);
-  return records.filter((record) => isID(record?.id) && record.type === dnsType
+async function recordsAt(env, zoneID, hostname, strict = false) {
+  const listed = await listCNAMEsAt(env, zoneID, hostname);
+  const records = listed.filter((record) => isID(record?.id) && record.type === dnsType
     && lookupHostname(record.name) === hostname);
+  if (strict && records.length !== listed.length) throw new Fault("Conflict");
+  return records;
+}
+
+async function isAuthoritative(env, zone, next, hostname) {
+  return zone?.type === "full" && zone.status === "active" && zone.paused !== true
+    && lookupHostname(zone.name) !== lookupHostname(next?.name) && await isUndelegated(env, zone, hostname);
 }
 
 export async function hasManagedTunnelCNAME(storage, env, hostname, group, tunnelID) {
   const [zone, next] = await zonesForHost(env, hostname);
-  if (zone?.type !== "full" || zone.status !== "active" || zone.paused === true
-    || lookupHostname(zone.name) === lookupHostname(next?.name)
-    || !await isUndelegated(env, zone, hostname)) return false;
+  if (!await isAuthoritative(env, zone, next, hostname)) return false;
   const records = await listCNAMEsAt(env, zone.id, hostname);
   const [record] = records;
   const owner = { hostname, group };
@@ -166,26 +174,35 @@ async function readOrMissing(env, path) {
   }
 }
 
+function isStagedDNS(record) {
+  return lookupHostname(record?.content) === stagedContent;
+}
+
 async function dns(storage, env, req, site, beforeWrite) {
   const owner = ownedScope(req.Scope, site);
   const isList = req.Op === "DNSRecords.List";
   const isDelete = req.Op === "DNSRecords.Delete";
-  const isCreate = req.Op === "DNSRecords.Create";
+  const isCreate = req.Op === "DNSRecords.Create" || req.Op === "DNSRecords.CreateProtected";
+  const isProtected = req.Op === "DNSRecords.CreateProtected" || req.Op === "DNSRecords.UpdateProtected";
   const input = isList || isDelete ? req : req.Input;
   if (!isObject(input)) throw new Fault("Invalid");
+  const appIDs = input.AccessAppIDs;
+  if (isProtected && (!Array.isArray(appIDs) || !appIDs.length || !appIDs.every(isID)
+    || new Set(appIDs).size !== appIDs.length)) throw new Fault("Invalid");
   const zoneID = requireID(input.ZoneID);
   const id = isList || isCreate ? undefined : requireID(req.ID);
   if (!isDelete && (canonicalHostname(input.Name) !== owner.hostname || input.Type !== dnsType)) {
     throw new Fault("Invalid");
   }
   const content = isList || isDelete ? "" : `${requireID(req.Scope.TunnelID)}.cfargotunnel.com`;
-  if (!isList && !isDelete && (input.Proxied !== true || input.Content !== content || input.Comment !== ownershipComment(owner))) {
+  if (!isList && !isDelete && (content === stagedContent || input.Proxied !== true
+    || input.Content !== content || input.Comment !== ownershipComment(owner))) {
     throw new Fault("Invalid");
   }
-  const zone = await resolveZone(env, owner.hostname);
+  const [zone, next] = await zonesForHost(env, owner.hostname);
   if (!zone) throw new Fault("NotFound");
   if (zone.id !== zoneID) throw new Fault("Forbidden");
-  const records = await recordsAt(env, zoneID, owner.hostname);
+  const records = await recordsAt(env, zoneID, owner.hostname, isProtected);
   const ownsRecord = async (record) => ownsDNS(record, owner) && knownOwnerMatches(storage, owner, "dns", record.id);
   if (isList) {
     return Promise.all(records.map(async (record) => dnsResult(record, zoneID, await ownsRecord(record))));
@@ -193,11 +210,14 @@ async function dns(storage, env, req, site, beforeWrite) {
   if (!isDelete && (records.length > 1 || records.length === 1 && !await ownsRecord(records[0]))) {
     throw new Fault("Conflict");
   }
+  const [listed] = records;
   const path = dnsPath(zoneID);
-  if (!isCreate) {
-    if (!records.some((record) => record.id === id)) throw new Fault("NotFound");
-    const live = await api(env, `${path}/${id}`);
-    if (live?.id !== id || !await ownsRecord(live)) throw new Fault("Conflict");
+  const writeID = id ?? (isProtected && isStagedDNS(listed) ? listed.id : undefined);
+  let live;
+  if (writeID) {
+    if (!records.some((record) => record.id === writeID)) throw new Fault("NotFound");
+    live = await api(env, `${path}/${writeID}`);
+    if (live?.id !== writeID || !await ownsRecord(live)) throw new Fault("Conflict");
     if (isDelete) {
       await beforeWrite();
       await rememberResource(storage, owner, "dns", id, zoneID);
@@ -208,19 +228,36 @@ async function dns(storage, env, req, site, beforeWrite) {
   }
   await requireTunnel(storage, env, req.Scope.TunnelID, site);
   const body = { name: owner.hostname, type: dnsType, ttl: 1, content, proxied: true, comment: input.Comment };
-  if (isCreate && records.length === 1) {
-    const record = records[0];
-    if (record.content !== content || record.proxied !== true || record.comment !== input.Comment) throw new Fault("Conflict");
+  const staged = isStagedDNS(listed) || isStagedDNS(live);
+  if (staged) {
+    if (!isStagedDNS(listed) || !isStagedDNS(live) || listed.proxied !== true || live.proxied !== true
+      || listed.comment !== body.comment || live.comment !== body.comment) throw new Fault("Conflict");
+    if (isProtected) {
+      const createdOn = listed.created_on === live.created_on ? live.created_on : undefined;
+      const authorizeProbe = () => zone.paused === false && isAuthoritative(env, zone, next, owner.hostname);
+      await verifyStagedAccess(storage, env, owner, appIDs, createdOn, authorizeProbe);
+    } else {
+      if ((await appsAt(env, owner.hostname, true)).length) throw new Fault("Conflict");
+      await assertKnownPublicReleased(storage, env, owner, false, true);
+    }
+  } else if (isCreate && listed) {
+    if (listed.content !== content || listed.proxied !== true || listed.comment !== input.Comment) throw new Fault("Conflict");
     await beforeWrite();
-    await rememberResource(storage, owner, "dns", record.id, zoneID);
-    return dnsResult(record, zoneID);
+    await rememberResource(storage, owner, "dns", listed.id, zoneID);
+    return dnsResult(listed, zoneID);
+  } else if (isProtected && isCreate) {
+    await protectedApps(storage, env, owner, appIDs);
+    body.content = stagedContent;
   }
   await beforeWrite();
-  if (id) await rememberResource(storage, owner, "dns", id, zoneID);
-  const result = await api(env, isCreate ? path : `${path}/${id}`, isCreate ? "POST" : "PUT", body);
-  if (!isID(result?.id) || id && result.id !== id) throw new Fault("Unavailable");
+  if (writeID) await rememberResource(storage, owner, "dns", writeID, zoneID);
+  // A staged cutover may outlast its lease during proof or durable storage I/O.
+  if (staged) await beforeWrite();
+  const result = await api(env, writeID ? `${path}/${writeID}` : path, writeID ? "PUT" : "POST", body);
+  if (!isID(result?.id) || writeID && result.id !== writeID) throw new Fault("Unavailable");
   await rememberResource(storage, owner, "dns", result.id, zoneID);
-  if (!ownsDNS(result, owner) || result.content !== content || result.proxied !== true) throw new Fault("Unavailable");
+  if (!ownsDNS(result, owner) || result.content !== body.content || result.proxied !== true) throw new Fault("Unavailable");
+  if (body.content === stagedContent) throw new Fault("AccessPending");
   return dnsResult(result, zoneID);
 }
 
@@ -315,10 +352,49 @@ function appResult(app, hostname, owned = true) {
   return { ID: app.id, Name: owned ? app.name ?? "" : "", Domain: domain, Domains: domains, PolicyUUIDs: policies, Tags: owned ? tagsFrom(app) : [] };
 }
 
-async function appsAt(env, hostname) {
+async function appsAt(env, hostname, includeInvalidIDs = false) {
   const query = new URLSearchParams({ domain: hostname });
   const apps = await list(env, `${appPath(env)}?${query}`);
-  return apps.filter((app) => isID(app?.id) && appAt(app, hostname));
+  return apps.filter((app) => app && (includeInvalidIDs || isID(app.id)) && appAt(app, hostname));
+}
+
+function validProtectedApp(app, owner) {
+  return ownsApp(app, owner) && Array.isArray(app.policies) && app.policies.length > 0
+    && app.policies.every((policy) => isID(policy?.id));
+}
+
+async function protectedApps(storage, env, owner, appIDs) {
+  const apps = await appsAt(env, owner.hostname, true);
+  const remaining = new Set(appIDs);
+  for (const app of apps) {
+    if (!remaining.delete(app.id) || !validProtectedApp(app, owner)
+      || !await knownOwnerMatches(storage, owner, "app", app.id)) throw new Fault("Conflict");
+  }
+  if (remaining.size) throw new Fault("AccessPending");
+  return apps;
+}
+
+function settled(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)) return false;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && time <= Date.now() - accessSettleMs
+    && new Date(time).toISOString().slice(0, 19) === value.slice(0, 19);
+}
+
+async function verifyStagedAccess(storage, env, owner, appIDs, createdOn, authorizeProbe) {
+  const apps = await protectedApps(storage, env, owner, appIDs);
+  if (!settled(createdOn) || !apps.every((app) => settled(app.updated_at))) throw new Fault("AccessPending");
+  const currentApps = await Promise.all(apps.map(async (app) => {
+    const current = await readOrMissing(env, `${appPath(env)}/${app.id}`);
+    if (!current || current.updated_at !== app.updated_at) throw new Fault("AccessPending");
+    if (current.id !== app.id || !validProtectedApp(current, owner)) throw new Fault("Conflict");
+    return { ...current, domains: allDomains(current) };
+  }));
+  if (owner.hostname.startsWith("*.")) {
+    await checkWildcardOverlap(env, owner.hostname);
+  } else if (!await accessChallengesReady(env, owner.hostname, currentApps, authorizeProbe)) {
+    throw new Fault("AccessPending");
+  }
 }
 
 async function ensureTag(storage, env, name, owner, beforeWrite) {
@@ -446,6 +522,10 @@ export async function assertPublicReleased(storage, env, req, site, { dns = true
     }
   }
   if (access && (await appsAt(env, owner.hostname)).some((app) => ownsTags(app.tags, owner))) throw new Fault("Conflict");
+  await assertKnownPublicReleased(storage, env, owner, dns, access);
+}
+
+async function assertKnownPublicReleased(storage, env, owner, dns, access) {
   for (const binding of (await storage.list({ prefix: hostPrefix(owner.hostname) })).values()) {
     if (!sameOwner(binding.owner, owner)) continue;
     if (binding.kind === "dns" ? !dns : !access) continue;
@@ -469,6 +549,8 @@ export async function publish(storage, env, req, site, beforeWrite = async () =>
     case "DNSRecords.List":
     case "DNSRecords.Create":
     case "DNSRecords.Update":
+    case "DNSRecords.CreateProtected":
+    case "DNSRecords.UpdateProtected":
     case "DNSRecords.Delete":
       return dns(storage, env, req, site, beforeWrite);
     case "AccessApplications.List":

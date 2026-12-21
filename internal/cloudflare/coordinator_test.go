@@ -45,6 +45,10 @@ const (
 	wireTestCredential  = "wire-test-credential-fixture-0123456789ABCDE"
 	wireInvalidResponse = `{"Code":"Invalid"}`
 	testWireTunnelID    = "tunnel-id"
+	testWireZoneID      = "zone"
+	testWireAppID       = "app-id"
+	testWireCNAME       = testWireTunnelID + ".cfargotunnel.com"
+	testWireDNSComment  = "owner"
 )
 
 func TestCoordinatorOriginRequestRequiresVersionedOperation(t *testing.T) {
@@ -83,6 +87,41 @@ func TestCoordinatorOriginRequestRequiresVersionedOperation(t *testing.T) {
 	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("requests = %d, want 1 versioned request", got)
+	}
+}
+
+func TestCoordinatorProtectedDNSRequiresProtectedOperation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"legacy worker", http.StatusBadRequest, wireInvalidResponse, ErrInvalid},
+		{"waiting for enforcement", http.StatusConflict, `{"Code":"AccessPending"}`, ErrAccessPending},
+		{"staged record", http.StatusOK, `{"Result":{"ID":"record-id","ZoneID":"zone","Name":"app.example.com","Type":"CNAME","Content":"00000000-0000-0000-0000-000000000000.cfargotunnel.com","Proxied":true,"Comment":"owner"}}`, ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				var request coordinatorRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Op != "DNSRecords.CreateProtected" {
+					t.Errorf("expected a protected DNS request, got %q with decode error %v", request.Op, err)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			client := coordinatorForTest(t, server, "account", testSiteHome, wireTestCredential)
+			ctx := WithScope(t.Context(), Scope{Kind: scopeKindExposure, UID: testHomeExposureUID, Hostname: testFailoverHostname, TunnelID: testWireTunnelID})
+			in := DNSRecordInput{ZoneID: testWireZoneID, Name: testFailoverHostname, Type: dnsTypeCNAME, Content: testWireCNAME,
+				Proxied: true, Comment: testWireDNSComment, AccessAppIDs: []string{testWireAppID}}
+			record, err := client.DNSRecords().Create(ctx, in)
+			if record != nil || !errors.Is(err, tc.want) || requests.Load() != 1 {
+				t.Fatalf("protected DNS create = %#v, %v after %d requests, want %v after one request", record, err, requests.Load(), tc.want)
+			}
+		})
 	}
 }
 
@@ -188,7 +227,7 @@ func TestCoordinatorWireFormat(t *testing.T) {
 			op:            "DNSRecords.List",
 			requestFields: `{"ZoneID":"zone","Name":"app.example.com","Type":"CNAME"}`, responseResult: testNullResult,
 			call: func(client Client) error {
-				records, err := client.DNSRecords().List(ctx, "zone", testFailoverHostname, dnsTypeCNAME)
+				records, err := client.DNSRecords().List(ctx, testWireZoneID, testFailoverHostname, dnsTypeCNAME)
 				if err == nil && len(records) != 0 {
 					t.Errorf("decoded record list %#v", records)
 				}
@@ -201,7 +240,31 @@ func TestCoordinatorWireFormat(t *testing.T) {
 			responseResult: `{"ID":"record-id"}`,
 			call: func(client Client) error {
 				_, err := client.DNSRecords().Update(ctx, "record-id", DNSRecordInput{
-					ZoneID: "zone", Name: testFailoverHostname, Type: dnsTypeCNAME, Content: "tunnel-id.cfargotunnel.com", Proxied: true, Comment: "owner",
+					ZoneID: testWireZoneID, Name: testFailoverHostname, Type: dnsTypeCNAME, Content: testWireCNAME, Proxied: true, Comment: testWireDNSComment,
+				})
+				return err
+			},
+		},
+		{
+			op:             "DNSRecords.CreateProtected",
+			requestFields:  `{"Input":{"ZoneID":"zone","Name":"app.example.com","Type":"CNAME","Content":"tunnel-id.cfargotunnel.com","Proxied":true,"Comment":"owner","AccessAppIDs":["app-id","path-app-id"]}}`,
+			responseResult: `{"ID":"record-id","ZoneID":"zone","Name":"app.example.com","Type":"CNAME","Content":"tunnel-id.cfargotunnel.com","Proxied":true,"Comment":"owner"}`,
+			call: func(client Client) error {
+				_, err := client.DNSRecords().Create(ctx, DNSRecordInput{
+					ZoneID: testWireZoneID, Name: testFailoverHostname, Type: dnsTypeCNAME, Content: testWireCNAME, Proxied: true, Comment: testWireDNSComment,
+					AccessAppIDs: []string{testWireAppID, "path-app-id"},
+				})
+				return err
+			},
+		},
+		{
+			op:             "DNSRecords.UpdateProtected",
+			requestFields:  `{"ID":"record-id","Input":{"ZoneID":"zone","Name":"app.example.com","Type":"CNAME","Content":"tunnel-id.cfargotunnel.com","Proxied":true,"Comment":"owner","AccessAppIDs":["app-id","path-app-id"]}}`,
+			responseResult: `{"ID":"record-id","ZoneID":"zone","Name":"app.example.com","Type":"CNAME","Content":"tunnel-id.cfargotunnel.com","Proxied":true,"Comment":"owner"}`,
+			call: func(client Client) error {
+				_, err := client.DNSRecords().Update(ctx, "record-id", DNSRecordInput{
+					ZoneID: testWireZoneID, Name: testFailoverHostname, Type: dnsTypeCNAME, Content: testWireCNAME, Proxied: true, Comment: testWireDNSComment,
+					AccessAppIDs: []string{testWireAppID, "path-app-id"},
 				})
 				return err
 			},
@@ -211,7 +274,7 @@ func TestCoordinatorWireFormat(t *testing.T) {
 			requestFields:  `{"ID":"app-id","Input":{"Name":"app","Domains":["app.example.com/path"],"PolicyUUIDs":["policy-id"],"Tags":["tag"]}}`,
 			responseResult: `{"ID":"app-id","PolicyUUIDs":["policy-id"]}`,
 			call: func(client Client) error {
-				app, err := client.AccessApplications().Update(ctx, "app-id", AccessApplicationInput{
+				app, err := client.AccessApplications().Update(ctx, testWireAppID, AccessApplicationInput{
 					Name: "app", Domains: []string{"app.example.com/path"}, PolicyUUIDs: []string{"policy-id"}, Tags: []string{"tag"},
 				})
 				if err == nil && !reflect.DeepEqual(app.PolicyUUIDs, []string{"policy-id"}) {

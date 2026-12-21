@@ -127,9 +127,9 @@ Alongside the [HTTPS origin check](#https-origin-verification), the suite covers
 7. Create a `CloudflareTunnel`, verify the tunnel ID and token Secret reference, and wait for the cloudflared DaemonSet.
 8. Create a `CloudflareTunnelRoute` and verify the real Cloudflare route and ownership comment.
 9. Create one public `CloudflareExposure` and one Access-enabled `CloudflareExposure` with a root app plus a path override.
-10. Wait for both Exposures to become `Ready=True`.
-11. Call the public hostname and require HTTP 200 from the echo workload.
-12. Call the Access hostname and the path-scoped Access URL without credentials and require an Access challenge or denial, not HTTP 200.
+10. Observe `Ready=False` with reason `AccessPending` and an empty `status.cloudflare.dnsRecordId`. Read the proxied CNAME through the Cloudflare API and verify it points to the disconnected tunnel.
+11. After observing the disconnected CNAME, poll `/hostname` and `/admin/hostname` without credentials while the Access-enabled Exposure becomes ready. An unauthenticated HTTP 2xx fails the run immediately, including before `Ready=True`. After observing `Ready=True`, require a fresh pair of HTTP 302 responses to the Cloudflare Access login URL for the test hostname, with distinct, nonempty `kid` values. Connection errors and responses that fail to prove a login challenge can retry until the deadline. Verify that the same CNAME now points to the workload tunnel and its ID matches Kubernetes status.
+12. Wait for the public Exposure to become ready, then call its hostname and require HTTP 200 from the echo workload.
 13. Reapply no-op spec updates, restart the operator Deployment, and verify the Cloudflare object IDs, route hashes, Access application names/ordered domains/policy bindings, and Tunnel ingress document hash do not change. This includes round-tripping the root app and path app domains in Cloudflare's returned order.
 14. Create a foreign DNS CNAME for a conflict hostname, create a conflicting Exposure, and verify the operator reports `HostnameConflict` or `ForeignResource` without changing the foreign record.
 15. Create a foreign Cloudflare tunnel route, create a conflicting `CloudflareTunnelRoute`, and verify the operator reports `ForeignRoute` without changing the foreign route.
@@ -145,7 +145,7 @@ Wildcard self-hosted Access has no Cloudflare plan or feature gate, so the stand
 
 Edge TLS for proxied wildcards: a proxied wildcard exposure is served over HTTPS only where an edge certificate covers the hostname. Cloudflare Universal SSL covers the apex and a single wildcard level (`*.example.com`, serving `foo.example.com`); a multi-label-deep wildcard (`*.sub.example.com`, serving `foo.sub.example.com`) has no Universal SSL certificate and its HTTPS handshake fails at the edge — a covering edge certificate requires Advanced Certificate Manager / Total TLS. The smoke's wildcard hosts are two labels deep, so the smoke validates deep-wildcard routing via DNS + tunnel-ingress config rather than an HTTPS reachability probe.
 
-The harness uses a custom HTTP client that resolves through `1.1.1.1`, does not follow redirects, and disables TLS certificate verification. That keeps Access redirects visible and avoids local resolver cache surprises while Cloudflare DNS is settling.
+For Access challenges, the harness resolves through `1.1.1.1`, verifies TLS certificates, and leaves redirects unfollowed so the test can inspect the Access login URL. The test zone needs an edge certificate covering the concrete Access hostname.
 
 ### What Failover Covers
 

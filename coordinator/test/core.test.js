@@ -440,6 +440,81 @@ test("a failover epoch fences former owners and allows last-owner cleanup after 
   assert.equal((await home("Failover.Decide")).Generation, 3);
 });
 
+test("protected DNS rechecks the failover epoch after edge proof and keeps staged DNS releasable", async (t) => {
+  const wallTime = Date.now.bind(Date);
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => wallTime() + elapsed);
+  const env = { ACCOUNT_ID: "protected-epoch-test", CF_API_TOKEN: "dummy" };
+  const storage = new Storage();
+  const home = client(storage, env, primary);
+  const backup = client(storage, env, standby);
+  const ID = "managed-dns";
+  const comment = "managed-by=cfzt-operator source-uid=primary-group";
+  const staged = "00000000-0000-0000-0000-000000000000.cfargotunnel.com";
+  const app = {
+    id: "root", domain: hostname, type: "self_hosted", aud: "a".repeat(64),
+    tags: ["managed-by=cfzt-operator", "source-uid-0=primary-group"],
+    policies: [{ id: "staff", decision: "allow" }], updated_at: new Date(Date.now() - 60_000).toISOString(),
+  };
+  const inputFor = (tunnelID) => ({
+    ZoneID: "zone", Name: hostname, Type: "CNAME", Proxied: true, Comment: comment,
+    Content: `${tunnelID}.cfargotunnel.com`, AccessAppIDs: [app.id],
+  });
+  let record;
+  let probes = 0;
+  let writes = 0;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.hostname === hostname) {
+      if (++probes === 1) elapsed = 61_000;
+      return new Response(null, { status: 302, headers: {
+        Location: `https://team.cloudflareaccess.com/cdn-cgi/access/login/${hostname}?kid=${app.aud}&meta=dummy&redirect_url=%2F`,
+      } });
+    }
+    if (url.pathname.endsWith("/home-tunnel")) return cloud({ id: "home-tunnel", name: "home", remote_config: true });
+    if (url.pathname.endsWith("/backup-tunnel")) return cloud({ id: "backup-tunnel", name: "backup", remote_config: true });
+    if (url.pathname.endsWith("/zones")) {
+      return cloud([{ id: "zone", name: "example.com", type: "full", status: "active", paused: false, account: { id: env.ACCOUNT_ID } }]);
+    }
+    if (url.pathname.endsWith("/access/apps")) return cloud([app]);
+    if (url.pathname.endsWith(`/access/apps/${app.id}`)) return cloud(app);
+    if (url.pathname.includes("/dns_records")) {
+      if (options.method === "GET") {
+        if (url.pathname.endsWith(`/${ID}`)) return cloud(record);
+        return cloud(record && url.searchParams.get("type") === "CNAME" ? [record] : []);
+      }
+      writes++;
+      if (options.method === "DELETE") {
+        assert.equal(record.content, staged);
+        record = undefined;
+        return cloud(null);
+      }
+      record = { ...JSON.parse(options.body), id: ID, created_on: record?.created_on ?? new Date(Date.now()).toISOString() };
+      return cloud(record);
+    }
+    throw new Error(`unexpected upstream request ${options.method} ${url.pathname}`);
+  });
+
+  assert.equal((await home("Failover.Decide")).Generation, 1);
+  const generation1 = { scope: { Generation: 1 }, Input: inputFor("home-tunnel") };
+  await assert.rejects(backup("DNSRecords.CreateProtected", generation1), { code: "Conflict" });
+  await assert.rejects(home("DNSRecords.CreateProtected", generation1), { code: "AccessPending" });
+  assert.equal(record.content, staged);
+  assert.equal((await home("Failover.Inspect")).DNSClaimed, true);
+
+  elapsed = 59_000;
+  await assert.rejects(home("DNSRecords.UpdateProtected", { ...generation1, ID }), { code: "Conflict" });
+  assert.equal(probes, 1);
+  assert.equal(writes, 1);
+  assert.equal(record.content, staged);
+  await assert.rejects(home("Failover.Release", { scope: generation1.scope }), { code: "Conflict" });
+  assert.equal((await backup("Failover.Decide")).Generation, 2);
+  await assert.rejects(home("DNSRecords.Delete", { scope: generation1.scope, ID, ZoneID: "zone" }), { code: "Conflict" });
+  const scope = { Generation: 2 };
+  await backup("DNSRecords.Delete", { scope, ID, ZoneID: "zone" });
+  assert.equal(record, undefined);
+  assert.equal((await backup("Failover.Release", { scope })).Action, "Released");
+});
+
 test("manual groups do not elect on expiry and force tokens cannot replay", async (t) => {
   let now = 100_000;
   t.mock.method(Date, "now", () => now);

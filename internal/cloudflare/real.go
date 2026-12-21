@@ -722,7 +722,7 @@ func (d *realDNSRecords) Delete(ctx context.Context, zoneID, id string) error {
 }
 
 func dnsRecordBody(in DNSRecordInput) (cfdns.CNAMERecordParam, error) {
-	if in.Type != dnsTypeCNAME {
+	if in.Type != dnsTypeCNAME || len(in.AccessAppIDs) > 0 {
 		return cfdns.CNAMERecordParam{}, ErrInvalid
 	}
 	return cfdns.CNAMERecordParam{

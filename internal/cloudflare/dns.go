@@ -15,12 +15,13 @@ type DNSRecord struct {
 }
 
 type DNSRecordInput struct {
-	ZoneID  string
-	Name    string
-	Type    string
-	Content string
-	Proxied bool
-	Comment string
+	ZoneID       string
+	Name         string
+	Type         string
+	Content      string
+	Proxied      bool
+	Comment      string
+	AccessAppIDs []string `json:",omitempty"`
 }
 
 // DNSRecords discovers and manages public-hostname CNAME records.

@@ -10,6 +10,7 @@ const accessRoot = "/access";
 const comment = "managed-by=cfzt-operator source-uid=exposure-owner";
 const tags = ["managed-by=cfzt-operator", "source-uid-0=exposure-owner"];
 const timestamp = "2025-01-01T00:00:00Z";
+const stagedTarget = "00000000-0000-0000-0000-000000000000.cfargotunnel.com";
 
 function fakeStorage() {
   const data = new Map([["tunnel:tunnel-one", { site: site.id, uid: "tunnel-owner", name: "managed-tunnel" }]]);
@@ -30,11 +31,14 @@ function fakeStorage() {
 
 let sequence = 0;
 function fixture(t) {
+  const wallTime = Date.now.bind(Date);
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => wallTime() + elapsed);
   const storage = fakeStorage();
   const env = { ACCOUNT_ID: `test-account-${++sequence}`, CF_API_TOKEN: "test-token" };
   const zones = [
     { id: "parent-zone", name: "example.com", account: { id: env.ACCOUNT_ID } },
-    { id: "child-zone", name: "apps.example.com", account: { id: env.ACCOUNT_ID } },
+    { id: "child-zone", name: "apps.example.com", type: "full", status: "active", paused: false, account: { id: env.ACCOUNT_ID } },
     { id: "foreign-zone", name: hostname, account: { id: "another-account" } },
   ];
   const records = new Map();
@@ -42,6 +46,9 @@ function fixture(t) {
   const policies = new Map();
   const tagRows = new Map();
   const requests = [];
+  const probes = [];
+  const challenges = new Map();
+  const appReadbacks = new Map();
   const reply = (result, status = 200) => Response.json({ success: status === 200, result }, { status });
   const faults = new Map();
 
@@ -54,6 +61,8 @@ function fixture(t) {
     const newID = id || `${path.split("/").at(-1)}-${data.size + 1}`;
     if (method === "PUT" && !data.has(id)) return reply(null, 404);
     const row = { ...body, id: newID };
+    if (path.includes("/dns_records")) row.created_on = data.get(newID)?.created_on ?? new Date(Date.now()).toISOString();
+    if (path.startsWith("/access/apps")) row.updated_at = new Date(Date.now()).toISOString();
     data.set(newID, row);
     const key = `${method} ${path}`;
     if (faults.delete(key)) throw new Error("ambiguous response");
@@ -61,7 +70,17 @@ function fixture(t) {
   }
 
   t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.origin === `https://${hostname}`) {
+      probes.push({ path: url.pathname, method: options.method });
+      const aud = challenges.get(url.pathname);
+      if (!aud) return new Response(null, { status: 530 });
+      const query = new URLSearchParams({ kid: aud, meta: "dummy", redirect_url: url.pathname });
+      const Location = `https://team.cloudflareaccess.com/cdn-cgi/access/login/${hostname}?${query}`;
+      return new Response(null, { status: 302, headers: { Location } });
+    }
     assert.equal(url.origin, "https://api.cloudflare.com");
+    // Let the API limiter replenish between simulated upstream requests.
+    elapsed += 250;
     const path = url.pathname.replace("/client/v4", "").replace(`/accounts/${env.ACCOUNT_ID}`, "");
     const { method } = options;
     const body = options.body && JSON.parse(options.body);
@@ -69,9 +88,19 @@ function fixture(t) {
     if (path === "/zones") return reply(zones);
     if (path === "/cfd_tunnel/tunnel-one") return reply({ id: "tunnel-one", name: "managed-tunnel", remote_config: true });
     if (path.startsWith("/zones/child-zone/dns_records")) {
-      return operation(method, path, body, records, path.split("/")[4]);
+      const id = path.split("/")[4];
+      if (method === "GET" && !id) {
+        const type = url.searchParams.get("type");
+        const name = url.searchParams.get("name.exact");
+        return reply([...records.values()].filter((row) => row.type === type && (!name || row.name === name)));
+      }
+      return operation(method, path, body, records, id);
     }
-    if (path.startsWith(`${accessRoot}/apps`)) return operation(method, path, body, apps, path.split("/")[3]);
+    if (path.startsWith(`${accessRoot}/apps`)) {
+      const id = path.split("/")[3];
+      if (method === "GET" && appReadbacks.has(id)) return reply(appReadbacks.get(id));
+      return operation(method, path, body, apps, id);
+    }
     if (path.startsWith(`${accessRoot}/policies`)) return operation(method, path, body, policies, path.split("/")[3]);
     if (path.startsWith(`${accessRoot}/tags`)) {
       const tag = decodeURIComponent(path.split("/")[3] ?? "");
@@ -94,13 +123,24 @@ function fixture(t) {
   });
 
   const call = (Op, request = {}, caller = site) => publish(storage, env, { Op, Scope: exposure, ...request }, caller);
-  return { storage, env, zones, records, apps, policies, tagRows, requests, faults, call };
+  return { storage, env, zones, records, apps, policies, tagRows, requests, faults, probes, challenges, appReadbacks, call };
 }
 
 const dnsInput = {
   ZoneID: "child-zone", Name: hostname, Type: "CNAME", Content: "tunnel-one.cfargotunnel.com", Proxied: true, Comment: comment,
 };
 const appInput = { Name: "portal-web-cfzt", Domains: [`${hostname}/admin`, hostname], PolicyUUIDs: ["external-policy", "other-policy"], Tags: tags };
+function protectedApp(id, domain, fields = {}) {
+  return {
+    id, domain, type: "self_hosted", aud: "a".repeat(64), tags, updated_at: timestamp,
+    policies: [{ id: "external-policy", decision: "allow" }], ...fields,
+  };
+}
+
+function stagedRecord(fields = {}) {
+  return { id: "current", name: hostname, type: "CNAME", content: stagedTarget, proxied: true, comment, created_on: timestamp, ...fields };
+}
+
 const policyInput = {
   Name: "staff-cfzt", Decision: "non_identity", Include: [{ ServiceToken: "service-token" }, { Everyone: true }],
   Exclude: [{ Email: "guest@example.com" }, { EmailDomain: "blocked.example.com" }],
@@ -150,6 +190,155 @@ test("ambiguous DNS creation is reconciled and known drift prevents release", as
   await call("DNSRecords.Delete", { ZoneID: "child-zone", ID: record.ID });
   await assertPublicReleased(storage, env, { Scope: exposure }, site, { dns: true, access: false });
   assert.equal(requests.some(({ path }) => path.startsWith("/access")), false);
+});
+
+test("protected DNS creation requires the complete set of valid owned applications", async (t) => {
+  const { call, apps, records, requests, storage } = fixture(t);
+  const create = (AccessAppIDs) => call("DNSRecords.CreateProtected", { Input: { ...dnsInput, AccessAppIDs } });
+  for (const ids of [undefined, [], ["app", "app"], [""], ["../app"]]) {
+    await assert.rejects(create(ids), { code: "Invalid" });
+  }
+  await assert.rejects(create(["app"]), { code: "AccessPending" });
+  apps.set("app", protectedApp("app", hostname, { policies: [] }));
+  await assert.rejects(create(["app"]), { code: "Conflict" });
+  apps.get("app").policies = [{ id: "staff", decision: "allow" }];
+  apps.set("foreign", protectedApp("bad/app", `${hostname}/admin`));
+  await assert.rejects(create(["app"]), { code: "Conflict" });
+  apps.set("foreign", protectedApp("foreign", `${hostname}/admin`, { tags: [] }));
+  await assert.rejects(create(["app", "foreign"]), { code: "Conflict" });
+  apps.delete("foreign");
+  await storage.put("public-resource:app:app", { owner: { hostname, site: "away", uid: exposure.UID } });
+  await assert.rejects(create(["app"]), { code: "Conflict" });
+  assert.equal(records.size, 0);
+  assert.equal(requests.some(({ method }) => method !== "GET"), false);
+});
+
+test("protected DNS stages through a lost response and cuts over once every Access challenge is ready", async (t) => {
+  const { call, apps, records, requests, faults, probes, challenges, appReadbacks } = fixture(t);
+  const root = protectedApp("root", hostname);
+  const admin = protectedApp("admin", `${hostname}/admin`, { aud: "b".repeat(64) });
+  apps.set(root.id, root);
+  apps.set(admin.id, admin);
+  const Input = { ...dnsInput, AccessAppIDs: [root.id, admin.id] };
+  const create = () => call("DNSRecords.CreateProtected", { Input });
+  const ID = "dns_records-1";
+  const update = () => call("DNSRecords.UpdateProtected", { ID, Input });
+  faults.set("POST /zones/child-zone/dns_records", true);
+  await assert.rejects(create(), { code: "Unavailable" });
+  assert.equal(records.get(ID).content, stagedTarget);
+  await assert.rejects(create(), { code: "AccessPending" });
+  assert.equal(probes.length, 0);
+  await assert.rejects(call("DNSRecords.Create", { Input: dnsInput }), { code: "Conflict" });
+  await assert.rejects(call("DNSRecords.Update", { ID, Input: dnsInput }), { code: "Conflict" });
+
+  records.get(ID).created_on = timestamp;
+  for (const value of [undefined, "2025-02-30T00:00:00Z", new Date(Date.now() + 60_000).toISOString()]) {
+    admin.updated_at = value;
+    await assert.rejects(update(), { code: "AccessPending" });
+  }
+  admin.updated_at = timestamp;
+  appReadbacks.set(admin.id, { ...admin, updated_at: new Date().toISOString() });
+  await assert.rejects(update(), { code: "AccessPending" });
+  assert.equal(probes.length, 0);
+  appReadbacks.clear();
+
+  challenges.set("/", root.aud);
+  await assert.rejects(update(), { code: "AccessPending" });
+  assert.deepEqual(probes, [{ method: "GET", path: "/" }, { method: "GET", path: "/admin" }]);
+  assert.equal(records.get(ID).content, stagedTarget);
+  assert.equal(requests.filter(({ method }) => method === "POST").length, 1);
+  assert.equal(requests.filter(({ method }) => method === "PUT").length, 0);
+
+  challenges.set("/admin", admin.aud);
+  faults.set(`PUT /zones/child-zone/dns_records/${ID}`, true);
+  await assert.rejects(update(), { code: "Unavailable" });
+  assert.equal(records.get(ID).content, dnsInput.Content);
+  assert.deepEqual(await create(), { ...dnsInput, ID });
+  assert.equal(requests.filter(({ method }) => method === "PUT").length, 1);
+});
+
+test("protected DNS only probes a sole proxied staging record in an authoritative zone", async (t) => {
+  const { call, apps, records, requests, probes, zones } = fixture(t);
+  const app = protectedApp("root", hostname);
+  apps.set(app.id, app);
+  const record = stagedRecord();
+  records.set(record.id, record);
+  const Input = { ...dnsInput, AccessAppIDs: [app.id] };
+  const update = () => call("DNSRecords.UpdateProtected", { ID: record.id, Input });
+  const zone = zones[1];
+  for (const changes of [{ type: "partial" }, { status: "pending" }, { paused: true }, { paused: undefined }]) {
+    Object.assign(zone, changes);
+    await assert.rejects(update(), { code: "AccessPending" });
+    Object.assign(zone, { type: "full", status: "active", paused: false });
+  }
+  zones.push({ ...zone, id: "duplicate-zone" });
+  await assert.rejects(update(), { code: "AccessPending" });
+  zones.pop();
+  records.set("delegation", { id: "delegation", name: hostname, type: "NS", content: "ns.example.net" });
+  await assert.rejects(update(), { code: "AccessPending" });
+  records.delete("delegation");
+  records.set("another", stagedRecord({ id: "another" }));
+  await assert.rejects(update(), { code: "Conflict" });
+  records.delete("another");
+  record.proxied = false;
+  await assert.rejects(update(), { code: "Conflict" });
+  record.proxied = true;
+  record.comment += " | extra";
+  await assert.rejects(update(), { code: "Conflict" });
+  assert.equal(probes.length, 0);
+  assert.equal(requests.some(({ method }) => method !== "GET"), false);
+});
+
+test("protected wildcard DNS can settle by age and still requires exact ownership", async (t) => {
+  const { call, apps, records, probes } = fixture(t);
+  const wildcard = "*.apps.example.com";
+  const Scope = { ...exposure, Hostname: wildcard };
+  const app = protectedApp("wildcard", `${wildcard}/admin`);
+  const record = stagedRecord({ name: wildcard });
+  apps.set(app.id, app);
+  records.set(record.id, record);
+  const result = await call("DNSRecords.CreateProtected", { Scope, Input: { ...dnsInput, Name: wildcard, AccessAppIDs: [app.id] } });
+  assert.equal(result.ID, record.id);
+  assert.equal(result.Content, dnsInput.Content);
+  assert.equal(probes.length, 0);
+});
+
+test("protected Service Auth DNS can settle without an edge probe in a partial zone", async (t) => {
+  const { call, apps, records, probes, zones, requests } = fixture(t);
+  zones[1].type = "partial";
+  const app = protectedApp("service-auth", hostname, { policies: [{ id: "service", decision: "non_identity" }] });
+  const record = stagedRecord();
+  apps.set(app.id, app);
+  records.set(record.id, record);
+  const Input = { ...dnsInput, AccessAppIDs: [app.id] };
+  assert.equal((await call("DNSRecords.UpdateProtected", { ID: record.id, Input })).Content, dnsInput.Content);
+  assert.equal(probes.length, 0);
+  assert.equal(requests.some(({ params }) => params.type === "NS"), false);
+});
+
+test("legacy DNS can leave staging after Access removal and protected rerouting keeps existing DNS live", async (t) => {
+  const { call, apps, records, storage, requests, probes } = fixture(t);
+  const record = stagedRecord();
+  records.set(record.id, record);
+  const app = protectedApp("root", hostname);
+  const owner = { hostname, site: site.id, uid: exposure.UID };
+  app.domain = "moved.apps.example.com";
+  apps.set(app.id, app);
+  await storage.put(`public-host:${hostname}:app:${app.id}`, { kind: "app", id: app.id, owner });
+  const update = () => call("DNSRecords.Update", { ID: record.id, Input: dnsInput });
+  await assert.rejects(update(), { code: "Conflict" });
+  apps.delete(app.id);
+  assert.equal((await update()).Content, dnsInput.Content);
+  records.get(record.id).content = "previous-tunnel.cfargotunnel.com";
+  const count = requests.length;
+  const reroute = await call("DNSRecords.UpdateProtected", { ID: record.id, Input: { ...dnsInput, AccessAppIDs: ["existing-app"] } });
+  assert.equal(reroute.Content, dnsInput.Content);
+  assert.equal(probes.length, 0);
+  assert.equal(requests.slice(count).some(({ path }) => path.startsWith("/access")), false);
+  const nilID = stagedTarget.split(".")[0];
+  await assert.rejects(call("DNSRecords.UpdateProtected", {
+    Scope: { ...exposure, TunnelID: nilID }, ID: record.id, Input: { ...dnsInput, Content: stagedTarget, AccessAppIDs: ["existing-app"] },
+  }), { code: "Invalid" });
 });
 
 test("Access rejects cross-host ownership and leaves unrelated app data outside the scoped read", async (t) => {

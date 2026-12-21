@@ -378,7 +378,7 @@ func exposureAccessReady(exposure *cfztv1alpha1.CloudflareExposure, status cfztv
 	if !exposure.Spec.Access.Enabled {
 		return true
 	}
-	if len(status.AccessApplications) != len(exposure.Spec.Access.Applications) {
+	if len(status.AccessApplications) == 0 || len(status.AccessApplications) != len(exposure.Spec.Access.Applications) {
 		return false
 	}
 	for _, app := range status.AccessApplications {
@@ -472,8 +472,13 @@ func (r *CloudflareExposureReconciler) reconcileExposureDNS(ctx context.Context,
 		return ctrl.Result{}, false, nil
 	}
 	if tunnel.Spec.Dns.Manage {
-		record, action, err := r.reconcileDNS(ctx, exposure, tunnel, cfClient)
+		record, action, err := r.reconcileDNS(ctx, exposure, tunnel, cfClient, *status)
 		if err != nil {
+			if errors.Is(err, cloudflare.ErrAccessPending) {
+				status.DnsRecordId = ""
+				statusErr := r.setExposureStatus(ctx, exposure, *status, false, ReasonAccessPending, "Waiting for Cloudflare Access enforcement before publishing managed DNS")
+				return ctrl.Result{RequeueAfter: 5 * time.Second}, true, statusErr
+			}
 			if errors.Is(err, errHostnameConflict) {
 				r.Recorder.Eventf(exposure, corev1.EventTypeWarning, EventHostnameConflict, "DNS hostname conflict for %s", exposure.Spec.Hostname)
 				result, statusErr := r.setExposureStatusAndRequeue(ctx, exposure, *status, ReasonHostnameConflict, err.Error())
@@ -855,7 +860,7 @@ func (r *CloudflareExposureReconciler) hasFailoverGroupConflict(ctx context.Cont
 	return false, nil
 }
 
-func (r *CloudflareExposureReconciler) reconcileDNS(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client) (*cloudflare.DNSRecord, dnsReconcileAction, error) {
+func (r *CloudflareExposureReconciler) reconcileDNS(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, status cfztv1alpha1.ExposureCloudflareStatus) (*cloudflare.DNSRecord, dnsReconcileAction, error) {
 	zone, err := cfClient.Zones().Resolve(ctx, exposure.Spec.Hostname)
 	if err != nil {
 		return nil, dnsReconcileUnchanged, err
@@ -885,11 +890,23 @@ func (r *CloudflareExposureReconciler) reconcileDNS(ctx context.Context, exposur
 			break
 		}
 	}
-	if owned != nil {
-		if owned.Content == want.Content && owned.Proxied == want.Proxied && owned.Comment == want.Comment {
-			copy := *owned
-			return &copy, dnsReconcileUnchanged, nil
+	if owned != nil && owned.Content == want.Content && owned.Proxied == want.Proxied && owned.Comment == want.Comment {
+		return owned, dnsReconcileUnchanged, nil
+	}
+	if exposure.Spec.Access.Enabled {
+		if !exposureAccessReady(exposure, status) {
+			return nil, dnsReconcileUnchanged, cloudflare.ErrAccessPending
 		}
+		seen := make(map[string]struct{}, len(status.AccessApplications))
+		for _, app := range status.AccessApplications {
+			if _, duplicate := seen[app.AppID]; duplicate {
+				return nil, dnsReconcileUnchanged, cloudflare.ErrAccessPending
+			}
+			seen[app.AppID] = struct{}{}
+			want.AccessAppIDs = append(want.AccessAppIDs, app.AppID)
+		}
+	}
+	if owned != nil {
 		record, err := cfClient.DNSRecords().Update(ctx, owned.ID, want)
 		return record, dnsReconcileUpdated, err
 	}

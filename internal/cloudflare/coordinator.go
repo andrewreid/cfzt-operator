@@ -178,6 +178,8 @@ func coordinatorError(code string) error {
 		return ErrNotFound
 	case "UnsupportedAccessRule":
 		return ErrUnsupportedAccessRule
+	case "AccessPending":
+		return ErrAccessPending
 	case "Conflict":
 		return ErrConflict
 	case "Forbidden":
@@ -331,17 +333,30 @@ func (d coordinatorDNSRecords) List(ctx context.Context, zoneID, name, recordTyp
 }
 
 func (d coordinatorDNSRecords) Create(ctx context.Context, in DNSRecordInput) (*DNSRecord, error) {
-	if in.Type != dnsTypeCNAME || !in.Proxied {
-		return nil, ErrInvalid
-	}
-	return coordinatorValue[DNSRecord](ctx, d.client, coordinatorRequest{Op: "DNSRecords.Create", Input: in})
+	return d.write(ctx, "DNSRecords.Create", "", in)
 }
 
 func (d coordinatorDNSRecords) Update(ctx context.Context, id string, in DNSRecordInput) (*DNSRecord, error) {
+	return d.write(ctx, "DNSRecords.Update", id, in)
+}
+
+func (d coordinatorDNSRecords) write(ctx context.Context, op, id string, in DNSRecordInput) (*DNSRecord, error) {
 	if in.Type != dnsTypeCNAME || !in.Proxied {
 		return nil, ErrInvalid
 	}
-	return coordinatorValue[DNSRecord](ctx, d.client, coordinatorRequest{Op: "DNSRecords.Update", ID: id, Input: in})
+	protected := len(in.AccessAppIDs) > 0
+	if protected {
+		op += "Protected"
+	}
+	record, err := coordinatorValue[DNSRecord](ctx, d.client, coordinatorRequest{Op: op, ID: id, Input: in})
+	if err != nil {
+		return nil, err
+	}
+	if protected && (record.ID == "" || (id != "" && record.ID != id) || record.ZoneID != in.ZoneID || record.Name != in.Name ||
+		record.Type != in.Type || record.Content != in.Content || !record.Proxied || record.Comment != in.Comment) {
+		return nil, fmt.Errorf("cloudflare: unexpected coordinator %s record: %w", op, ErrUnavailable)
+	}
+	return record, nil
 }
 
 func (d coordinatorDNSRecords) Delete(ctx context.Context, zoneID, id string) error {

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -38,6 +40,7 @@ import (
 
 const (
 	conditionReady          = "Ready"
+	reasonAccessPending     = "AccessPending"
 	reasonHostnameConflict  = "HostnameConflict"
 	reasonForeignResource   = "ForeignResource"
 	reasonForeignRoute      = "ForeignRoute"
@@ -61,6 +64,8 @@ const (
 	// Access app is undocumented, so the case is opt-in and asserts only the
 	// operator's fail-closed HostnameConflict guard, never Cloudflare match order.
 	envWildcardAccessOverlap = "CF_SMOKE_WILDCARD_ACCESS_OVERLAP"
+
+	accessPendingDNSContent = "00000000-0000-0000-0000-000000000000.cfargotunnel.com"
 
 	operatorReadyTimeout = 2 * time.Minute
 	echoReadyTimeout     = 2 * time.Minute
@@ -577,6 +582,42 @@ func (h *smokeHarness) waitExposureReady(name string, timeout time.Duration) cfz
 	return exposure
 }
 
+func (h *smokeHarness) waitAccessPublicationPending(timeout time.Duration) string {
+	h.t.Helper()
+	var recordID string
+	h.waitFor("CloudflareExposure Access publication pending", timeout, func() (bool, error) {
+		var exposure cfztv1alpha1.CloudflareExposure
+		key := types.NamespacedName{Namespace: h.cfg.smokeNamespace, Name: accessExposure}
+		if err := h.k8s.Get(h.ctx, key, &exposure); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		ready := meta.FindStatusCondition(exposure.Status.Conditions, conditionReady)
+		if ready == nil || ready.ObservedGeneration != exposure.Generation {
+			return false, nil
+		}
+		if ready.Status == metav1.ConditionTrue {
+			return false, errors.New("exposure became Ready before AccessPending was observed")
+		}
+		if ready.Status != metav1.ConditionFalse || ready.Reason != reasonAccessPending {
+			return false, nil
+		}
+		if exposure.Status.Cloudflare.DnsRecordId != "" {
+			return false, errors.New("exposure recorded a DNS publication while AccessPending")
+		}
+		records, err := h.cf.DNSRecords().List(h.ctx, h.cfg.zoneID, h.cfg.accessHostname, "CNAME")
+		if err != nil || len(records) == 0 {
+			return false, err
+		}
+		if len(records) != 1 || records[0].Content != accessPendingDNSContent || !records[0].Proxied || records[0].ID == "" {
+			return false, fmt.Errorf("expected one proxied CNAME to the disconnected tunnel, got %v", records)
+		}
+		recordID = records[0].ID
+		return true, nil
+	})
+	h.t.Log("Access publication pending with proxied CNAME pointing to the disconnected tunnel")
+	return recordID
+}
+
 func (h *smokeHarness) waitTunnelRouteReady(timeout time.Duration) cfztv1alpha1.CloudflareTunnelRoute {
 	var route cfztv1alpha1.CloudflareTunnelRoute
 	h.waitFor("CloudflareTunnelRoute ready", timeout, func() (bool, error) {
@@ -661,7 +702,7 @@ func (h *smokeHarness) waitPublicRoute() {
 // HTTP 200. hostname may be a concrete subdomain served by a wildcard route, so
 // this also proves a wildcard tunnel ingress rule catches concrete subdomains.
 func (h *smokeHarness) waitHostRoute(hostname string) {
-	httpClient := smokeHTTPClient()
+	httpClient := smokeHTTPClient(true)
 	h.t.Logf("waiting for public route https://%s/hostname", hostname)
 	h.waitFor("public hostname HTTP 200", hostnameHTTPTimeout, func() (bool, error) {
 		req, err := http.NewRequestWithContext(h.ctx, http.MethodGet, "https://"+hostname+"/hostname", nil)
@@ -705,54 +746,111 @@ func (h *smokeHarness) waitTunnelIngressHostname(hostname string, timeout time.D
 	h.t.Logf("tunnel ingress rule present for %s", hostname)
 }
 
-func (h *smokeHarness) assertAccessChallenged(path string) {
-	h.assertHostChallenged(h.cfg.accessHostname, path)
+func (h *smokeHarness) waitAccessReadyAndChallenged(
+	readyTimeout time.Duration, paths ...string,
+) cfztv1alpha1.CloudflareExposure {
+	h.t.Helper()
+	hostname := h.cfg.accessHostname
+	httpClient := smokeHTTPClient(false)
+	httpClient.Timeout = 5 * time.Second
+	defer httpClient.CloseIdleConnections()
+	h.t.Logf("checking unauthenticated Access responses for https://%s paths %v", hostname, paths)
+	lastResponses := make(map[string]string, len(paths))
+	probe := func(ctx context.Context) (bool, error) {
+		allChallenged := true
+		seenAudiences := make(map[string]struct{}, len(paths))
+		for _, path := range paths {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+hostname+path, nil)
+			if err != nil {
+				return false, fmt.Errorf("build Access request for path %s", path)
+			}
+			resp, err := httpClient.Do(req)
+			if err != nil {
+				// A redirect parse error can include the raw Location header.
+				lastResponses[path] = "request failed"
+				allChallenged = false
+				continue
+			}
+			_ = resp.Body.Close()
+			lastResponses[path] = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			audience, err := accessChallengeAudience(hostname, resp.StatusCode, resp.Header.Get("Location"))
+			if err != nil {
+				return false, fmt.Errorf("request to Access path %s: %w", path, err)
+			}
+			if audience == "" {
+				allChallenged = false
+				continue
+			}
+			if _, duplicate := seenAudiences[audience]; duplicate {
+				lastResponses[path] = "HTTP 302 (same Access application as another path)"
+				allChallenged = false
+			}
+			seenAudiences[audience] = struct{}{}
+		}
+		return allChallenged, nil
+	}
+
+	var exposure cfztv1alpha1.CloudflareExposure
+	key := types.NamespacedName{Namespace: h.cfg.smokeNamespace, Name: accessExposure}
+	started := time.Now()
+	deadline := started.Add(readyTimeout)
+	readySeen := false
+	// The staged CNAME already exists in the management API. Give it time to
+	// reach public DNS before our first lookup can cache a negative response.
+	firstProbeAt := started.Add(10 * time.Second)
+	check := func(ctx context.Context) (bool, error) {
+		readCtx, cancelRead := context.WithDeadline(ctx, deadline)
+		err := h.k8s.Get(readCtx, key, &exposure)
+		cancelRead()
+		if err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		condition := meta.FindStatusCondition(exposure.Status.Conditions, conditionReady)
+		ready := condition != nil && condition.Status == metav1.ConditionTrue &&
+			condition.ObservedGeneration == exposure.Generation
+		if ready && !readySeen {
+			readySeen = true
+			deadline = time.Now().Add(accessHTTPTimeout)
+		}
+		if !ready && time.Now().Before(firstProbeAt) {
+			return false, nil
+		}
+		probeCtx, cancelProbe := context.WithDeadline(ctx, deadline)
+		defer cancelProbe()
+		challenged, err := probe(probeCtx)
+		return ready && challenged, err
+	}
+	if err := wait.PollUntilContextTimeout(h.ctx, 5*time.Second, readyTimeout+accessHTTPTimeout, true, check); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			h.dumpDiagnostics("Access hostname challenges")
+		}
+		h.t.Fatalf("Access hostname check failed: %v; Ready observed=%t; last responses: %v", err, readySeen, lastResponses)
+	}
+	h.t.Logf("Cloudflare Access login challenges received for %v", paths)
+	return exposure
 }
 
-// assertHostChallenged polls a concrete host+path and requires Cloudflare Access
-// to challenge the request (redirect/401/403), never serving HTTP 200. It is the
-// host-parameterized core of assertAccessChallenged so a wildcard Access app can
-// be probed via a concrete subdomain it covers.
-func (h *smokeHarness) assertHostChallenged(hostname, path string) {
-	httpClient := smokeHTTPClient()
-	h.t.Logf("checking unauthenticated Access response for https://%s%s", hostname, path)
-	var lastStatus int
-	var lastLocation string
-	var lastBody string
-	var lastErr error
-	err := wait.PollUntilContextTimeout(h.ctx, 5*time.Second, accessHTTPTimeout, true, func(context.Context) (bool, error) {
-		req, err := http.NewRequestWithContext(h.ctx, http.MethodGet, "https://"+hostname+path, nil)
-		if err != nil {
-			return false, err
-		}
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			lastErr = err
-			return false, nil
-		}
-		defer resp.Body.Close()
-		lastStatus = resp.StatusCode
-		lastLocation = resp.Header.Get("Location")
-		lastErr = nil
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		if readErr != nil {
-			lastErr = readErr
-		}
-		lastBody = strings.TrimSpace(string(body))
-		switch resp.StatusCode {
-		case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect, http.StatusUnauthorized, http.StatusForbidden:
-			return true, nil
-		case http.StatusOK:
-			return false, fmt.Errorf("Access hostname returned HTTP 200; policy may be bypassing unauthenticated users")
-		default:
-			return false, nil
-		}
-	})
-	if err != nil {
-		h.dumpDiagnostics("Access hostname challenge")
-		h.t.Fatalf("timed out waiting for Access hostname challenge: %v; last status=%d location=%q transport/read error=%v body=%q", err, lastStatus, lastLocation, lastErr, lastBody)
+func accessChallengeAudience(hostname string, status int, rawLocation string) (string, error) {
+	if status >= 200 && status < 300 {
+		return "", fmt.Errorf("unauthenticated request returned HTTP %d", status)
 	}
-	h.t.Logf("Access path returned expected unauthenticated status %d location=%q", lastStatus, lastLocation)
+	if status != http.StatusFound {
+		return "", nil
+	}
+	location, err := url.Parse(rawLocation)
+	if err != nil || location.Scheme != "https" || location.User != nil || location.Fragment != "" {
+		return "", nil
+	}
+	team, found := strings.CutSuffix(strings.ToLower(location.Host), ".cloudflareaccess.com")
+	if !found || len(validation.IsDNS1123Label(team)) != 0 || location.EscapedPath() != "/cdn-cgi/access/login/"+hostname {
+		return "", nil
+	}
+	// The Access login redirect identifies the selected application's audience in kid.
+	kids := location.Query()["kid"]
+	if len(kids) != 1 {
+		return "", nil
+	}
+	return kids[0], nil
 }
 
 func (h *smokeHarness) assertOneAccessPolicy(policyID string) {
@@ -1295,7 +1393,7 @@ func mustListDNS(t *testing.T, ctx context.Context, cfClient cloudflare.Client, 
 	return records
 }
 
-func smokeHTTPClient() *http.Client {
+func smokeHTTPClient(skipTLSVerification bool) *http.Client {
 	resolver := &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -1310,7 +1408,7 @@ func smokeHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout: 20 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: skipTLSVerification},
 			DialContext:     dialer.DialContext,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {

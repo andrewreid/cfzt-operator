@@ -126,6 +126,84 @@ var _ = Describe("CloudflareExposure Controller", func() {
 		}
 	})
 
+	It("TestExposureWaitsForAccessToPublishManagedDNS", func() {
+		const zoneID = "zone-example"
+		tunnel := readyTunnel(ctx, tunnelReconciler, "access-pending", "access-pending")
+		exposure := createExposure(ctx, "access-pending", tunnel.Name, "access-pending.example.com", true)
+		pathApp := defaultAccessApplications(exposure.Spec.Hostname + "/health")[0]
+		pathApp.Name = "health"
+		exposure.Spec.Access.Applications = append(exposure.Spec.Access.Applications, pathApp)
+		Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
+		gate := &pendingAccessDNSRecords{DNSRecords: fakeCF.DNSRecords(), pending: true}
+		newClient := exposureReconciler.NewCloudflareClient
+		exposureReconciler.NewCloudflareClient = func(ctx context.Context, ref CredentialsRef) (cloudflare.Client, error) {
+			cfClient, err := newClient(ctx, ref)
+			return pendingAccessDNSClient{Client: cfClient, dns: gate}, err
+		}
+
+		request := reconcile.Request{Namespace: exposure.Namespace, Name: exposure.Name}
+		expectPending := func() *cfztv1alpha1.CloudflareExposure {
+			result, err := exposureReconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(5 * time.Second))
+			current := fetchExposure(ctx, exposure.Name)
+			ready := meta.FindStatusCondition(current.Status.Conditions, ConditionReady)
+			Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+			Expect(ready.Reason).To(Equal(ReasonAccessPending))
+			Expect(current.Status.Cloudflare.DnsRecordId).To(BeEmpty())
+			apps := current.Status.Cloudflare.AccessApplications
+			Expect(apps).To(HaveLen(2))
+			Expect(apps[0].AppID).NotTo(BeEmpty())
+			Expect(apps[1].AppID).NotTo(BeEmpty())
+			Expect(gate.inputs[len(gate.inputs)-1].AccessAppIDs).To(ConsistOf(apps[0].AppID, apps[1].AppID))
+			return current
+		}
+		current := expectPending()
+		staged, err := gate.List(ctx, zoneID, exposure.Spec.Hostname, testCNAMERecordType)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(staged).To(HaveLen(1))
+		Expect(staged[0].Content).To(Equal(testStagedAccessTarget))
+		Expect(expectPending().Status.Cloudflare.AccessApplications).To(Equal(current.Status.Cloudflare.AccessApplications))
+		Expect(fakeCF.DNSWriteCalls()).To(Equal(1))
+
+		gate.pending = false
+		reconcileTunnel(ctx, tunnelReconciler, tunnel.Name)
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		current = fetchExposure(ctx, exposure.Name)
+		Expect(meta.FindStatusCondition(current.Status.Conditions, ConditionReady).Status).To(Equal(metav1.ConditionTrue))
+		Expect(current.Status.Cloudflare.DnsRecordId).To(Equal(staged[0].ID))
+		published, err := gate.List(ctx, zoneID, exposure.Spec.Hostname, testCNAMERecordType)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(published).To(HaveLen(1))
+		Expect(published[0].Content).To(Equal(tunnel.Status.TunnelId + ".cfargotunnel.com"))
+		Expect(gate.inputs).To(HaveLen(3))
+		Expect(gate.inputs[2].AccessAppIDs).To(Equal(gate.inputs[0].AccessAppIDs))
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		Expect(gate.inputs).To(HaveLen(3))
+
+		// A later DNS replacement can return pending with a previously recorded ID.
+		_, err = fakeCF.DNSRecords().Update(ctx, published[0].ID, cloudflare.DNSRecordInput{
+			ZoneID: zoneID, Name: exposure.Spec.Hostname, Type: testCNAMERecordType,
+			Content: testStagedAccessTarget, Proxied: true, Comment: published[0].Comment,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		current.Spec.HealthCheck = &cfztv1alpha1.HealthCheckSpec{}
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		gate.pending = true
+		current = expectPending()
+		for _, condition := range []string{ConditionPublicationReady, ConditionDNSReady, ConditionServing} {
+			status := meta.FindStatusCondition(current.Status.Conditions, condition)
+			Expect(status.Status).To(Equal(metav1.ConditionFalse))
+			Expect(status.Reason).To(Equal(ReasonAccessPending))
+		}
+
+		Expect(k8sClient.Delete(ctx, current)).To(Succeed())
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(exposure), current)).To(Satisfy(apierrors.IsNotFound))
+		Expect(gate.List(ctx, zoneID, exposure.Spec.Hostname, testCNAMERecordType)).To(BeEmpty())
+		Expect(fakeCF.AccessApplications().List(ctx, exposure.Spec.Hostname)).To(BeEmpty())
+	})
+
 	It("TestExposureReadyStatusIsStableOnAccessNoop", func() {
 		tunnel := readyTunnel(ctx, tunnelReconciler, "stable-status", "stable-status")
 		exposure := createExposure(ctx, "stable-status", tunnel.Name, "stable-status.example.com", true)
@@ -1460,6 +1538,41 @@ type dnsCreateErrorRecords struct {
 
 func (r dnsCreateErrorRecords) Create(context.Context, cloudflare.DNSRecordInput) (*cloudflare.DNSRecord, error) {
 	return nil, r.err
+}
+
+const testStagedAccessTarget = "00000000-0000-0000-0000-000000000000.cfargotunnel.com"
+
+type pendingAccessDNSClient struct {
+	cloudflare.Client
+	dns cloudflare.DNSRecords
+}
+
+func (c pendingAccessDNSClient) DNSRecords() cloudflare.DNSRecords { return c.dns }
+
+type pendingAccessDNSRecords struct {
+	cloudflare.DNSRecords
+	pending bool
+	inputs  []cloudflare.DNSRecordInput
+}
+
+func (r *pendingAccessDNSRecords) Create(ctx context.Context, in cloudflare.DNSRecordInput) (*cloudflare.DNSRecord, error) {
+	r.inputs = append(r.inputs, in)
+	if !r.pending || len(in.AccessAppIDs) == 0 {
+		return r.DNSRecords.Create(ctx, in)
+	}
+	in.Content = testStagedAccessTarget
+	if _, err := r.DNSRecords.Create(ctx, in); err != nil {
+		return nil, err
+	}
+	return nil, cloudflare.ErrAccessPending
+}
+
+func (r *pendingAccessDNSRecords) Update(ctx context.Context, id string, in cloudflare.DNSRecordInput) (*cloudflare.DNSRecord, error) {
+	r.inputs = append(r.inputs, in)
+	if r.pending && len(in.AccessAppIDs) != 0 {
+		return nil, cloudflare.ErrAccessPending
+	}
+	return r.DNSRecords.Update(ctx, id, in)
 }
 
 func markTunnelDaemonSetReady(ctx context.Context, tunnelName string) {
