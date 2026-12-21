@@ -581,7 +581,7 @@ Security checks require Trivy 0.75.0 on `PATH` (or `TRIVY=/path/to/trivy`). `mak
 
 For remote image indexes, set `SECURITY_IMAGE_PLATFORM=linux/amd64` or `linux/arm64` when running `make security-image`; native CI gates select their matrix platform explicitly.
 
-`make security-connector` reports advisories in the default upstream `cloudflared` image's Linux AMD64 variant separately. The `2026.10.0` release improves the unsupported `2025.1.0` default but predates the 8 October 2026 Go security fixes. Weekly workflow summaries and artifacts retain these upstream findings for review without blocking operator release gates. Update the connector pin after testing a patched upstream release. An operator upgrade rolls connectors using the default image; an explicit `spec.cloudflared.image` override remains in effect.
+`make security-connector` reports advisories for the Linux AMD64 variant of the pinned `cloudflare/cloudflared:2026.12.2` image. Weekly workflow summaries and artifacts record upstream findings for review without blocking operator release gates. When the default image changes, upgrading the operator rolls DaemonSets that use it. An explicit `spec.cloudflared.image` override remains in effect.
 
 ## License
 
