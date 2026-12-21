@@ -328,17 +328,45 @@ func TestFakeConfigurationsPutOverwrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create tunnel returned error: %v", err)
 	}
-	if err := fake.Configurations().Update(ctx, tunnel.ID, cloudflare.TunnelConfiguration{Ingress: []cloudflare.IngressRule{{Hostname: "a.example.com", Service: "http://a:80"}}}); err != nil {
+	if err := fake.Configurations().Update(ctx, tunnel.ID, cloudflare.TunnelConfiguration{Ingress: []cloudflare.IngressRule{
+		{Hostname: "a.example.com", Service: "http://a:80"}, {Service: testCatchAllService},
+	}}); err != nil {
 		t.Fatalf("Update returned error: %v", err)
 	}
-	if err := fake.Configurations().Update(ctx, tunnel.ID, cloudflare.TunnelConfiguration{Ingress: []cloudflare.IngressRule{{Service: "http_status:404"}}}); err != nil {
+	if err := fake.Configurations().Update(ctx, tunnel.ID, cloudflare.TunnelConfiguration{Ingress: []cloudflare.IngressRule{{Service: testCatchAllService}}}); err != nil {
 		t.Fatalf("Update returned error: %v", err)
 	}
 	config, err := fake.Configuration(tunnel.ID)
 	if err != nil {
 		t.Fatalf("Get returned error: %v", err)
 	}
-	if len(config.Ingress) != 1 || config.Ingress[0].Service != "http_status:404" {
+	if len(config.Ingress) != 1 || config.Ingress[0].Service != testCatchAllService {
 		t.Fatalf("config = %#v", config)
+	}
+}
+
+func TestFakeConfigurationsCopiesOriginRequest(t *testing.T) {
+	ctx := t.Context()
+	fake := cloudflare.NewFake()
+	tunnel, err := fake.Tunnels().Create(ctx, cloudflare.CreateTunnelInput{Name: testTunnelName, ConfigSrc: testConfigSrcCloudflare})
+	if err != nil {
+		t.Fatalf("Create tunnel: %v", err)
+	}
+	options := &cloudflare.OriginRequest{OriginServerName: "fake-origin.internal", TLSTimeout: 3}
+	config := cloudflare.TunnelConfiguration{Ingress: []cloudflare.IngressRule{
+		{Hostname: "a.example.com", Service: "https://a:443", OriginRequest: options}, {Service: testCatchAllService},
+	}}
+	if err := fake.Configurations().Update(ctx, tunnel.ID, config); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	options.TLSTimeout = 9
+	observed, err := fake.Configuration(tunnel.ID)
+	if err != nil || observed.Ingress[0].OriginRequest.TLSTimeout != 3 {
+		t.Fatalf("Configuration after input mutation = %#v, %v", observed, err)
+	}
+	observed.Ingress[0].OriginRequest.TLSTimeout = 8
+	observed, err = fake.Configuration(tunnel.ID)
+	if err != nil || observed.Ingress[0].OriginRequest.TLSTimeout != 3 {
+		t.Fatalf("Configuration after output mutation = %#v, %v", observed, err)
 	}
 }

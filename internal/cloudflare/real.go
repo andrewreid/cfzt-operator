@@ -444,6 +444,9 @@ func routeFromSDK(route *zero_trust.Route) *TunnelRoute {
 }
 
 func (c *realConfigurations) Update(ctx context.Context, tunnelID string, config TunnelConfiguration) error {
+	if err := config.validate(); err != nil {
+		return err
+	}
 	return c.client.withRetry(ctx, func() error {
 		ingress := make([]zero_trust.TunnelCloudflaredConfigurationUpdateParamsConfigIngress, 0, len(config.Ingress))
 		for _, rule := range config.Ingress {
@@ -451,7 +454,10 @@ func (c *realConfigurations) Update(ctx context.Context, tunnelID string, config
 				Service: cf.F(rule.Service),
 			}
 			if rule.Hostname != "" {
-				param.Hostname = cf.F(rule.Hostname)
+				param.Hostname = cf.F(canonicalIngressHostname(rule.Hostname))
+			}
+			if rule.OriginRequest != nil {
+				param.OriginRequest = cf.F(originRequestParams(*rule.OriginRequest))
 			}
 			ingress = append(ingress, param)
 		}
@@ -468,6 +474,32 @@ func (c *realConfigurations) Update(ctx context.Context, tunnelID string, config
 		}
 		return nil
 	})
+}
+
+func originRequestParams(options OriginRequest) zero_trust.TunnelCloudflaredConfigurationUpdateParamsConfigIngressOriginRequest {
+	var params zero_trust.TunnelCloudflaredConfigurationUpdateParamsConfigIngressOriginRequest
+	if options.OriginServerName != "" {
+		params.OriginServerName = cf.F(options.OriginServerName)
+	}
+	if options.NoTLSVerify {
+		params.NoTLSVerify = cf.F(true)
+	}
+	if options.CAPool != "" {
+		params.CAPool = cf.F(options.CAPool)
+	}
+	if options.HTTPHostHeader != "" {
+		params.HTTPHostHeader = cf.F(options.HTTPHostHeader)
+	}
+	if options.HTTP2Origin {
+		params.HTTP2Origin = cf.F(true)
+	}
+	if options.ConnectTimeout != 0 {
+		params.ConnectTimeout = cf.F(options.ConnectTimeout)
+	}
+	if options.TLSTimeout != 0 {
+		params.TLSTimeout = cf.F(options.TLSTimeout)
+	}
+	return params
 }
 
 type realAccessApplications struct {

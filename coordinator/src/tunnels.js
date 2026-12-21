@@ -1,6 +1,7 @@
 import { api, list } from "./api.js";
+import { configurationIngress } from "./configurations.js";
 import { Fault } from "./fault.js";
-import { authorizesHostname, canonicalHostname, isID, isObject } from "./validation.js";
+import { isID, isObject } from "./validation.js";
 
 const stagingName = /^cfzt-pending-[0-9a-f-]{36}$/;
 const account = (env) => `/accounts/${env.ACCOUNT_ID}`;
@@ -223,23 +224,7 @@ async function createTunnel(storage, env, input, site, uid) {
 }
 
 async function updateConfiguration(storage, env, req, site) {
-  const rules = req.Input?.Ingress;
-  if (!Array.isArray(rules) || !rules.length) throw new Fault("Invalid");
-  const hostnames = new Set();
-  const ingress = rules.map((rule, index) => {
-    if (!isObject(rule) || typeof rule.Service !== "string" || !rule.Service) throw new Fault("Invalid");
-    if (index === rules.length - 1) {
-      if ((rule.Hostname !== undefined && rule.Hostname !== "") || rule.Service !== "http_status:404") {
-        throw new Fault("Invalid");
-      }
-      return {service: rule.Service};
-    }
-    const hostname = canonicalHostname(rule.Hostname);
-    if (!authorizesHostname(site, hostname)) throw new Fault("Forbidden");
-    if (hostnames.has(hostname)) throw new Fault("Invalid");
-    hostnames.add(hostname);
-    return {hostname, service: rule.Service};
-  });
+  const ingress = configurationIngress(req.Input, site, req.Op === "Configurations.UpdateV2");
   const tunnel = await requireTunnel(storage, env, req.ID, site, req.Scope.UID);
   await api(env, `${tunnelPath(env)}/${tunnel.ID}/configurations`, "PUT", {config: {ingress}});
   return null;
@@ -514,7 +499,8 @@ export async function tunnels(storage, env, req, site) {
       if (typeof token !== "string" || !token) throw new Fault("Unavailable");
       return token;
     }
-    case "Configurations.Update": return updateConfiguration(storage, env, req, site);
+    case "Configurations.Update":
+    case "Configurations.UpdateV2": return updateConfiguration(storage, env, req, site);
     case "TunnelRoutes.List": return listRoutes(storage, env, req, site, uid);
     case "TunnelRoutes.Get": return getRoute(storage, env, checkID(req.ID), site, uid);
     case "TunnelRoutes.Create": return writeRoute(storage, env, req, site, uid);

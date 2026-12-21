@@ -16,7 +16,7 @@ export function isObject(value) {
 }
 
 export function canonicalHostname(value) {
-  if (typeof value !== "string" || value.length > 254 || !/^[-*.a-zA-Z0-9]+$/.test(value)) {
+  if (typeof value !== "string" || value.length > 254 || /[^-*.a-zA-Z0-9]/.test(value)) {
     throw new Fault("Invalid");
   }
   const hostname = value.toLowerCase().replace(/\.$/, "");

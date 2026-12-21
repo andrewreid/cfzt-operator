@@ -117,12 +117,15 @@ test("tunnel ingress writes match site and UID and use the complete authorized d
     assert.equal(options.method, "PUT");
     assert.deepEqual(JSON.parse(options.body), {config: {ingress: [
       {hostname: "app.example.com", service: "http://service:80"},
+      {hostname: "withdrawn.example.com", service: "http_status:503"},
       {service: "http_status:404"},
     ]}});
     return ok({});
   });
   const ingress = (hostname, fallback = "http_status:404") => ({ID: "owned-id", Input: {Ingress: [
-    {Hostname: hostname, Service: "http://service:80"}, {Hostname: "", Service: fallback},
+    {Hostname: hostname, Service: "http://service:80"},
+    {Hostname: "withdrawn.example.com", Service: "http_status:503"},
+    {Hostname: "", Service: fallback},
   ]}});
   await assert.rejects(run(db, env, "Configurations.Update", ingress("app.foreign.test")), {code: "Forbidden"});
   await assert.rejects(run(db, env, "Configurations.Update", ingress("app.example.com", "http://service:80")), {code: "Invalid"});
@@ -131,6 +134,42 @@ test("tunnel ingress writes match site and UID and use the complete authorized d
   assert.equal(fetch.mock.callCount(), 0);
   assert.equal(await run(db, env, "Configurations.Update", ingress("App.Example.Com")), null);
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("tunnel ingress validates the entire document before reading or mutating upstream state", async (t) => {
+  const env = {ACCOUNT_ID: "config", CF_API_TOKEN: "secret"};
+  const db = storage();
+  const get = t.mock.method(db, "get");
+  const fetch = t.mock.method(globalThis, "fetch");
+  const valid = {Hostname: "app.example.com", Service: "https://service:8443"};
+  const catchAll = {Service: "http_status:404"};
+  const update = (rules, op = "Configurations.UpdateV2") => run(db, env, op, {ID: "owned-id", Input: {Ingress: rules}});
+
+  for (const service of ["tcp://service:123", "http://service:0", "http://service:65536", "http://service:/",
+    "http://user@service", "http://[fe80::1%eth0]", "http://2001:db8::1", "https://service/",
+    "https://service/path", "https://service?query", "https://service#fragment", "http://service\n", "http://127.1"]) {
+    await assert.rejects(update([{...valid, Service: service}, catchAll]), {code: "Invalid"}, service);
+  }
+  for (const originOptions of [null, [], {Unrecognized: true}, {caPool: "/tmp/ca.pem"}, {CAPool: "/tmp/ca.pem"},
+    {CAPool: `/etc/cfzt/ca/${"a".repeat(64)}.pem\n`}, {CAPool: `/etc/cfzt/ca/${"A".repeat(64)}.pem`},
+    {CAPool: `/etc/cfzt/ca/${"a".repeat(64)}.pem`, NoTLSVerify: true}, {NoTLSVerify: "true"},
+    {OriginServerName: "*.internal.example"}, {OriginServerName: "192.0.2.1"}, {OriginServerName: "origin.test:443"},
+    {HTTPHostHeader: "host\r\nX-Injected: yes"}, {HTTPHostHeader: "host%0A"}, {HTTPHostHeader: "host:0"},
+    {ConnectTimeout: 0}, {ConnectTimeout: 1.5}, {ConnectTimeout: 3601}, {TLSTimeout: "10"}]) {
+    await assert.rejects(update([{...valid, OriginRequest: originOptions}, catchAll]), {code: "Invalid"}, JSON.stringify(originOptions));
+  }
+  for (const options of [{OriginServerName: "origin.test"}, {NoTLSVerify: true}, {HTTP2Origin: false}, {TLSTimeout: 5}]) {
+    await assert.rejects(update([{...valid, Service: "http://service:80", OriginRequest: options}, catchAll]), {code: "Invalid"});
+  }
+  await assert.rejects(update([{...valid, Hostname: "B.App.Example.Com."}, {...valid, Hostname: "b.app.example.com"}, catchAll]), {code: "Invalid"});
+  await assert.rejects(update([{...valid, Hostname: "app.example.com\n"}, catchAll]), {code: "Invalid"});
+  await assert.rejects(update([{...valid, Hostname: "app.notexample.com"}, catchAll]), {code: "Forbidden"});
+  await assert.rejects(update([valid, {...catchAll, OriginRequest: {}}]), {code: "Invalid"});
+  await assert.rejects(update([catchAll, valid]), {code: "Invalid"});
+  await assert.rejects(update([{...valid, Service: "http_status:503", OriginRequest: {}}, catchAll]), {code: "Invalid"});
+  await assert.rejects(update([{...valid, OriginRequest: {HTTP2Origin: true}}, catchAll], "Configurations.Update"), {code: "Invalid"});
+  assert.equal(get.mock.callCount(), 0);
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
 test("private routes are fenced by tunnel site, route UID and live ownership markers", async (t) => {

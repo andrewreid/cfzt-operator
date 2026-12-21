@@ -240,6 +240,9 @@ type fakeConfigurations struct {
 }
 
 func (c *fakeConfigurations) Update(_ context.Context, tunnelID string, config TunnelConfiguration) error {
+	if err := config.validate(); err != nil {
+		return err
+	}
 	c.fc.mu.Lock()
 	defer c.fc.mu.Unlock()
 	if _, ok := c.fc.tunnels[tunnelID]; !ok {
@@ -534,6 +537,12 @@ func (z *fakeZones) Resolve(ctx context.Context, hostname string) (*Zone, error)
 
 func copyConfiguration(config TunnelConfiguration) *TunnelConfiguration {
 	out := TunnelConfiguration{Ingress: append([]IngressRule(nil), config.Ingress...)}
+	for index, rule := range out.Ingress {
+		if rule.OriginRequest != nil {
+			options := *rule.OriginRequest
+			out.Ingress[index].OriginRequest = &options
+		}
+	}
 	return &out
 }
 

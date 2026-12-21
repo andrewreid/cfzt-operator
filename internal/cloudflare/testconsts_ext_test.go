@@ -18,4 +18,5 @@ const (
 	testTunnelID            = "tunnel-1"
 	testVnetID              = "vnet-1"
 	testZoneID              = "zone-1"
+	testCatchAllService     = "http_status:404"
 )

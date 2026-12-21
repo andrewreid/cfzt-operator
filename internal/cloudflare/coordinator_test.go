@@ -46,6 +46,45 @@ const (
 	testWireTunnelID   = "tunnel-id"
 )
 
+func TestCoordinatorOriginRequestRequiresVersionedOperation(t *testing.T) {
+	var calls atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var request struct {
+			Op    string
+			Input TunnelConfiguration
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if request.Op != updateConfigurationV2Op || request.Input.Ingress[0].OriginRequest == nil {
+			t.Errorf("request lost configured origin options: %#v", request)
+		}
+		// A Worker that predates the versioned operation rejects unknown operations.
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"Code":"Invalid"}`)
+	}))
+	t.Cleanup(server.Close)
+	client := coordinatorForTest(t, server, "account", testSiteHome, wireTestCredential)
+	ctx := WithScope(t.Context(), Scope{Kind: scopeKindTunnel, UID: testTunnelUID})
+	config := TunnelConfiguration{Ingress: []IngressRule{
+		{Hostname: testFailoverHostname, Service: "https://origin:443", OriginRequest: &OriginRequest{OriginServerName: testOriginServerName}},
+		{Service: catchAllService},
+	}}
+	if err := client.Configurations().Update(ctx, testWireTunnelID, config); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("versioned update against older Worker = %v, want ErrInvalid", err)
+	}
+	config.Ingress[0].Service = "http://origin:80"
+	if err := client.Configurations().Update(ctx, testWireTunnelID, config); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("TLS options for an HTTP origin = %v, want ErrInvalid", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("requests = %d, want 1 versioned request", got)
+	}
+}
+
 func TestCoordinatorWireFormat(t *testing.T) {
 	scope := Scope{Kind: scopeKindExposure, UID: "exposure-uid", Hostname: testFailoverHostname, Group: testFailoverGroup, TunnelID: testWireTunnelID, Generation: 7}
 	ctx := WithScope(t.Context(), scope)

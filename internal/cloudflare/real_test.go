@@ -6,12 +6,36 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
 	cf "github.com/cloudflare/cloudflare-go/v4"
 	"github.com/cloudflare/cloudflare-go/v4/zero_trust"
 )
+
+func TestOriginRequestParamsUsesCloudflareFieldNamesAndSeconds(t *testing.T) {
+	caPool := "/etc/cfzt/ca/" + strings.Repeat("a", 64) + ".pem"
+	params := originRequestParams(OriginRequest{
+		OriginServerName: testOriginServerName, CAPool: caPool, HTTPHostHeader: "backend.internal:443",
+		HTTP2Origin: true, ConnectTimeout: 7, TLSTimeout: 3,
+	})
+	encoded, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(encoded, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"originServerName": testOriginServerName, "caPool": caPool, "httpHostHeader": "backend.internal:443",
+		"http2Origin": true, "connectTimeout": float64(7), "tlsTimeout": float64(3),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("originRequest = %#v, want %#v", got, want)
+	}
+}
 
 func TestLimiterForTokenShared(t *testing.T) {
 	first := limiterForToken("token-a")

@@ -81,7 +81,7 @@ func ValidateSiteID(siteID string) error {
 
 func coordinatorURL(endpoint string) (string, error) {
 	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
+	if err != nil || parsed.Scheme != httpsScheme || parsed.Hostname() == "" || parsed.User != nil ||
 		parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(endpoint, "#") {
 		return "", errors.New("cloudflare: coordinator URL must be an HTTPS origin or an HTTPS /v1/execute endpoint")
 	}
@@ -286,7 +286,17 @@ func (t coordinatorTunnels) Token(ctx context.Context, id string) (string, error
 type coordinatorConfigurations struct{ client *coordinatorClient }
 
 func (c coordinatorConfigurations) Update(ctx context.Context, tunnelID string, config TunnelConfiguration) error {
-	return c.client.execute(ctx, coordinatorRequest{Op: "Configurations.Update", ID: tunnelID, Input: config}, nil)
+	if err := config.validate(); err != nil {
+		return err
+	}
+	op := updateConfigurationOp
+	for _, rule := range config.Ingress {
+		if rule.OriginRequest != nil {
+			op = updateConfigurationV2Op
+			break
+		}
+	}
+	return c.client.execute(ctx, coordinatorRequest{Op: op, ID: tunnelID, Input: config}, nil)
 }
 
 type coordinatorTunnelRoutes struct{ client *coordinatorClient }

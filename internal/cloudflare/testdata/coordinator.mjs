@@ -74,10 +74,15 @@ globalThis.fetch = async (url, options) => {
     if (!action && method === "GET") return ok(tunnels.get(id));
     if (action === "token" && method === "GET") return ok("connector-fixture-token");
     if (action === "configurations" && method === "PUT") {
-      assert.deepEqual(JSON.parse(body), { config: { ingress: [
-        { hostname, service: "http://service:8080" },
-        { service: "http_status:404" },
-      ] } });
+      const document = JSON.parse(body);
+      const ingress = document.config.ingress[0].hostname === "verified.example.com" ? [
+        { hostname: "verified.example.com", service: "https://service:8443", originRequest: {
+          originServerName: "service.internal", caPool: "/etc/cfzt/ca/" + "a".repeat(64) + ".pem",
+          httpHostHeader: "origin.internal:8443", http2Origin: true, connectTimeout: 7, tlsTimeout: 3,
+        } },
+        { hostname: "insecure.example.com", service: "https://[2001:db8::1]:443", originRequest: { noTLSVerify: true } },
+      ] : [{ hostname, service: "http://service:8080" }];
+      assert.deepEqual(document, { config: { ingress: [...ingress, { service: "http_status:404" }] } });
       return ok({});
     }
   }

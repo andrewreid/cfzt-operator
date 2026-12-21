@@ -36,7 +36,7 @@ func TestCoordinatorWorkerFailover(t *testing.T) {
 	hostname := testFailoverHostname
 	if err := home.Configurations().Update(tunnelCtx, tunnel.ID, TunnelConfiguration{Ingress: []IngressRule{
 		{Hostname: hostname, Service: "http://service:8080"},
-		{Service: "http_status:404"},
+		{Service: catchAllService},
 	}}); err != nil {
 		t.Fatalf("Update configuration: %v", err)
 	}
@@ -91,6 +91,23 @@ func TestCoordinatorWorkerFailover(t *testing.T) {
 	forged := coordinatorForTest(t, server, "fixture-account", testSitePeer, workerFixtureToken(testSiteHome))
 	if _, err := forged.Failover().Inspect(peerCtx, FailoverInput{}); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("Inspect with mismatched credential and site = %v, want ErrForbidden", err)
+	}
+}
+
+func TestCoordinatorWorkerOriginRequest(t *testing.T) {
+	server := startCoordinatorWorker(t)
+	home := coordinatorForTest(t, server, "fixture-account", testSiteHome, workerFixtureToken(testSiteHome))
+	ctx := WithScope(t.Context(), Scope{Kind: scopeKindTunnel, UID: "home-tunnel-uid"})
+	config := TunnelConfiguration{Ingress: []IngressRule{
+		{Hostname: "verified.example.com", Service: "https://service:8443", OriginRequest: &OriginRequest{
+			OriginServerName: "service.internal", CAPool: "/etc/cfzt/ca/" + strings.Repeat("a", 64) + ".pem",
+			HTTPHostHeader: "origin.internal:8443", HTTP2Origin: true, ConnectTimeout: 7, TLSTimeout: 3,
+		}},
+		{Hostname: "insecure.example.com", Service: "https://[2001:db8::1]:443", OriginRequest: &OriginRequest{NoTLSVerify: true}},
+		{Service: catchAllService},
+	}}
+	if err := home.Configurations().Update(ctx, "home-tunnel", config); err != nil {
+		t.Fatalf("update configuration with origin requests: %v", err)
 	}
 }
 

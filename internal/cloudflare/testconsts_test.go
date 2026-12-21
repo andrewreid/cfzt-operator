@@ -21,4 +21,5 @@ const (
 	testLocalSite         = "fake-only"
 	testRouteUID          = "route-uid"
 	testNullResult        = "null"
+	testOriginServerName  = "origin.internal"
 )

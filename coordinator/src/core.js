@@ -6,7 +6,7 @@ import { authorizesHostname, canonicalHostname, isGroup, isID, isObject } from "
 export { Fault } from "./fault.js";
 
 const operations = new Map([
-  ["Tunnel", ["Tunnels.Create", "Tunnels.Rename", "Tunnels.List", "Tunnels.Get", "Tunnels.Delete", "Tunnels.Token", "Tunnels.CleanupPending", "Configurations.Update"]],
+  ["Tunnel", ["Tunnels.Create", "Tunnels.Rename", "Tunnels.List", "Tunnels.Get", "Tunnels.Delete", "Tunnels.Token", "Tunnels.CleanupPending", "Configurations.Update", "Configurations.UpdateV2"]],
   ["TunnelRoute", ["TunnelRoutes.List", "TunnelRoutes.Create", "TunnelRoutes.Get", "TunnelRoutes.Edit", "TunnelRoutes.Delete", "TunnelRoutes.CleanupPending"]],
   ["AccessPolicy", ["AccessPolicies.List", "AccessPolicies.GetMetadata", "AccessPolicies.Get", "AccessPolicies.Create", "AccessPolicies.Update", "AccessPolicies.Delete", "AccessPolicies.CleanupPending"]],
   ["Exposure", [
