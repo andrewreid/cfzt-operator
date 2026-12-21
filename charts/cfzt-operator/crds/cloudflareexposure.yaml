@@ -160,11 +160,36 @@ spec:
                     default: Observe
                     description: |-
                       ConfigurationPolicy controls whether promotion requires matching the
-                      cross-site configuration recorded by the coordinator.
+                      cross-site configuration recorded by the coordinator. HealthAware
+                      always requires a match.
                     enum:
                     - Observe
                     - RequireMatch
                     type: string
+                  cooldown:
+                    description: |-
+                      Cooldown is how long a site waits before it can acquire again after
+                      draining. Defaults to 10 minutes when omitted.
+                    maxLength: 64
+                    type: string
+                    x-kubernetes-validations:
+                    - message: cooldown must be a whole number of seconds between
+                        1 and 86400
+                      rule: '[duration(self)].all(d, d >= duration(''1s'') && d <=
+                        duration(''24h'') && (d - duration(''1ns'')).getSeconds()
+                        < d.getSeconds())'
+                  failback:
+                    description: Failback configures HealthAware recovery after a
+                      site loses the lease.
+                    properties:
+                      policy:
+                        default: Manual
+                        description: Policy controls failback. Manual leaves a healthy
+                          incumbent in place.
+                        enum:
+                        - Manual
+                        type: string
+                    type: object
                   group:
                     description: |-
                       Group is the cross-cluster identity for this logical exposure. It is
@@ -173,6 +198,36 @@ spec:
                     minLength: 3
                     pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                     type: string
+                  health:
+                    description: |-
+                      Health configures sustained health windows. For Automatic and Manual,
+                      it enables local health promotion observations.
+                    properties:
+                      healthyFor:
+                        default: 30s
+                        description: HealthyFor is how long the origin must remain
+                          healthy before promotion.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: healthyFor must be a whole number of seconds between
+                            1 and 86400
+                          rule: '[duration(self)].all(d, d >= duration(''1s'') &&
+                            d <= duration(''24h'') && (d - duration(''1ns'')).getSeconds()
+                            < d.getSeconds())'
+                      unhealthyFor:
+                        default: 60s
+                        description: UnhealthyFor is how long the origin must remain
+                          unhealthy before the primary stops renewing.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: unhealthyFor must be a whole number of seconds
+                            between 1 and 86400
+                          rule: '[duration(self)].all(d, d >= duration(''1s'') &&
+                            d <= duration(''24h'') && (d - duration(''1ns'')).getSeconds()
+                            < d.getSeconds())'
+                    type: object
                   leaseSeconds:
                     default: 60
                     description: |-
@@ -182,16 +237,29 @@ spec:
                     maximum: 600
                     minimum: 30
                     type: integer
+                  maintenance:
+                    description: Maintenance excludes this site from HealthAware elections.
+                    type: boolean
+                  priority:
+                    description: |-
+                      Priority prefers sites with higher values in HealthAware elections.
+                      An omitted priority is zero.
+                    format: int32
+                    maximum: 1000
+                    minimum: 0
+                    type: integer
                   promotionPolicy:
                     default: Automatic
                     description: |-
                       PromotionPolicy controls how this site becomes primary. Automatic
                       (the default) acquires a lease when one is absent or expired. Manual
                       requires a fresh cfzt.reid.ee/force-promote annotation token for every
-                      promotion, including the initial election.
+                      promotion, including the initial election. HealthAware uses sustained
+                      health evidence to decide when to acquire or stop renewing a lease.
                     enum:
                     - Automatic
                     - Manual
+                    - HealthAware
                     type: string
                   readinessGates:
                     description: |-
@@ -267,6 +335,12 @@ spec:
                 required:
                 - group
                 type: object
+                x-kubernetes-validations:
+                - message: 'priority, failback, cooldown, and maintenance require
+                    promotionPolicy: HealthAware'
+                  rule: (has(self.promotionPolicy) && self.promotionPolicy == 'HealthAware')
+                    || (!has(self.priority) && !has(self.failback) && !has(self.cooldown)
+                    && !has(self.maintenance))
               healthCheck:
                 description: HealthCheck enables origin health observations from the
                   tunnel's connectors.
@@ -529,6 +603,10 @@ spec:
             - message: failover membership is immutable
               rule: has(self.failover) == has(oldSelf.failover) && (!has(self.failover)
                 || self.failover.group == oldSelf.failover.group)
+            - message: HealthAware and failover.health require spec.healthCheck
+              rule: has(self.healthCheck) || !has(self.failover) || (!has(self.failover.health)
+                && (!has(self.failover.promotionPolicy) || self.failover.promotionPolicy
+                != 'HealthAware'))
           status:
             description: CloudflareExposureStatus defines the observed state of CloudflareExposure.
             properties:
@@ -627,6 +705,15 @@ spec:
                   Failover is this site's last observation of the coordinator lease.
                   Empty when spec.failover is unset.
                 properties:
+                  cooldownUntil:
+                    description: CooldownUntil is the earliest time this site can
+                      acquire after draining.
+                    format: date-time
+                    type: string
+                  healthDecision:
+                    description: HealthDecision is the last observed HealthAware promotion
+                      decision.
+                    type: string
                   lastForcePromoteToken:
                     description: |-
                       LastForcePromoteToken is the most recent cfzt.reid.ee/force-promote
@@ -677,6 +764,11 @@ spec:
                 description: HealthCheck records the last origin health observation,
                   when enabled.
                 properties:
+                  assessmentTime:
+                    description: AssessmentTime records the most recent geographic
+                      health assessment.
+                    format: date-time
+                    type: string
                   consecutiveFailures:
                     format: int32
                     type: integer
@@ -689,6 +781,11 @@ spec:
                   healthyConnectors:
                     format: int32
                     type: integer
+                  healthySince:
+                    description: HealthySince is the start of the current continuous
+                      healthy hold.
+                    format: date-time
+                    type: string
                   lastProbeTime:
                     format: date-time
                     type: string
@@ -704,6 +801,11 @@ spec:
                   routeHash:
                     type: string
                   tlsExpiryTime:
+                    format: date-time
+                    type: string
+                  unhealthySince:
+                    description: UnhealthySince is the start of the current continuous
+                      unhealthy hold.
                     format: date-time
                     type: string
                 type: object

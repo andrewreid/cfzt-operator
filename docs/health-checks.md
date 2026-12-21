@@ -2,7 +2,7 @@
 
 Enable a check on the Exposure whose origin you want to observe. The operator probes that route from each Ready connector at this site, including connectors on a standby. One request goes to the configured Service or origin per connector per round. A Service can continue to pass after a replica fails if it still routes to a healthy backend.
 
-**Health affects Exposure readiness.** A failed health check leaves the published route and the current failover policy in place. Existing Automatic promotion still depends on the coordinator lease and can promote a site with an unhealthy origin. Use Manual for workloads that require a human decision before traffic moves.
+**Health affects Exposure readiness.** [HealthAware](health-aware-failover.md) also uses sustained health to control promotion and renewal. Automatic promotion still depends on the coordinator lease and can promote a site with an unhealthy origin. Use Manual for workloads that require a human decision before traffic moves.
 
 ## Configure
 
@@ -68,6 +68,7 @@ kubectl -n kanidm get cloudflareexposure kanidm -o json |
 | `OriginHealthy` | The application met the consecutive-round threshold |
 | `DNSReady` | The local publisher confirmed its managed DNS record. External DNS and standby ownership remain unconfirmed. |
 | `Serving` | Local evidence supports the assigned route and a healthy origin. Use an independent public request to verify end-to-end service. |
+| `HealthPromotionReady` | Local sustained health recommendation for HealthAware or observation via `spec.failover.health` |
 | `FailoverEligible` | Standby evidence combines local health with [readiness gates and configuration comparison](promotion-evidence.md). Verify application writer fencing separately. |
 | `Ready` and `Progressing` | Overall readiness and outstanding work. Readiness requires publication, a ready tunnel and healthy evidence on the current accepted route. |
 

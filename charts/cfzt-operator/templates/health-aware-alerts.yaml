@@ -1,0 +1,51 @@
+{{- $rule := .Values.metrics.prometheusRule | default dict -}}
+{{- if $rule.enabled -}}
+{{- if not .Values.metrics.enabled -}}
+{{- fail "metrics.prometheusRule.enabled requires metrics.enabled=true" -}}
+{{- end -}}
+{{- $labels := mergeOverwrite (include "cfzt-operator.labels" . | fromYaml) ($rule.labels | default dict) -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ printf "%s-failover-alerts" (include "cfzt-operator.fullname" .) | quote }}
+  namespace: {{ include "cfzt-operator.namespace" . | quote }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  groups:
+    - name: cfzt-operator.failover
+      rules:
+        - alert: CfztHealthAwareDraining
+          expr: cfzt_failover_draining == 1
+          labels:
+            severity: warning
+          annotations:
+            summary: HealthAware primary is draining
+            description: {{ "Exposure {{ $labels.namespace }}/{{ $labels.exposure }} is waiting for its primary lease to expire." | quote }}
+        - alert: CfztHealthAwareLeaseExpired
+          expr: >-
+            (cfzt_failover_lease_expiry_timestamp_seconds <= time())
+            and cfzt_failover_draining
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: HealthAware lease is still expired
+            description: {{ "The last observed lease for Exposure {{ $labels.namespace }}/{{ $labels.exposure }} has been expired for at least two minutes." | quote }}
+        - alert: CfztFailoverConfigurationMismatch
+          expr: cfzt_failover_configuration_match == 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Failover configuration mismatch persists
+            description: {{ "The coordinator reports different effective configuration for Exposure {{ $labels.namespace }}/{{ $labels.exposure }}." | quote }}
+        - alert: CfztFailoverRoleUnknown
+          expr: cfzt_failover_role == 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: Failover role cannot be confirmed
+            description: {{ "The role for Exposure {{ $labels.namespace }}/{{ $labels.name }} at site {{ $labels.site_id }} is unknown. Check coordinator reachability and the Exposure Ready condition." | quote }}
+{{- end }}

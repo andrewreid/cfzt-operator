@@ -225,7 +225,9 @@ Field notes:
 | `spec.access.applications[].policies[].policyRef.uuid` or `name` | Exactly one is required for each policy binding. |
 | `spec.failover.group` | Set at creation to join a failover group. Group membership is immutable (see [Disaster Recovery](#disaster-recovery-dr-failover)). |
 | `spec.failover.leaseSeconds` | Lease TTL; default 60, min 30, max 600. The primary renews at half this interval. |
-| `spec.failover.promotionPolicy` | `Automatic` (default) promotes after lease expiry; `Manual` requires a new `cfzt.reid.ee/force-promote` token for expiry and first election. |
+| `spec.failover.promotionPolicy` | `Automatic` (default) permits promotion after expiry. `Manual` requires a new force token. [`HealthAware`](docs/health-aware-failover.md) requires sustained health, an accepted route and a matching baseline. |
+| `spec.failover.health` | Set `healthyFor` and `unhealthyFor` with a health check. Under Automatic or Manual this enables local observation only. |
+| `spec.failover.priority`, `failback.policy`, `cooldown`, `maintenance` | HealthAware settings for site preference, manual failback, delayed return and maintenance exclusion. |
 | `spec.failover.configurationPolicy` | `Observe` (default) reports differences. `RequireMatch` protects the group against incompatible takeovers. |
 | `spec.failover.readinessGates[]` | Up to eight same-namespace conditions. All must pass for automatic and forced acquisition. |
 
@@ -282,7 +284,7 @@ healthCheck:
 
 Use a lightweight, unauthenticated endpoint that reflects application readiness. A check goes directly to the configured origin using the same TLS name, CA bundle and HTTP settings. It never follows a redirect. The first check on a tunnel adds an authenticated sidecar and rolls the connector DaemonSet. Allow the operator to reach connector pod IPs on TCP 2001.
 
-With checks enabled, `Ready` requires healthy origin evidence as well as successful publication. `PublicationReady` keeps the original reconciliation result visible. A failed check leaves the ingress document, DNS, Access and failover policy in place. See [application health](docs/health-checks.md) for rollout, thresholds, conditions and metrics.
+With checks enabled, `Ready` requires healthy origin evidence as well as successful publication. `PublicationReady` keeps the original reconciliation result visible. Under Automatic and Manual, checks affect readiness independently of routing. With [HealthAware](docs/health-aware-failover.md), sustained failure stops lease renewal and allows an eligible peer to take over after expiry. See [application health](docs/health-checks.md) for rollout, thresholds, conditions and metrics.
 
 #### Wildcard hostnames
 
@@ -432,7 +434,7 @@ spec:
   failover:
     group: jellyfin-dr       # same in both clusters
     leaseSeconds: 60         # optional; default 60
-    promotionPolicy: Automatic # optional; Automatic (default) or Manual
+    promotionPolicy: Automatic # Automatic (default), Manual or HealthAware
 ```
 
 When healthy and converged, one cluster reports `status.failover.role: Primary`; the other reports `Standby` with `leaseOwner` set to the primary's site id. A Manual standby with no live primary reports `Ready=False, Reason=AwaitingPromotion` until force-promoted.
@@ -442,6 +444,12 @@ kubectl get cfe -A          # the ROLE column shows Primary / Standby
 ```
 
 Use Exposure status for the last observed owner and expiry. The role column can lag a change in the coordinator.
+
+### Health-aware geographic failover
+
+Choose `HealthAware` to let an eligible standby take over after confirmed loss of an application, certificate validity or the ready connector fleet. A healthy primary keeps its role, even if a higher-priority site recovers. Start by observing `HealthPromotionReady` under your existing policy.
+
+The [configuration and recovery guide](docs/health-aware-failover.md) covers the two-site example, strict bootstrap, thresholds, election timing, manual failback and maintenance.
 
 ### Protecting a takeover
 
@@ -456,7 +464,7 @@ Follow the [promotion evidence guide](docs/promotion-evidence.md) for Worker-fir
   kubectl annotate cfe jellyfin -n media cfzt.reid.ee/force-promote="$(date +%s)" --overwrite
   ```
 
-  Force-promote bypasses the expiry guard under both policies. Configured readiness gates and strict configuration checks still apply. Under `promotionPolicy: Manual`, it is also the only way to elect the first Primary from an absent lease or to promote after an expired peer lease. The split-brain risk during the bypass is the operator's responsibility.
+  Force-promote bypasses the expiry guard. Configured readiness gates and strict configuration checks still apply. A HealthAware destination must also have sustained health and be out of maintenance. Under `promotionPolicy: Manual`, it is also the only way to elect the first Primary from an absent lease or to promote after an expired peer lease. The split-brain risk during the bypass is the operator's responsibility.
 - **Manual policy:** use this for stateful services where app recovery must happen before traffic moves (for example, promote a database replica and scale the app up first). While Manual is awaiting promotion, existing routing may still serve the previous site; alert on `Ready=False, Reason=AwaitingPromotion`, the `AwaitingManualPromotion` Event, or `cfzt_failover_promotion_pending=1`.
 - **Returning primary:** a recovered former primary that finds the lease held by a peer self-demotes (`DemotedToStandby`) and performs no writes for the shared hostname. It never auto-steals the lease back.
 

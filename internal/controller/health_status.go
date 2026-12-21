@@ -23,7 +23,7 @@ func applyHealthObservation(exposure *cfztv1alpha1.CloudflareExposure, obs healt
 	check := exposure.Spec.HealthCheck.Effective()
 	previous := exposure.Status.HealthCheck
 	sameRoute := previous != nil && previous.ObservedGeneration == exposure.Generation && previous.RouteHash == obs.RouteHash
-	attempted := obs.Attempted || len(obs.Results) > 0
+	attempted := obs.Attempted || obs.ConnectorsDown || len(obs.Results) > 0
 	if attempted && sameRoute && previous.LastProbeTime != nil && obs.Now.Truncate(time.Second).Equal(previous.LastProbeTime.Time) {
 		return
 	}
@@ -56,26 +56,40 @@ func applyHealthObservation(exposure *cfztv1alpha1.CloudflareExposure, obs healt
 		}
 	}
 	exposure.Status.HealthCheck = status
-	switch {
-	case obs.TunnelReady:
-		setExposureCondition(exposure, ConditionTunnelReady, metav1.ConditionTrue, ReasonReconciled, "Tunnel is ready and has a ready connector")
-	case obs.UnknownReason == healthTunnelUnavailable:
-		setExposureCondition(exposure, ConditionTunnelReady, metav1.ConditionUnknown, healthTunnelUnavailable, "Tunnel readiness could not be confirmed")
-	default:
-		setExposureCondition(exposure, ConditionTunnelReady, metav1.ConditionFalse, ReasonTunnelNotReady, "Tunnel or its connectors are not ready")
-	}
+	setObservedTunnelReadiness(exposure, obs)
 
 	complete := obs.RouteHash != "" && obs.ReadyConnectors > 0 &&
 		status.RespondingConnectors == obs.ReadyConnectors && obs.UnknownReason == ""
-	if complete {
+	switch {
+	case complete:
 		setOriginProbeConditions(exposure, obs.Results, check, previousHealth)
-	} else {
+	case obs.ConnectorsDown:
+		status.ConsecutiveSuccesses = 0
+		status.ConsecutiveFailures = nextProbeStreak(status.ConsecutiveFailures)
+		setUnknownOriginConditions(exposure, reasonConnectorsDown)
+	default:
 		status.ConsecutiveSuccesses = 0
 		status.ConsecutiveFailures = 0
 		setUnknownOriginConditions(exposure, unavailableProbeReason(obs.UnknownReason))
 	}
+	updateGeographicHealth(exposure, previous, check, obs.Now)
 	setHealthDNSCondition(exposure, obs.DNSManaged, obs.UnknownReason != healthTunnelUnavailable)
 	setHealthReadiness(exposure, obs.Now)
+}
+
+func setObservedTunnelReadiness(exposure *cfztv1alpha1.CloudflareExposure, obs healthObservation) {
+	switch {
+	case obs.TunnelReady:
+		setExposureCondition(exposure, ConditionTunnelReady, metav1.ConditionTrue, ReasonReconciled, "Tunnel is ready and has a ready connector")
+	case obs.ConnectorsDown:
+		setExposureCondition(exposure, ConditionTunnelReady, metav1.ConditionFalse, reasonConnectorsDown, "No managed connector pods are ready")
+	case obs.UnknownReason == healthTunnelUnavailable:
+		setExposureCondition(exposure, ConditionTunnelReady, metav1.ConditionUnknown, healthTunnelUnavailable, "Tunnel readiness could not be confirmed")
+	case geographicHealthEnabled(exposure) && !obs.ConnectorsKnown:
+		setExposureCondition(exposure, ConditionTunnelReady, metav1.ConditionUnknown, healthConnectorUnavailable, "Connector readiness could not be confirmed")
+	default:
+		setExposureCondition(exposure, ConditionTunnelReady, metav1.ConditionFalse, ReasonTunnelNotReady, "Tunnel or its connectors are not ready")
+	}
 }
 
 func unavailableProbeReason(reason string) string {
@@ -237,7 +251,7 @@ func removeHealthStatus(exposure *cfztv1alpha1.CloudflareExposure) {
 		meta.RemoveStatusCondition(&exposure.Status.Conditions, condition)
 	}
 	for _, condition := range [...]string{
-		ConditionPublicationReady, ConditionDNSReady, ConditionServing,
+		ConditionPublicationReady, ConditionDNSReady, ConditionServing, ConditionHealthPromotionReady,
 	} {
 		meta.RemoveStatusCondition(&exposure.Status.Conditions, condition)
 	}

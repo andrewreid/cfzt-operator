@@ -141,6 +141,22 @@ go test -tags=live ./test/live -run '^TestFailoverEvidence$' -count=1 -v
 
 The test creates two tunnels, exercises strict bootstrap and confirmation, checks rejected and successful transfers and verifies the absence of public CNAMEs and Access applications. It releases the group and deletes its tunnels. Delete the disposable Worker afterwards. Release retains protected group history, so use a fresh group for every run. The test needs no live Kubernetes cluster or connector.
 
+### Health-aware election and CNAME transfer
+
+Use the same disposable setup with another **fresh group and empty hostname**. Both site credentials must be authorized for that group and hostname. Enable the optional DNS path only in a dedicated test zone. It creates a proxied record targeting disposable tunnels.
+
+```sh
+export CF_EVIDENCE_GROUP=isolated-health-aware
+export CF_EVIDENCE_HOSTNAME="isolated-health-aware.$CF_TEST_ZONE"
+export CF_SMOKE_HEALTH_AWARE=1
+export CF_SMOKE_HEALTH_DNS=1
+go test -tags=live ./test/live -run '^TestHealthAwareFailover$' -count=1 -v
+```
+
+The test submits health decisions directly to a live Durable Object. It checks rejection of an unhealthy forced candidate, nonrenewal and write protection during drain, a real lease expiry, priority election and cooldown. With DNS enabled it checks the original target during drain, then the same record ID pointing to the elected tunnel. The cleanup path verifies record ownership, removes the test CNAME, releases the group and deletes the temporary tunnels. Verify cleanup before deleting the disposable Worker.
+
+The controller suite separately exercises Kubernetes resources against a fake coordinator. Before unattended DR, repeat the scenarios with two independent operators, live connectors and an endpoint that identifies its serving site.
+
 ### Required Cloudflare Setup
 
 Copy `.env.live.example` to `.env.live` for local runs:

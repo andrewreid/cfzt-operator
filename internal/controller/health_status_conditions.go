@@ -21,7 +21,7 @@ func (r *CloudflareExposureReconciler) updateExposurePublication(ctx context.Con
 	return r.updateExposureStatus(ctx, exposure, false, func(latest *cfztv1alpha1.CloudflareExposure) {
 		beforeRoute := latest.Status.Cloudflare.PublicHostnameRouteHash
 		mutate(latest)
-		now := time.Now()
+		now := r.promotionTime(latest)
 		if latest.Spec.HealthCheck == nil || !latest.DeletionTimestamp.IsZero() {
 			setPromotionConditions(latest, now)
 			removeHealthStatus(latest)
@@ -89,6 +89,7 @@ func setHealthReadiness(exposure *cfztv1alpha1.CloudflareExposure, now time.Time
 	localStatus := localHealthStatus(tunnelReady, originHealth)
 	setHealthServing(exposure, publication, localStatus, now)
 	setPromotionConditions(exposure, now)
+	setHealthPromotionReadiness(exposure, now)
 	setFailoverEligibility(exposure, publication, localStatus, now)
 
 	switch {
@@ -163,6 +164,9 @@ func setUnprobedFailoverEligibility(exposure *cfztv1alpha1.CloudflareExposure, n
 }
 
 func setFailoverEligibility(exposure *cfztv1alpha1.CloudflareExposure, publication *metav1.Condition, localStatus metav1.ConditionStatus, now time.Time) {
+	if healthAware(exposure) && setGeographicFailoverExclusion(exposure, now) {
+		return
+	}
 	role := exposure.Status.Failover
 	configuration := generationConditionStatus(exposure, ConditionConfigurationMatch)
 	gates := generationConditionStatus(exposure, ConditionReadinessGatesReady)
@@ -194,9 +198,28 @@ func setFailoverEligibility(exposure *cfztv1alpha1.CloudflareExposure, publicati
 	case role.Role != roleStandby || role.SiteID == "" ||
 		(publicationReason != ReasonAwaitingPromotion && (publicationReason != ReasonStandby || !liveRoleLease(role, now) || role.LeaseOwner == role.SiteID)):
 		setExposureCondition(exposure, ConditionFailoverEligible, metav1.ConditionUnknown, "StandbyUnconfirmed", "A current standby role is unconfirmed")
-	case localStatus == metav1.ConditionTrue:
+	default:
+		setLocalFailoverEligibility(exposure, localStatus)
+	}
+}
+
+func setLocalFailoverEligibility(exposure *cfztv1alpha1.CloudflareExposure, localStatus metav1.ConditionStatus) {
+	if healthAware(exposure) {
+		if health := meta.FindStatusCondition(exposure.Status.Conditions, ConditionHealthPromotionReady); health != nil &&
+			health.ObservedGeneration == exposure.Generation && health.Status != metav1.ConditionTrue {
+			setExposureCondition(exposure, ConditionFailoverEligible, health.Status, health.Reason, health.Message)
+			return
+		}
+		if generationConditionStatus(exposure, ConditionHealthPromotionReady) != metav1.ConditionTrue {
+			setExposureCondition(exposure, ConditionFailoverEligible, metav1.ConditionUnknown, reasonHealthEvidenceUnknown,
+				"Current geographic health evidence is unavailable")
+			return
+		}
+	}
+	switch localStatus {
+	case metav1.ConditionTrue:
 		setExposureCondition(exposure, ConditionFailoverEligible, localStatus, "LocalFailoverEvidence", "The standby has an accepted route, matching configuration and passing readiness checks")
-	case localStatus == metav1.ConditionFalse:
+	case metav1.ConditionFalse:
 		setExposureCondition(exposure, ConditionFailoverEligible, localStatus, "LocalFailoverCheckFailed", "Local readiness checks failed for the standby")
 	default:
 		setExposureCondition(exposure, ConditionFailoverEligible, localStatus, "LocalFailoverEvidenceUnknown", "Waiting for current local readiness evidence for the standby")

@@ -31,9 +31,11 @@ func recordPromotionMetrics(exposure *cfztv1alpha1.CloudflareExposure) {
 	}
 	eligible := generationConditionStatus(exposure, ConditionFailoverEligible)
 	failoverEligibleGauge.WithLabelValues(namespace, name).Set(conditionMetricValue(eligible))
+	recordGeoMetrics(exposure)
 }
 
 func deletePromotionMetrics(namespace, name string) {
 	failoverConfigurationMatchGauge.DeleteLabelValues(namespace, name)
 	failoverEligibleGauge.DeleteLabelValues(namespace, name)
+	deleteGeoMetrics(namespace, name)
 }

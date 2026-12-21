@@ -110,12 +110,17 @@ func (r *HealthReconciler) readHealthInputs(ctx context.Context, exposure *cfztv
 	inputs.tunnelUID = tunnel.UID
 	obs.DNSManaged = tunnel.Spec.Dns.Manage
 	inputs.request, obs.RouteHash, inputs.sourceOwners, obs.UnknownReason = healthRequestForRoute(ctx, reader, exposure, &tunnel, check)
-	inputs.readConnectorTargets(ctx, connectorReader, &tunnel)
+	geographic := geographicHealthEnabled(exposure)
+	inputs.readConnectorTargets(ctx, connectorReader, &tunnel, geographic)
 	if obs.UnknownReason != "" {
 		return inputs
 	}
 	if len(inputs.targets) == 0 {
 		obs.UnknownReason = healthConnectorUnavailable
+		if geographic && obs.ConnectorsKnown && !obs.TunnelReady {
+			obs.ConnectorsDown = true
+			obs.Attempted = true
+		}
 		return inputs
 	}
 	var secret corev1.Secret
@@ -152,7 +157,7 @@ func healthRequestForRoute(ctx context.Context, reader client.Reader, exposure *
 	return request, hash, resolved.OwnerReferences, ""
 }
 
-func (i *healthInputs) readConnectorTargets(ctx context.Context, reader client.Reader, tunnel *cfztv1alpha1.CloudflareTunnel) {
+func (i *healthInputs) readConnectorTargets(ctx context.Context, reader client.Reader, tunnel *cfztv1alpha1.CloudflareTunnel, geographic bool) {
 	var ds appsv1.DaemonSet
 	key := client.ObjectKey{Namespace: tunnel.Spec.Cloudflared.Namespace, Name: naming.DaemonSetName(tunnel.Name)}
 	if err := reader.Get(ctx, key, &ds); err != nil || !isTunnelWorkloadOwned(&ds, tunnel) || !ds.DeletionTimestamp.IsZero() {
@@ -168,16 +173,26 @@ func (i *healthInputs) readConnectorTargets(ctx context.Context, reader client.R
 	}
 	i.daemonSetUID = ds.UID
 	i.probeChecksum = ds.Spec.Template.Annotations[workload.ProbeChecksumAnnotation]
-	i.targets, i.observation.ReadyConnectors = readyConnectorTargets(&ds, pods.Items)
+	i.targets, i.observation.ReadyConnectors = readyConnectorTargets(&ds, pods.Items, geographic)
+	i.observation.ConnectorsKnown = true
 	i.observation.TunnelReady = i.observation.ReadyConnectors > 0 && tunnel.Status.TunnelId != ""
 }
 
-func readyConnectorTargets(ds *appsv1.DaemonSet, pods []corev1.Pod) ([]connectorTarget, int32) {
+func readyConnectorTargets(ds *appsv1.DaemonSet, pods []corev1.Pod, geographic bool) ([]connectorTarget, int32) {
 	var ready int32
 	ipCounts := make(map[string]int, len(pods))
 	targets := make([]connectorTarget, 0, len(pods))
 	for _, pod := range pods {
-		if !isDaemonSetConnector(&pod, ds) || !pod.DeletionTimestamp.IsZero() || !isTunnelCAPodReady(&pod) {
+		if !isDaemonSetConnector(&pod, ds) || !pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if !isTunnelCAPodReady(&pod) {
+			// Count a serving connector without a ready probe as missing evidence.
+			if geographic && slices.ContainsFunc(pod.Status.ContainerStatuses, func(status corev1.ContainerStatus) bool {
+				return status.Name == workload.CloudflaredContainerName && status.Ready
+			}) {
+				ready++
+			}
 			continue
 		}
 		// A ready pod can still lack the sidecar or IP during rollout. Count

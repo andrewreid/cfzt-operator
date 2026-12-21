@@ -69,6 +69,116 @@ func TestConfigurationFingerprintEquivalence(t *testing.T) {
 	}
 }
 
+func TestConfigurationFingerprintLegacyHealthObservation(t *testing.T) {
+	r := &CloudflareExposureReconciler{}
+	for policy, want := range map[cfztv1alpha1.PromotionPolicy]string{
+		cfztv1alpha1.PromotionAutomatic: "v1:f6dac487eb82276c7606197796ba6698b3f084f90b542c0a916e8e77f607370e",
+		cfztv1alpha1.PromotionManual:    "v1:e2d0c8d4024219e46b4f9648b8de58fdbbe0dab49c350123d94f5e39a743d3ed",
+	} {
+		t.Run(string(policy), func(t *testing.T) {
+			exposure := fingerprintExposure()
+			exposure.Spec.Failover.PromotionPolicy = policy
+			exposure.Spec.Failover.Health = &cfztv1alpha1.FailoverHealthSpec{}
+			exposure.Spec.HealthCheck = &cfztv1alpha1.HealthCheckSpec{}
+			if got := mustConfigurationFingerprint(t, r, exposure); got != want {
+				t.Fatalf("legacy fingerprint = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestConfigurationFingerprintHealthAwareEquivalence(t *testing.T) {
+	r := &CloudflareExposureReconciler{}
+	exposure := fingerprintExposure()
+	exposure.Spec.Failover.PromotionPolicy = cfztv1alpha1.PromotionHealthAware
+	exposure.Spec.HealthCheck = &cfztv1alpha1.HealthCheckSpec{}
+
+	peer := exposure.DeepCopy()
+	peer.Spec.Failover.ConfigurationPolicy = cfztv1alpha1.ConfigurationRequireMatch
+	peer.Spec.Failover.Priority = 1000
+	peer.Spec.Failover.Maintenance = true
+	peer.Spec.Failover.Health = &cfztv1alpha1.FailoverHealthSpec{
+		HealthyFor:   metav1.Duration{Duration: 30 * time.Second},
+		UnhealthyFor: metav1.Duration{Duration: time.Minute},
+	}
+	peer.Spec.Failover.Failback = &cfztv1alpha1.FailbackSpec{
+		Policy: cfztv1alpha1.FailbackManual,
+	}
+	peer.Spec.Failover.Cooldown.Duration = 10 * time.Minute
+	*peer.Spec.HealthCheck = peer.Spec.HealthCheck.Effective()
+	if want, got := mustConfigurationFingerprint(t, r, exposure), mustConfigurationFingerprint(t, r, peer); got != want {
+		t.Fatalf("explicit defaults or local HealthAware settings changed the fingerprint from %q to %q", want, got)
+	}
+
+	exposure.Spec.HealthCheck.HTTPGet.ExpectedStatusCodes = []int32{204, 200}
+	peer.Spec.HealthCheck.HTTPGet.ExpectedStatusCodes = []int32{200, 204}
+	if want, got := mustConfigurationFingerprint(t, r, exposure), mustConfigurationFingerprint(t, r, peer); got != want {
+		t.Fatalf("reordered HealthAware probe status codes changed the fingerprint from %q to %q", want, got)
+	}
+	if got := exposure.Spec.HealthCheck.HTTPGet.ExpectedStatusCodes[0]; got != 204 {
+		t.Fatalf("fingerprinting reordered the configured status codes: first = %d, want 204", got)
+	}
+}
+
+func TestConfigurationFingerprintHealthAwareChanges(t *testing.T) {
+	r := &CloudflareExposureReconciler{}
+	exposure := fingerprintExposure()
+	exposure.Spec.Failover.PromotionPolicy = cfztv1alpha1.PromotionHealthAware
+	exposure.Spec.Failover.Health = &cfztv1alpha1.FailoverHealthSpec{}
+	exposure.Spec.Failover.Failback = &cfztv1alpha1.FailbackSpec{}
+	exposure.Spec.HealthCheck = &cfztv1alpha1.HealthCheckSpec{}
+	want := mustConfigurationFingerprint(t, r, exposure)
+
+	for _, tc := range []struct {
+		name   string
+		change func(*cfztv1alpha1.CloudflareExposureSpec)
+	}{
+		{"healthy hold", func(s *cfztv1alpha1.CloudflareExposureSpec) {
+			s.Failover.Health.HealthyFor.Duration = time.Minute
+		}},
+		{"unhealthy hold", func(s *cfztv1alpha1.CloudflareExposureSpec) {
+			s.Failover.Health.UnhealthyFor.Duration = 2 * time.Minute
+		}},
+		{"cooldown", func(s *cfztv1alpha1.CloudflareExposureSpec) {
+			s.Failover.Cooldown.Duration = time.Minute
+		}},
+		{"failback policy", func(s *cfztv1alpha1.CloudflareExposureSpec) {
+			s.Failover.Failback.Policy = "FuturePolicy"
+		}},
+		{"probe path", func(s *cfztv1alpha1.CloudflareExposureSpec) {
+			s.HealthCheck.HTTPGet.Path = "/ready-health"
+		}},
+		{"probe status codes", func(s *cfztv1alpha1.CloudflareExposureSpec) {
+			s.HealthCheck.HTTPGet.ExpectedStatusCodes = []int32{204}
+		}},
+		{"probe interval", func(s *cfztv1alpha1.CloudflareExposureSpec) {
+			s.HealthCheck.Interval.Duration = time.Minute
+		}},
+		{"probe timeout", func(s *cfztv1alpha1.CloudflareExposureSpec) {
+			s.HealthCheck.Timeout.Duration = time.Second
+		}},
+		{"failure threshold", func(s *cfztv1alpha1.CloudflareExposureSpec) {
+			s.HealthCheck.FailureThreshold = 1
+		}},
+		{"success threshold", func(s *cfztv1alpha1.CloudflareExposureSpec) {
+			s.HealthCheck.SuccessThreshold = 1
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := exposure.DeepCopy()
+			tc.change(&changed.Spec)
+			if got := mustConfigurationFingerprint(t, r, changed); got == want {
+				t.Fatalf("changed %s left the HealthAware fingerprint unchanged at %q", tc.name, got)
+			}
+		})
+	}
+
+	exposure.Spec.HealthCheck = nil
+	if got, err := r.configurationFingerprint(t.Context(), exposure); got != "" || err == nil {
+		t.Fatalf("HealthAware fingerprint without a probe = %q, %v", got, err)
+	}
+}
+
 func TestConfigurationFingerprintSecurityChanges(t *testing.T) {
 	r := &CloudflareExposureReconciler{}
 	exposure := fingerprintExposure()

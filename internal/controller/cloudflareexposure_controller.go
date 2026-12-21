@@ -61,7 +61,8 @@ type CloudflareExposureReconciler struct {
 	HTTPRouteSourceEnabled bool
 	GateEvaluator          *readiness.Evaluator
 	// SiteID is this operator process's stable identity at the coordinator.
-	SiteID string
+	SiteID   string
+	geoClock func() time.Time
 }
 
 // +kubebuilder:rbac:groups=cfzt.reid.ee,resources=cloudflareexposures,verbs=get;list;watch;create;update;patch;delete
@@ -164,17 +165,23 @@ func (r *CloudflareExposureReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return r.waitForIngress(ctx, &exposure, &tunnel, cfClient, publishedRoute, waitingForIngressRoute)
 	}
 	exposure.Status.Cloudflare.PublicHostnameRouteHash = publishedRoute
-	return r.reconcilePublications(ctx, &exposure, &tunnel, cfClient, routeReady)
+	return r.reconcilePublications(ctx, &exposure, &tunnel, cfClient, routeReady, previousRoute)
 }
 
 const waitingForIngressRoute = "waiting for the tunnel to publish the desired ingress route"
 
 func (r *CloudflareExposureReconciler) rejectOrigin(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, err error) (ctrl.Result, error) {
 	r.Recorder.Eventf(exposure, corev1.EventTypeWarning, EventOriginInvalid, "%v", err)
+	if healthAware(exposure) {
+		result, handled, decisionErr := r.renewGeographicOriginUnavailable(ctx, exposure, err.Error())
+		if handled {
+			return result, decisionErr
+		}
+	}
 	return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonOriginInvalid, err.Error())
 }
 
-func (r *CloudflareExposureReconciler) reconcilePublications(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, routeReady bool) (ctrl.Result, error) {
+func (r *CloudflareExposureReconciler) reconcilePublications(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, routeReady bool, previousRoute string) (ctrl.Result, error) {
 	scope := exposureScope(exposure, tunnel.Status.TunnelId)
 	ctx = cloudflare.WithScope(ctx, scope)
 	var leaseRequeue ctrl.Result
@@ -198,6 +205,12 @@ func (r *CloudflareExposureReconciler) reconcilePublications(ctx context.Context
 			reason := promotion.status.ConfigurationReason
 			return leaseRequeue, r.setExposureStatus(ctx, exposure, exposure.Status.Cloudflare, false, reason, configurationMessage(reason))
 		}
+		if healthAware(exposure) {
+			proceed, requeue, err := r.geographicPublicationPreflight(ctx, exposure, tunnel, state, promotion, leaseRequeue, previousRoute)
+			if !proceed {
+				return requeue, err
+			}
+		}
 		scope.Generation = state.Generation
 		scope.ConfigurationFingerprint = promotion.status.ConfigurationFingerprint
 		ctx = cloudflare.WithScope(ctx, scope)
@@ -211,13 +224,19 @@ func (r *CloudflareExposureReconciler) reconcilePublications(ctx context.Context
 		}
 		remote = state
 	}
+	return r.applyExposurePublications(ctx, exposure, tunnel, cfClient, routeReady, remote, promotion, leaseRequeue)
+}
 
+func (r *CloudflareExposureReconciler) applyExposurePublications(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, routeReady bool, remote *cloudflare.FailoverState, promotion *promotionEvaluation, leaseRequeue ctrl.Result) (ctrl.Result, error) {
 	status := exposure.Status.Cloudflare
 	checkAccess := exposure.Spec.Access.Enabled || len(status.AccessApplications) > 0 || (remote != nil && remote.AccessClaimed)
 	checkDNS := tunnel.Spec.Dns.Manage || status.DnsRecordId != "" || (remote != nil && remote.DNSClaimed)
 	result, done, err := r.reconcileExposureAccess(ctx, exposure, cfClient, &status, checkAccess, promotion)
 	if done || err != nil {
 		return exposureRequeue(result, leaseRequeue), err
+	}
+	if healthAware(exposure) && !promotion.geoHealthExpiry.After(r.promotionTime(exposure)) {
+		return leaseRequeue, r.setExposureStatus(ctx, exposure, status, false, ReasonFailoverHealthUnknown, messageGeographicHealthUnknown)
 	}
 
 	result, done, err = r.reconcileExposureDNS(ctx, exposure, tunnel, cfClient, &status, checkDNS)
@@ -230,7 +249,7 @@ func (r *CloudflareExposureReconciler) reconcilePublications(ctx context.Context
 		return leaseRequeue, r.setExposureStatus(ctx, exposure, status, false, ReasonTunnelNotReady, waitingForIngressRoute)
 	}
 	if promotion != nil {
-		return r.confirmPromotion(ctx, exposure, tunnel, cfClient, status, scope.Generation, promotion, leaseRequeue)
+		return r.confirmPromotion(ctx, exposure, tunnel, cfClient, status, remote, promotion, leaseRequeue)
 	}
 	return leaseRequeue, r.setExposureStatus(ctx, exposure, status, true, ReasonReconciled, "Exposure reconciled")
 }

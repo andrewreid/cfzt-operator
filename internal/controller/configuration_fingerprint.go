@@ -29,6 +29,7 @@ type fingerprintConfiguration struct {
 	PromotionPolicy     cfztv1alpha1.PromotionPolicy
 	ConfigurationPolicy string
 	ReadinessGates      []fingerprintReadinessGate
+	HealthAware         *fingerprintHealthAware `json:",omitempty"`
 }
 
 type fingerprintAccessApplication struct {
@@ -50,6 +51,19 @@ type fingerprintReadinessGate struct {
 	Status     string
 	MaxAge     time.Duration
 	MaxDataAge time.Duration
+}
+
+type fingerprintHealthAware struct {
+	HealthyFor          time.Duration
+	UnhealthyFor        time.Duration
+	Cooldown            time.Duration
+	FailbackPolicy      string
+	Path                string
+	ExpectedStatusCodes []int32
+	Interval            time.Duration
+	Timeout             time.Duration
+	FailureThreshold    int32
+	SuccessThreshold    int32
 }
 
 func (r *CloudflareExposureReconciler) configurationFingerprint(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure) (string, error) {
@@ -76,6 +90,10 @@ func configurationFingerprintFor(exposure *cfztv1alpha1.CloudflareExposure, apps
 	if err != nil {
 		return "", err
 	}
+	health, err := fingerprintHealth(exposure.Spec.HealthCheck, failover)
+	if err != nil {
+		return "", err
+	}
 	config := fingerprintConfiguration{
 		Hostname:            hostname,
 		AccessEnabled:       exposure.Spec.Access.Enabled,
@@ -84,14 +102,41 @@ func configurationFingerprintFor(exposure *cfztv1alpha1.CloudflareExposure, apps
 		Group:               failover.Group,
 		LeaseSeconds:        failoverLeaseSeconds(exposure),
 		PromotionPolicy:     cmp.Or(failover.PromotionPolicy, cfztv1alpha1.PromotionAutomatic),
-		ConfigurationPolicy: cmp.Or(failover.ConfigurationPolicy, cfztv1alpha1.ConfigurationObserve),
+		ConfigurationPolicy: failover.EffectiveConfigurationPolicy(),
 		ReadinessGates:      fingerprintGates(failover.ReadinessGates),
+		HealthAware:         health,
 	}
 	encoded, err := json.Marshal(config)
 	if err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("v1:%x", sha256.Sum256(encoded)), nil
+}
+
+func fingerprintHealth(healthCheck *cfztv1alpha1.HealthCheckSpec, failover *cfztv1alpha1.FailoverSpec) (*fingerprintHealthAware, error) {
+	if failover.PromotionPolicy != cfztv1alpha1.PromotionHealthAware {
+		return nil, nil
+	}
+	if healthCheck == nil {
+		return nil, errors.New("HealthAware configuration fingerprint requires a health check")
+	}
+	check := healthCheck.Effective()
+	policy := cfztv1alpha1.FailbackManual
+	if failover.Failback != nil {
+		policy = cmp.Or(failover.Failback.Policy, policy)
+	}
+	return &fingerprintHealthAware{
+		HealthyFor:          failover.EffectiveHealthyFor(),
+		UnhealthyFor:        failover.EffectiveUnhealthyFor(),
+		Cooldown:            failover.EffectiveCooldown(),
+		FailbackPolicy:      policy,
+		Path:                check.HTTPGet.Path,
+		ExpectedStatusCodes: slices.Sorted(slices.Values(check.HTTPGet.ExpectedStatusCodes)),
+		Interval:            check.Interval.Duration,
+		Timeout:             check.Timeout.Duration,
+		FailureThreshold:    check.FailureThreshold,
+		SuccessThreshold:    check.SuccessThreshold,
+	}, nil
 }
 
 func fingerprintApplications(enabled bool, apps []desiredAccessApplication) ([]fingerprintAccessApplication, error) {

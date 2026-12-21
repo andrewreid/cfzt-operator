@@ -16,7 +16,12 @@ limitations under the License.
 
 package v1alpha1
 
-import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+import (
+	"cmp"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
 
 // TunnelRef identifies the CloudflareTunnel that publishes this exposure.
 type TunnelRef struct {
@@ -220,6 +225,9 @@ const (
 	// promotion, scale-up) and be a deliberate act, not a reaction to a
 	// missed lease renewal.
 	PromotionManual PromotionPolicy = "Manual"
+	// PromotionHealthAware requires sustained connector-side health evidence
+	// and matching configuration before a Standby can acquire the lease.
+	PromotionHealthAware PromotionPolicy = "HealthAware"
 )
 
 const (
@@ -227,12 +235,16 @@ const (
 	ConfigurationObserve = "Observe"
 	// ConfigurationRequireMatch enforces matching configuration on promotion.
 	ConfigurationRequireMatch = "RequireMatch"
+	// FailbackManual keeps the current primary when a preferred site recovers.
+	FailbackManual = "Manual"
 )
 
 // FailoverSpec opts an Exposure into active-passive failover. Exposures with
 // matching spec.failover.group and distinct site IDs share a hostname. The
 // coordinator grants the primary site a lease to manage the shared CNAME and
 // Access applications.
+//
+// +kubebuilder:validation:XValidation:rule="(has(self.promotionPolicy) && self.promotionPolicy == 'HealthAware') || (!has(self.priority) && !has(self.failback) && !has(self.cooldown) && !has(self.maintenance))",message="priority, failback, cooldown, and maintenance require promotionPolicy: HealthAware"
 type FailoverSpec struct {
 	// Group is the cross-cluster identity for this logical exposure. It is
 	// an immutable RFC 1123 label of 3 to 63 characters.
@@ -253,14 +265,16 @@ type FailoverSpec struct {
 	// PromotionPolicy controls how this site becomes primary. Automatic
 	// (the default) acquires a lease when one is absent or expired. Manual
 	// requires a fresh cfzt.reid.ee/force-promote annotation token for every
-	// promotion, including the initial election.
+	// promotion, including the initial election. HealthAware uses sustained
+	// health evidence to decide when to acquire or stop renewing a lease.
 	// +kubebuilder:validation:Optional
-	// +kubebuilder:validation:Enum=Automatic;Manual
+	// +kubebuilder:validation:Enum=Automatic;Manual;HealthAware
 	// +kubebuilder:default=Automatic
 	PromotionPolicy PromotionPolicy `json:"promotionPolicy,omitempty"`
 
 	// ConfigurationPolicy controls whether promotion requires matching the
-	// cross-site configuration recorded by the coordinator.
+	// cross-site configuration recorded by the coordinator. HealthAware
+	// always requires a match.
 	// +kubebuilder:default=Observe
 	// +kubebuilder:validation:Enum=Observe;RequireMatch
 	// +optional
@@ -272,6 +286,93 @@ type FailoverSpec struct {
 	// +listType=atomic
 	// +optional
 	ReadinessGates []ReadinessGate `json:"readinessGates,omitempty"`
+
+	// Priority prefers sites with higher values in HealthAware elections.
+	// An omitted priority is zero.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000
+	// +optional
+	Priority int32 `json:"priority,omitempty"`
+
+	// Health configures sustained health windows. For Automatic and Manual,
+	// it enables local health promotion observations.
+	// +optional
+	Health *FailoverHealthSpec `json:"health,omitempty"`
+
+	// Failback configures HealthAware recovery after a site loses the lease.
+	// +optional
+	Failback *FailbackSpec `json:"failback,omitempty"`
+
+	// Cooldown is how long a site waits before it can acquire again after
+	// draining. Defaults to 10 minutes when omitted.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="[duration(self)].all(d, d >= duration('1s') && d <= duration('24h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="cooldown must be a whole number of seconds between 1 and 86400"
+	// +optional
+	Cooldown metav1.Duration `json:"cooldown,omitzero"`
+
+	// Maintenance excludes this site from HealthAware elections.
+	// +optional
+	Maintenance bool `json:"maintenance,omitempty"`
+}
+
+// FailoverHealthSpec configures the hold after the probe thresholds are reached.
+type FailoverHealthSpec struct {
+	// HealthyFor is how long the origin must remain healthy before promotion.
+	// +kubebuilder:default="30s"
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="[duration(self)].all(d, d >= duration('1s') && d <= duration('24h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="healthyFor must be a whole number of seconds between 1 and 86400"
+	// +optional
+	HealthyFor metav1.Duration `json:"healthyFor,omitzero"`
+
+	// UnhealthyFor is how long the origin must remain unhealthy before the primary stops renewing.
+	// +kubebuilder:default="60s"
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="[duration(self)].all(d, d >= duration('1s') && d <= duration('24h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="unhealthyFor must be a whole number of seconds between 1 and 86400"
+	// +optional
+	UnhealthyFor metav1.Duration `json:"unhealthyFor,omitzero"`
+}
+
+// FailbackSpec configures recovery of a previously active site.
+type FailbackSpec struct {
+	// Policy controls failback. Manual leaves a healthy incumbent in place.
+	// +kubebuilder:default=Manual
+	// +kubebuilder:validation:Enum=Manual
+	// +optional
+	Policy string `json:"policy,omitempty"`
+}
+
+// EffectiveConfigurationPolicy returns the comparison policy used for promotion.
+func (s FailoverSpec) EffectiveConfigurationPolicy() string {
+	if s.PromotionPolicy == PromotionHealthAware {
+		return ConfigurationRequireMatch
+	}
+	return cmp.Or(s.ConfigurationPolicy, ConfigurationObserve)
+}
+
+// EffectiveHealthyFor returns the configured healthy hold or its default.
+func (s FailoverSpec) EffectiveHealthyFor() time.Duration {
+	const defaultHealthyFor = 30 * time.Second
+	if s.Health == nil {
+		return defaultHealthyFor
+	}
+	return cmp.Or(s.Health.HealthyFor.Duration, defaultHealthyFor)
+}
+
+// EffectiveUnhealthyFor returns the configured unhealthy hold or its default.
+func (s FailoverSpec) EffectiveUnhealthyFor() time.Duration {
+	const defaultUnhealthyFor = time.Minute
+	if s.Health == nil {
+		return defaultUnhealthyFor
+	}
+	return cmp.Or(s.Health.UnhealthyFor.Duration, defaultUnhealthyFor)
+}
+
+// EffectiveCooldown returns the configured failback cooldown or its default.
+func (s FailoverSpec) EffectiveCooldown() time.Duration {
+	return cmp.Or(s.Cooldown.Duration, 10*time.Minute)
 }
 
 // ReadinessGate names one condition on a same-namespace Kubernetes object.
@@ -334,6 +435,7 @@ type ReadinessGate struct {
 // +kubebuilder:validation:XValidation:rule="self.tunnelRef.name == oldSelf.tunnelRef.name",message="tunnelRef.name is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.sourceRef) == has(oldSelf.sourceRef) && (!has(self.sourceRef) || self.sourceRef == oldSelf.sourceRef)",message="sourceRef is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.failover) == has(oldSelf.failover) && (!has(self.failover) || self.failover.group == oldSelf.failover.group)",message="failover membership is immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.healthCheck) || !has(self.failover) || (!has(self.failover.health) && (!has(self.failover.promotionPolicy) || self.failover.promotionPolicy != 'HealthAware'))",message="HealthAware and failover.health require spec.healthCheck"
 type CloudflareExposureSpec struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxLength=120
@@ -442,6 +544,12 @@ type ExposureFailoverStatus struct {
 	// annotation value the coordinator honored for this site. The
 	// coordinator deduplicates force-promote tokens per site.
 	LastForcePromoteToken string `json:"lastForcePromoteToken,omitempty"`
+
+	// HealthDecision is the last observed HealthAware promotion decision.
+	HealthDecision string `json:"healthDecision,omitempty"`
+
+	// CooldownUntil is the earliest time this site can acquire after draining.
+	CooldownUntil *metav1.Time `json:"cooldownUntil,omitempty"`
 }
 
 // PromotionStatus records the evidence used to evaluate promotion eligibility.

@@ -30,6 +30,8 @@ type healthObservation struct {
 	Now             time.Time
 	RouteHash       string
 	TunnelReady     bool
+	ConnectorsDown  bool
+	ConnectorsKnown bool
 	ReadyConnectors int32
 	Results         []health.Result
 	Duration        time.Duration
@@ -79,10 +81,14 @@ func (r *HealthReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	check := exposure.Spec.HealthCheck.Effective()
-	inputs := r.readHealthInputs(ctx, &exposure, check, r.Client)
+	var connectorReader client.Reader = r.Client
+	if geographicHealthEnabled(&exposure) {
+		connectorReader = r.reader()
+	}
+	inputs := r.readHealthInputs(ctx, &exposure, check, connectorReader)
 	now := r.now()
 	inputs.observation.Now = now.UTC().Truncate(time.Second)
-	if inputs.observation.UnknownReason == "" {
+	if inputs.observation.UnknownReason == "" || inputs.observation.ConnectorsDown {
 		if delay := nextHealthProbeDelay(&exposure, inputs.observation.RouteHash, now, check.Interval.Duration); delay > 0 {
 			recordHealthMetrics(&exposure)
 			recordPromotionMetrics(&exposure)

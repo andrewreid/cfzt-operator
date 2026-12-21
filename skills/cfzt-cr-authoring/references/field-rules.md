@@ -41,7 +41,7 @@ Application health
 
 - `spec.healthCheck.httpGet` checks the configured origin from each Ready connector. Set a safe absolute path without a hostname, query or fragment. `expectedStatusCodes` defaults to `[200]`. For wildcard exposures set a concrete `origin.http.hostHeader`.
 - `interval` defaults to 15s and `timeout` to 5s. Use whole seconds and keep timeout at most the interval. Both thresholds default to three consecutive rounds.
-- Checks affect readiness. The existing failover policies remain independent of the results. Keep workloads requiring manual recovery on Manual.
+- Checks affect readiness. Automatic and Manual elections remain independent of the results. Keep workloads requiring manual recovery on Manual.
 
 Access:
 
@@ -71,6 +71,7 @@ Failover:
 - `spec.failover.group`: required when the block is present. RFC 1123 label, 3–63 chars. The cross-cluster identity of one logical exposure; apply the same group in every participating cluster. Do not derive it from the hostname.
 - `spec.failover.leaseSeconds` sets the coordinator lease duration. The primary renews after half the interval. The default is 60 seconds, with a range of 30 to 600.
 - `spec.failover.promotionPolicy` defaults to `Automatic`. Choose `Manual` to require an explicit promotion even for the first primary.
+- `HealthAware` requires `spec.healthCheck` and always enforces matching configuration. For observation only, add `failover.health` under Manual or Automatic with the same probe. `healthyFor` and `unhealthyFor` default to 30s and 60s. Only HealthAware supports `priority` (0–1000), `failback.policy: Manual`, `cooldown` (10m by default) and `maintenance` (blocks acquisition). All hold and cooldown fields accept 1s through 24h in whole seconds.
 - `spec.failover.configurationPolicy` defaults to `Observe`. Choose `RequireMatch` only with a compatible coordinator and a planned bootstrap or live primary migration. Check `status.promotion`. A protected group stays protected through lease expiry and release.
 - `spec.failover.readinessGates` supports up to eight allowlisted same-namespace conditions. Supply `apiVersion`, `kind`, `name`, `condition` and optionally `status` ("True" or "False"), `maxAge` (default 5m), and `maxDataAge`. Require a trusted source with an explicit probe or heartbeat timestamp and, for data age, `lastVerifiedTime`. Every gate must pass even for force promotion.
 - Status: `status.failover` reports `role` (`Primary`/`Standby`/`Unknown`), `siteId`, `leaseOwner`, `leaseExpiresAt`, and `lastForcePromoteToken`. The `Role` print column shows the role.

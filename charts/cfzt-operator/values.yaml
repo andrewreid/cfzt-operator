@@ -40,6 +40,10 @@ metrics:
   enabled: false
   bindAddress: ":8443"
   secure: true
+  # Requires an installed Prometheus Operator and a scrape of the metrics endpoint.
+  prometheusRule:
+    enabled: false
+    labels: {}
 
 healthProbe:
   bindAddress: ":8081"

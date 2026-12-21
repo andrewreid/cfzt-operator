@@ -116,4 +116,11 @@ type HealthCheckStatus struct {
 	HealthyConnectors    int32        `json:"healthyConnectors,omitempty"`
 	TLSExpiryTime        *metav1.Time `json:"tlsExpiryTime,omitempty"`
 	DurationMillis       int64        `json:"durationMillis,omitempty"`
+
+	// AssessmentTime records the most recent geographic health assessment.
+	AssessmentTime *metav1.Time `json:"assessmentTime,omitempty"`
+	// HealthySince is the start of the current continuous healthy hold.
+	HealthySince *metav1.Time `json:"healthySince,omitempty"`
+	// UnhealthySince is the start of the current continuous unhealthy hold.
+	UnhealthySince *metav1.Time `json:"unhealthySince,omitempty"`
 }
