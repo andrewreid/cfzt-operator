@@ -1,41 +1,61 @@
-# Import existing Cloudflare resources
+# Migrate from direct Cloudflare writes
 
-Follow the operator [migration procedure](../README.md#migration-from-the-dns-lease-release) for the cutover. Keep the existing Kubernetes objects so their UIDs and status IDs are available. Stop the old operators before allowing the coordinator and upgraded operators to manage these resources.
+Use this procedure for installations that predate the coordinator, including sites that elected failover owners through DNS TXT leases. Keep the existing Cloudflare tunnels, connector DaemonSets, and tunnel token Secrets running during the cutover.
 
-## Tunnels
+## Stop legacy writers
 
-For each `CloudflareTunnel` with a Cloudflare tunnel to preserve, read `.metadata.uid` and `.status.tunnelId`. Verify the tunnel ID and its current name in the Cloudflare account, including any legacy name. Use the site ID configured for the cluster that owns the tunnel. Each Cloudflare tunnel ID has one owner tuple.
+1. Pause automated changes. Back up manifests and preserve the CRs, their UIDs, and status. Record the Cloudflare account, site IDs, tunnel, route, and policy IDs, live CNAME targets, Access applications, and the site serving each failover group.
+2. Stop every legacy operator Deployment for the account before starting any upgraded operator. Clear historical `cfzt.reid.ee/force-promote` annotations from Git and live Exposures.
+3. [Deploy the coordinator](README.md#deploy-the-worker) at the target release. Give each cluster its own site token. List every existing failover group explicitly for its participating sites before any operator starts. This reserves the group ID against reuse as a standalone Exposure UID. Check that members agree on hostname, promotion policy, and lease duration. Designate one owner site with `policyAdmin` for each managed reusable policy.
 
-Set the Worker secret `TUNNEL_MIGRATIONS_JSON` to a JSON array of those tuples. Use the name Cloudflare currently reports.
+## Grant imports
+
+For each existing tunnel, use the Cloudflare ID in `.status.tunnelId`, the owning CR's `.metadata.uid`, the owning site ID, and the exact live Cloudflare name, including any legacy name. Verify that the tunnel is remotely managed. If the status ID is missing, verify the live ID and restore it on the existing CR after configuring the import. The coordinator requires an import grant even when the Kubernetes status contains the right ID.
+
+For each managed reusable policy, use its `.status.policyId`, the owning CR's `.metadata.uid`, the designated admin site ID, and the exact live name ending in `-cfzt`. Other sites can reference the existing policy UUID in their Exposures.
+
+Write a JSON array per resource type, with one entry per verified resource. Substitute its actual values in the entry below.
 
 ```json
 [
-  {"id":"existing-cloudflare-tunnel-id","site":"home","uid":"existing-kubernetes-tunnel-uid","name":"current-cloudflare-tunnel-name"}
+  { "id": "cloudflare-resource-id", "site": "home", "uid": "owning-kubernetes-uid", "name": "exact-live-name" }
 ]
 ```
 
-From `coordinator/`, apply the verified entries before starting the upgraded operators.
+From the target checkout's `coordinator/` directory, use the relevant command for each file you prepared. Keep the files in a private directory and set `CFZT_IMPORT_DIR` to that directory.
 
-```bash
-npx wrangler secret put TUNNEL_MIGRATIONS_JSON < /path/to/tunnel-imports.json
+```sh
+npm exec wrangler -- secret put TUNNEL_MIGRATIONS_JSON < "${CFZT_IMPORT_DIR:?}/tunnel-imports.json"
+npm exec wrangler -- secret put POLICY_MIGRATIONS_JSON < "${CFZT_IMPORT_DIR:?}/policy-imports.json"
 ```
 
-The first authorized lookup verifies the live Cloudflare ID, exact name and remote management mode and records the site and Kubernetes UID in the Durable Object. A reconciler can then rename a legacy tunnel and keep its ID, so its connectors, DNS targets and private routes can keep using it. If the tunnel ID is missing from Kubernetes status, find and verify the Cloudflare ID and restore it on the existing CR after configuring the import. A status patch alone cannot authorize import. Verify each tunnel returns to `Ready=True` before removing the tunnel import secret with `npx wrangler secret delete TUNNEL_MIGRATIONS_JSON`. Removing the secret leaves the imported bindings in durable storage.
+The first authorized lookup verifies live identity and records ownership. A tunnel can then acquire its current managed name while keeping the same ID. Private-network routes use their imported tunnel and existing `managed-by=cfzt source-uid=<route CR UID>` comment marker. Preserve route UIDs and status IDs.
 
-## Private-network routes
+## Start and verify each site
 
-Import their target tunnels first. Preserve each `CloudflareTunnelRoute` UID and status route ID. The coordinator verifies the live route belongs to a tunnel bound to the authenticated site, and that the comment carries the existing `managed-by=cfzt source-uid=<CloudflareTunnelRoute UID>` marker. Routes with a foreign or missing marker produce a conflict. Verify route reconciliation before removing the migration secret. A tunnel with active private routes is protected from deletion.
+1. [Apply the target CRDs](../docs/install.md#upgrade) and create a new [site credentials Secret](../docs/install.md#install-the-chart-and-site-credentials) under an unused name. Update the credential references on existing tunnels and managed policies. Remove the old Cloudflare management credentials from cluster access.
 
-## Access policies
+   Before running the first Helm upgrade, add `site.id` and `coordinator.url` to each site's existing values file. Legacy releases have no values to carry forward for these two required settings. For example, use the following values for `home`, substituting your Worker URL. Pass the updated file with `-f` on upgrade.
 
-Choose one site with policy administration permission for each operator-managed reusable policy. Preserve the owner `CloudflareAccessPolicy` UID and status policy ID. Verify the live Cloudflare policy ID and the exact managed name ending in `-cfzt`. Set the optional Worker secret `POLICY_MIGRATIONS_JSON` using the same array shape as the tunnel import, with the policy ID, administrative site ID, owning policy CR UID and live policy name in each entry.
+   ```yaml
+   site:
+     id: home
+   coordinator:
+     url: https://cfzt-coordinator.example.workers.dev
+   ```
 
-```bash
-npx wrangler secret put POLICY_MIGRATIONS_JSON < /path/to/policy-imports.json
-```
+2. If the same site serves all groups, upgrade that site first. If primaries differ across groups, set `promotionPolicy: Manual` for those groups **at every site before starting any upgraded operator**. Otherwise the first operator can claim an unassigned group. Grant `force` to the intended owners and use [a new promotion token](../docs/failover.md#force-a-promotion) for each Manual group.
 
-Verify reconciliation on the administrative site before removing the policy import secret with `npx wrangler secret delete POLICY_MIGRATIONS_JSON`. Other sites can reference the existing policy by UUID in their Exposure configuration.
+   For the example release on the `home` cluster, check your Kubernetes context and run the upgrade with the complete updated values file.
 
-## Incomplete creation and deletion
+   ```sh
+   helm upgrade cfzt-operator oci://ghcr.io/andrewreid/charts/cfzt-operator \
+     --namespace cfzt-system --version 0.5.2 -f home-values.yaml --wait --timeout 5m
+   ```
 
-Keep the Durable Object storage during upgrades and credential rotation. If a tunnel, private route or Access policy is deleted in Kubernetes before its Cloudflare ID reaches status, the finalizer uses the coordinator's recorded ownership or pending create. The coordinator checks live identity and applicable dependencies before deleting. If Cloudflare has not confirmed a pending create and the coordinator cannot find its result, the finalizer stays in place and retries. Check Cloudflare and the coordinator state before manually removing a finalizer.
+3. Verify the intended owner, live CNAME target, Access enforcement, and public endpoint before starting peers or reenabling automatic promotion. The coordinator reuses shared resources with matching ownership markers. Keep DNS and Access features and permissions in place until their existing managed resources reconcile. Preserve the recorded ownership status for later cleanup, or independently verify that the resources are absent before removing their configuration.
+4. Confirm tunnels, private routes, and policies have reconciled, then remove the temporary grants with `npm exec wrangler -- secret delete TUNNEL_MIGRATIONS_JSON` and `npm exec wrangler -- secret delete POLICY_MIGRATIONS_JSON` as applicable. The bindings remain in durable storage. Enable wildcard groups only after the coordinator has recorded existing groups. Retire the old TXT records separately after verifying their ownership.
+
+## Roll back
+
+Stop every upgraded operator. Inspect live DNS, Access, tunnels and the coordinator's last owner for each group. Reconcile the legacy TXT leases with the intended routing and restore the legacy management credentials and Secret references before restarting legacy operators. Keep the connectors running throughout.

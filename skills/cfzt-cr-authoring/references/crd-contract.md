@@ -1,4 +1,4 @@
-# CFZT CRD Contract
+# CFZT CRD contract
 
 Use this as the stable authoring contract for `cfzt.reid.ee/v1alpha1` manifests.
 
@@ -8,12 +8,14 @@ Use this as the stable authoring contract for `cfzt.reid.ee/v1alpha1` manifests.
 |---|---|---|---|
 | `CloudflareTunnel` | Cluster | `cft` | Reconciles one coordinator-owned Cloudflare Tunnel, stores its token, and runs `cloudflared`. |
 | `CloudflareExposure` | Namespaced | `cfe` | Publishes one hostname through a tunnel, with optional proxied DNS and Cloudflare Access. |
+| `CloudflareExposureProfile` | Namespaced | `cfep` | Shares origin, health and Access settings with Exposures in the same namespace. |
 | `CloudflareAccessPolicy` | Cluster | `cfap` | Manages one reusable account-level Cloudflare Access policy. |
 | `CloudflareTunnelRoute` | Cluster | `cftr` | Registers one private-network CIDR route on a tunnel. |
+| `CloudflareFailoverRequest` | Namespaced | `cfr` | Requests a planned switchover from a HealthAware primary in the same namespace. |
 
-Only `CloudflareExposure` gets `metadata.namespace`. Cluster-scoped CFZT CRs must not include a namespace.
+Set `metadata.namespace` on namespaced kinds. Cluster-scoped resources omit it, including managed policies whose Secret reference includes a namespace.
 
-## Ownership And Conflicts
+## Ownership and conflicts
 
 The coordinator verifies ownership before mutating Cloudflare resources.
 
@@ -25,19 +27,21 @@ The coordinator verifies ownership before mutating Cloudflare resources.
 | Access policy | Coordinator binding for the site and policy CR UID | `ForeignPolicy` |
 | Tunnel route | Site-owned tunnel plus route comment `managed-by=cfzt source-uid=<route-uid>` | `ForeignRoute` |
 
-Ingress rules inside the tunnel config are not individually tagged. The tunnel controller rewrites the full tunnel config from current Kubernetes state.
+The tunnel controller owns and writes the full ingress document. It tracks accepted routes in `CloudflareTunnel.status.routes`.
 
 For an Exposure with `spec.failover`, shared Access apps and the DNS CNAME carry the failover-group ID as their `source-uid`. The coordinator authorizes writes for the site holding the current group lease and matching ownership generation.
 
 ## Conditions
 
-Every CFZT CR uses only `Ready` and `Progressing` conditions. Detailed state appears in `Reason` and `Message`.
+Start with `Ready` and its reason and message. `Progressing` describes pending reconciliation on tunnels, Exposures, profiles, policies and tunnel routes. A profile's `Ready` covers its own settings and CA availability. Read a failover request's `status.phase` and `Ready` to check the verified outcome.
 
-Common waiting or conflict reasons include:
+Common waiting or conflict reasons include the following.
 
 - `CredentialsMissing`
 - `TunnelNotReady`
 - `PolicyNotReady`
+- `ProfileInvalid`
+- `AccessPending`
 - `HostnameConflict`
 - `ForeignResource`
 - `ForeignTunnel`
@@ -47,31 +51,27 @@ Common waiting or conflict reasons include:
 - `BlockedByRoutes`
 - `NetworkInvalid`
 
-Failover Exposures (`spec.failover`) add:
+Health checks expose separate conditions for publication, connector readiness and origin health. An Exposure with failover can also report `ConfigurationMatch`, `ReadinessGatesReady` and `FailoverEligible`. Read conditions for the current generation. A `Ready` standby with reason `Standby` has warm local ingress and a peer lease owner.
 
-- `Standby` — another site holds the active lease.
-- `AwaitingPromotion` — manual promotion is required to acquire a lease.
-- `LeaseConflict` — the coordinator rejected the group scope or ownership generation.
-- `FailoverRequiresManagedDNS` — referenced tunnel has `dns.manage: false`.
-- `FailoverGroupConflict` — another Exposure in this cluster shares the group.
+For failover, `AwaitingPromotion` indicates a Manual group awaiting a force token. `LeaseConflict` indicates a rejected scope or generation. `FailoverRequiresManagedDNS` indicates DNS management is disabled. `FailoverGroupConflict` indicates duplicate local group membership.
 
 ## Deletion
 
-Deletion runs through `cfzt.reid.ee/finalizer`. A tunnel, route, or policy that
-has started coordinator reconciliation also carries `cfzt.reid.ee/coordinator-cleanup`
-so the coordinator can clean up a creation whose ID never reached Kubernetes status.
+Managed resources use `cfzt.reid.ee/finalizer` for cleanup. A tunnel, route or policy also uses `cfzt.reid.ee/coordinator-cleanup` after starting coordinator reconciliation so it can clean up an interrupted creation.
 
 | Delete | Behavior |
 |---|---|
-| `CloudflareExposure` | Removes owned Access app, DNS CNAME, and tunnel ingress rule. |
+| `CloudflareExposure` | Removes owned Access applications, DNS CNAME and tunnel ingress rule. |
+| `CloudflareExposureProfile` | Leaves consumers in place and blocks their publication until the reference is valid. |
 | `CloudflareTunnelRoute` | Deletes the owned Cloudflare private-network route. |
 | `CloudflareAccessPolicy` | Blocks with `BlockedByExposures` until no Exposure references it. |
-| `CloudflareTunnel` | Blocks with `BlockedByExposures` or `BlockedByRoutes` until dependants are gone, then removes `cloudflared`, token Secret, and Cloudflare Tunnel. |
+| `CloudflareTunnel` | Blocks with `BlockedByExposures` or `BlockedByRoutes` until dependants are gone, then removes `cloudflared`, the token Secret and the tunnel. |
+| `CloudflareFailoverRequest` | Requests cancellation of an in-progress operation. Verify the resulting public routing if the handoff has already started. |
 
 The failover Exposure finalizer checks the current coordinator lease. The primary removes its group's shared CNAME and Access applications before releasing the lease. A standby removes its finalizer without changing shared state.
 
 For cleanup plans, delete Exposures and TunnelRoutes before deleting their Tunnel. Delete Exposures before deleting an AccessPolicy they reference.
 
-## Upgrade Caveat
+## Upgrade the CRDs
 
-The API is `v1alpha1` and has no conversion webhook. When migrating from DNS leases, retain existing CRs, UIDs and status. Follow the repository migration procedure for stopping old controllers, importing ownership and starting sites in order. Apply the CRDs explicitly. Helm installs CRDs from `charts/cfzt-operator/crds/` and skips updates during `helm upgrade`.
+Deploy the matching coordinator before upgrading the operator. Apply the CRDs explicitly on upgrades. Helm installs CRDs from `charts/cfzt-operator/crds/` and skips updates during `helm upgrade`. For migration from DNS leases, keep existing CRs, UIDs and status and follow the repository's coordinator migration procedure.

@@ -1,105 +1,141 @@
 # Cloudflare coordinator
 
-Deploy one coordinator per Cloudflare account. Every site in that account uses the same Worker URL and its own bearer token. The Worker uses a SQLite Durable Object named by account ID. Keep the Worker name, Durable Object binding, class and migration history when updating it. Those settings identify the durable ownership records and epochs.
+Deploy one coordinator Worker per Cloudflare account, including single-site installs. Each cluster uses the same HTTPS URL and a distinct site ID and bearer token. A SQLite Durable Object stores ownership records and epochs.
 
-## Deploy
+## Deploy the Worker
 
-From this directory, install the Wrangler version in the lockfile and check the bundle locally.
+Run these steps in a Bash shell from the root of the source checkout matching your operator release. This setup writes a new, single-site `SITES_JSON`. For an existing Worker, [configure sites](#configure-sites) or [upgrade the Worker](#upgrade-the-worker).
+
+Enable the account's `workers.dev` subdomain. Authenticate Wrangler with `npm exec wrangler -- login` after installing dependencies below, or supply a deployment token through the `CLOUDFLARE_API_TOKEN` environment variable. A deployment token needs **Workers Scripts Edit** for this account and must be able to read Worker settings and the account's `workers.dev` subdomain.
+
+Create a separate API token for the Worker's runtime. Scope it to this Cloudflare account and the zones where it will manage records.
+
+| Scope | Permission | When needed |
+| --- | --- | --- |
+| Account | Cloudflare Tunnel: Edit | Always, including private-network routes |
+| Account | Access: Apps and Policies: Edit | Managing Access apps or reusable policies |
+| Zone | Zone: Read | Resolving zones for managed DNS |
+| Zone | DNS: Edit | Managing DNS records |
+
+Grant all four permissions for the [publishing example](../docs/publish.md) with managed DNS and Access.
 
 ```sh
+cd coordinator
 npm ci
-npm test
-WRANGLER_SEND_METRICS=false npm run build
 ```
 
-Use a Wrangler credential with permission to deploy Workers in this account. Set `CLOUDFLARE_ACCOUNT_ID` to the account ID. Create a separate Worker runtime API token scoped to this account and the zones it manages. Grant Cloudflare Tunnel edit and add Zone Read and DNS Edit for managed DNS, Access Apps and Policies Edit for Access, and private network route permissions where used. See the permissions in the project README. Store the runtime token as `CF_API_TOKEN` in Wrangler. A site receives only its coordinator token.
-
-Generate a high-entropy token and its SHA-256 digest for each site. Give the first line to the site as `coordinatorToken` in its Kubernetes credentials Secret. Put the second line in that site's Worker configuration entry.
+Run each prompt on its own and enter the requested value before continuing.
 
 ```sh
-node -e 'const {createHash, randomBytes} = require("node:crypto"); const token = randomBytes(32).toString("base64url"); console.log(token); console.log(createHash("sha256").update(token).digest("hex"))'
+IFS= read -r -p 'Cloudflare account ID: ' CLOUDFLARE_ACCOUNT_ID && export CLOUDFLARE_ACCOUNT_ID
 ```
 
-Store the site configuration as the `SITES_JSON` Worker secret. Use an array of entries like the example below. `suffixes` authorizes the exact suffix and DNS names below it, including a leading-label wildcard. `policyAdmin` grants account policy management, `force` grants emergency promotion for permitted groups, `switchover` lets a primary initiate a planned transfer, and `groupAdmin` grants the ability to retire a permitted group's hostname reservation. Each is optional and defaults to `false`. To change a site's token, update its digest and the Kubernetes Secret together. Restart the deployment if its configured site ID or coordinator endpoint changes. [Configure failover group access](#failover-group-access)
+```sh
+IFS= read -r -p 'Site hostname suffix: ' CFZT_SUFFIX
+```
+
+Generate the site credential for `home`. The private token file holds the exact token bytes. The JSON records its digest for authentication.
+
+```sh
+CFZT_SETUP_DIR=$(mktemp -d)
+node --input-type=module - "${CFZT_SETUP_DIR:?}" "${CFZT_SUFFIX:?}" <<'JS'
+import { createHash, randomBytes } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const [directory, suffix] = process.argv.slice(2);
+const token = randomBytes(32).toString('base64url');
+const tokenSHA256 = createHash('sha256').update(token).digest('hex');
+const sites = [{ id: 'home', tokenSHA256, suffixes: [suffix], groups: [] }];
+
+writeFileSync(join(directory, 'home.token'), token, { mode: 0o600 });
+writeFileSync(join(directory, 'sites.json'), JSON.stringify(sites), { mode: 0o600 });
+JS
+```
+
+Deploy from `coordinator/`. Run the `CF_API_TOKEN` command on its own and enter the runtime token when prompted.
+
+```sh
+npm exec wrangler -- deploy --var "ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID:?}"
+```
+
+```sh
+npm exec wrangler -- secret put CF_API_TOKEN
+```
+
+```sh
+npm exec wrangler -- secret put SITES_JSON < "${CFZT_SETUP_DIR:?}/sites.json"
+```
+
+Enter the deployed HTTPS origin at this prompt.
+
+```sh
+IFS= read -r -p 'Deployed coordinator HTTPS origin: ' COORDINATOR_URL
+```
+
+Resume [Install the chart and site credentials](../docs/install.md#install-the-chart-and-site-credentials).
+
+## Configure sites
+
+`SITES_JSON` contains all site entries. Keep a secure copy for edits. Each site needs a unique `id` and token. Store the raw token in that site's Kubernetes Secret as `coordinatorToken` and its lowercase SHA-256 digest in `tokenSHA256`. To connect a second cluster, [add a backup site](#add-a-backup-site) to the existing array.
+
+This example grants two trusted sites wildcard group access within the `jellyfin.example.com` suffix. Replace the two digest placeholders with each site's distinct 64-character lowercase hexadecimal digest.
 
 ```json
 [
-  {
-    "id": "home",
-    "tokenSHA256": "<64 lowercase hexadecimal characters>",
-    "suffixes": ["example.com"],
-    "groups": ["media-dr"],
-    "policyAdmin": true,
-    "force": true,
-    "groupAdmin": true
-  },
-  {
-    "id": "backup",
-    "tokenSHA256": "<a different SHA-256 digest>",
-    "suffixes": ["media.example.com"],
-    "groups": ["media-dr"],
-    "force": true
-  }
+  { "id": "home", "tokenSHA256": "HOME_TOKEN_DIGEST", "suffixes": ["jellyfin.example.com"], "groups": ["*"] },
+  { "id": "backup", "tokenSHA256": "BACKUP_TOKEN_DIGEST", "suffixes": ["jellyfin.example.com"], "groups": ["*"] }
 ]
 ```
 
-Deploy the Worker, then install the runtime secrets with Wrangler's prompted input. Use the same `--var` on subsequent deploys. The Worker returns an error until configuration and runtime secrets are in place.
+`suffixes` authorizes each exact DNS suffix and its subdomains, including hostnames with a leading-label wildcard. Use plain DNS names in the suffix list. The optional flags default to `false`.
+
+| Flag | Grants |
+| --- | --- |
+| `policyAdmin` | Manage reusable Access policies |
+| `force` | Request emergency promotion for authorized groups |
+| `switchover` | Initiate a planned transfer from the primary site |
+| `groupAdmin` | [Retire a group's reservation](../docs/failover.md#retire-a-group) |
+
+Save the full revised array as `sites.json` in your private directory and set `CFZT_SETUP_DIR` to that directory. From `coordinator/`, upload with `npm exec wrangler -- secret put SITES_JSON < "${CFZT_SETUP_DIR:?}/sites.json"`. Invalid configuration blocks every site. Coordinate changes to a site's token digest and Kubernetes Secret because only one digest per site is active. Restart the operator if its site ID or coordinator URL changes.
+
+For [planned switchovers](../docs/switchover.md), explicitly grant `switchover` to each initiating site. If Access protects the verification endpoint, use the runbook's hostname-to-service-token mapping in the optional `SWITCHOVER_ACCESS_JSON` Worker secret.
+
+### Add a backup site
+
+From `coordinator/`, generate a separate token for `backup` and print its digest. Keep the token file private.
 
 ```sh
-npm exec wrangler -- deploy --var "ACCOUNT_ID:$CLOUDFLARE_ACCOUNT_ID"
-npm exec wrangler -- secret put CF_API_TOKEN
-npm exec wrangler -- secret put SITES_JSON
+CFZT_SETUP_DIR=$(mktemp -d)
+node --input-type=module - "${CFZT_SETUP_DIR:?}/backup.token" <<'JS'
+import { createHash, randomBytes } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+
+const token = randomBytes(32).toString('base64url');
+writeFileSync(process.argv[2], token, { mode: 0o600, flag: 'wx' });
+console.log(createHash('sha256').update(token).digest('hex'));
+JS
 ```
 
-Use the deployed HTTPS URL for `--coordinator-url` or Helm `coordinator.url`. Set the operator site ID to its entry's `id` and configure its Kubernetes Secret with `accountId` and `coordinatorToken`.
+Copy the complete current `SITES_JSON` array into `$CFZT_SETUP_DIR/sites.json` and append the `backup` entry using its new digest. Preserve every existing entry and digest. For the failover example, authorize `media-dr` and a suffix covering `jellyfin.example.com` on both sites. Keep any existing wildcard group setting. Use the upload command above for the existing Worker and save the updated array.
 
-For [planned switchovers](../docs/switchover.md), grant `"switchover": true` explicitly on each initiating site. The Worker verifies the managed CNAME and requests `/.well-known/cfzt-site` at the public hostname before and after transfer. For protected endpoints, configure the optional hostname-to-service-token mapping in `SWITCHOVER_ACCESS_JSON` with `npm exec wrangler -- secret put SWITCHOVER_ACCESS_JSON`. Use separate credentials scoped to verification and follow the endpoint contract in the runbook.
+[Install the chart and site credentials](../docs/install.md#install-the-chart-and-site-credentials) on the backup cluster. Verify its kubeconfig context and use `kubectl --context backup` and `helm --kube-context backup` if it is named `backup`. Substitute `backup.token` and `site.id=backup`, keeping the existing account ID, Worker URL, and chart version. Remove the temporary token file after storing the credential.
 
 ### Failover group access
 
-Use `"groups": []` for a standalone site or list concrete group IDs such as `"groups": ["media-dr"]` to limit which groups a site can join. To let trusted sites add failover groups through GitOps without updating the Worker secret for each group, set `"groups": ["*"]` on each participating site. `"*"` must be the sole entry. The Worker rejects partial patterns such as `"media-*"` and lists mixing `"*"` with other entries. Invalid `SITES_JSON` makes the coordinator unavailable to every site in the account.
+Use `"groups": []` for a standalone site or list group IDs such as `"groups": ["media-dr"]`. For trusted sites that can join any group within their allowed suffixes, including future groups, use `"groups": ["*"]`. The full wildcard must be the sole entry. Partial patterns such as `"media-*"` are invalid. Suffix restrictions and the separate permission flags still apply.
 
-For example, set `"groups": ["*"]` on both `home` and `backup` above, then apply an Exposure with `spec.failover.group: media-dr` and `spec.hostname: media.example.com` to both clusters. Each Exposure still needs a concrete group ID that is a lowercase RFC 1123 label of 3–63 characters. Group IDs are account-wide. Reuse an ID only for members of the same failover group on the same hostname. A wildcard grants access to every group on the site's allowed hostname suffixes, including future groups. Grant it only to sites you trust with that scope. The hostname suffixes and separate `policyAdmin`, `force`, `switchover`, and `groupAdmin` permissions still apply.
+For example, authorize `media-dr` in both `home` and `backup` and allow `jellyfin.example.com` on both. Each Exposure uses `spec.failover.group: media-dr` and `spec.hostname: jellyfin.example.com`. Use a concrete lowercase RFC 1123 label of 3–63 characters. Group IDs are account-wide. Reuse an ID only within the same group on the same hostname. See [Configure failover](../docs/failover.md#configure-both-clusters).
 
-Deploy a Worker version that supports wildcard groups before updating `SITES_JSON`. Before downgrading to an older Worker, replace each wildcard entry with the full list of concrete group IDs that site needs. Keep every ID created under wildcard access in at least one explicit list to preserve its standalone UID protection on the older Worker.
+Deploy the v0.5.2 Worker before adding wildcard entries. Before downgrading to a Worker without wildcard support, replace each wildcard with the site's full list of group IDs. Keep every ID created under wildcard access in at least one explicit list to preserve its protection against reuse as a standalone Exposure UID.
 
-## First publication with Access
+## Upgrade the Worker
 
-Upgrade the coordinator before upgrading operators that publish managed DNS for Access-enabled Exposures. The operator uses the new protected DNS operations and requires coordinator support before it can publish. [Coordinator contract](../docs/coordinator.md#protected-dns-publication)
+Use the target release checkout and the existing account, Worker name, Durable Object binding, class, and migration history. Keep the site configuration and runtime secrets. From the target checkout's `coordinator/` directory, with `CLOUDFLARE_ACCOUNT_ID` set to the existing account ID, run the same deployment command.
 
-The first managed CNAME points to the disconnected target `00000000-0000-0000-0000-000000000000.cfargotunnel.com` while Access settles. The Exposure reports `Ready=False` with reason `AccessPending`, and `status.cloudflare.dnsRecordId` stays empty during this wait. The coordinator reads back the owned Access apps, waits at least 30 seconds, and for supported browser login paths requires the expected Access login redirect before pointing DNS at the workload tunnel. The Worker observes its own request path through Cloudflare. Access enforcement can converge at different times elsewhere. DNS managed outside the operator and changes to already published CNAMEs are outside this first-publication gate.
-
-If `AccessPending` persists, inspect the owned Access apps and their policy bindings, and confirm the temporary CNAME is proxied. For a host that requires a browser login probe, check that its Cloudflare zone is active, unpaused, and configured as a full zone with no separate delegation for the hostname. Check that Cloudflare has issued a covering edge certificate and request the browser login path over HTTPS with no cookies or credentials and redirect following disabled. Expect HTTP 302 to the Access login URL for the hostname. Leave the temporary CNAME in place while diagnosing the delay. A DNS write error after an operator upgrade warrants checking the deployed Worker version and its DNS and Access permissions.
-
-## Migrate
-
-Stop every previous direct API writer for the account before handing ownership to the coordinator. List each existing failover group explicitly for its participating sites before starting operators. This reserves the group ID against use as a standalone Exposure UID until the coordinator records the group. Verify that all members of each group have matching hostname, policy and lease duration. Existing shared DNS and Access resources can be reconciled when their ownership markers match. If a group is already serving, bring up the intended owner first and verify ownership and public state before enabling its peer. Use a new force token for Manual groups. If you want wildcard access, enable it after the coordinator has recorded the existing groups. Retire old TXT records separately after confirming the migration.
-
-Legacy tunnels and account policies require explicit administrator import grants, using the exact site ID, Kubernetes UID and live resource name. Allow each existing operator-managed DNS or Access feature to reconcile while its permissions and configuration are still present. For resources created before migration, keep the Kubernetes ownership status available for cleanup, or independently verify that the expected DNS and Access resources are absent before removing the older configuration. [Migration procedure](MIGRATION.md)
-
-## Retire or move a reservation
-
-Deleting a standalone Exposure releases its hostname after the coordinator verifies cleanup. A newly created Exposure can then claim the hostname. A released UID cannot claim it again. Deleting the current owner of a failover group releases its lease after cleanup. The coordinator retains the epoch and group reservation so another configured member of the same group can acquire safely.
-
-To give a released hostname to another group or a standalone Exposure, first stop reconciling the old group and clean up its managed DNS and Access resources. A group administrator can execute `Groups.Unreserve` once the lease has been released or expired. Set both checks for features used before migration so that old assets are included. The Worker always verifies resource families it recorded. If the API credential lacks permissions for an unused feature, omit that feature's check. A successful unreserve retires the old group and hostname pairing. Use a new group ID to reuse that hostname in a future failover group.
-
-Send this envelope as an authorized `POST /v1/execute` request to the coordinator using the administrator site's bearer token. `UID` in this administrative request is an operation label. Use the actual account, site, hostname and group values.
-
-```json
-{
-  "AccountID": "<account-id>",
-  "SiteID": "home",
-  "Op": "Groups.Unreserve",
-  "Scope": {
-    "Kind": "Exposure",
-    "UID": "group-retirement",
-    "Hostname": "media.example.com",
-    "Group": "media-dr"
-  },
-  "Input": { "CheckDNS": true, "CheckAccess": true }
-}
+```sh
+npm ci
+npm exec wrangler -- deploy --var "ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID:?}"
 ```
 
-## Failure handling
-
-The coordinator serializes operations for an account through a bounded queue. Lease decisions and inspections have reserved queue space and get priority for up to four consecutive operations. A group acquisition can wait behind a Cloudflare request that has already started. Each later public write checks the current ownership epoch. An expired last owner can delete its shared resources until another acquisition replaces its epoch. Reconciliation reads live Cloudflare state before retrying an ambiguous mutation. Cloudflare's management API applies writes externally, so a request whose response was interrupted can still finish there. Verify public state after control-plane interruptions and keep application-level writer fencing where the workload needs it.
+For troubleshooting, see [protected DNS publication](../docs/access.md#first-publication-and-recovery) and [coordinator operating limits](../docs/coordinator.md#operating-limits).
