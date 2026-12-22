@@ -1,44 +1,39 @@
 ---
 name: cfzt-cr-authoring
-description: Create, review, or validate CFZT operator Kubernetes YAML and GitOps manifests for cfzt.reid.ee/v1alpha1 resources. Use when working with CloudflareTunnel, CloudflareExposure, CloudflareAccessPolicy, CloudflareTunnelRoute, Cloudflare Access policy binding by UUID or managed policy name, Service or HTTPRoute sourceRef, external origins, DNS opt-out, cloudflared hostNetwork, private tunnel CIDR routes, or active-passive multi-cluster DR failover (spec.failover, force-promote).
+description: Create, review, or validate cfzt.reid.ee/v1alpha1 Kubernetes manifests for tunnels, Exposures, Exposure profiles, Access applications and reusable policies, Service and Gateway API sources, external origins, private CIDR routes, failover and planned switchovers.
 ---
 
-# CFZT CR Authoring
+# Author CFZT manifests
 
 Use this skill to produce accurate `cfzt.reid.ee/v1alpha1` manifests for the CFZT operator.
 
 ## Workflow
 
-1. Identify the requested outcome and emit the minimal CR set:
-   - Public hostname through a tunnel: `CloudflareTunnel` if missing, plus one `CloudflareExposure`.
-   - Reusable Cloudflare Access rules: `CloudflareAccessPolicy`, then `CloudflareExposure.spec.access.policyRef.name`.
-   - Private network routing: `CloudflareTunnelRoute` referencing an existing tunnel.
-   - Active-passive multi-cluster DR uses matching `CloudflareExposure` manifests with the same `spec.failover.group` and a site-owned `CloudflareTunnel` in each cluster. Use the same Helm `coordinator.url` in every cluster and register a distinct `site.id` per cluster.
-2. Prefer the current repo implementation when available:
-   - Use `api/v1alpha1/*_types.go` as the field contract.
-   - Use `README.md` examples as public-facing examples.
-   - Treat older spec prose as secondary if it disagrees with implemented structs.
-3. Emit plain Kubernetes YAML only. Do not include agent-only wrappers such as `rtk` in user-facing manifests or commands.
-4. Include `metadata.namespace` only on namespaced resources. `CloudflareExposure` is namespaced; the other CFZT CRDs are cluster-scoped.
-5. Avoid unsupported APIs: annotations as the user interface, Ingress source, WARP policy management, Cloudflare Gateway policy management, private DNS management, broad DNS management, validating webhooks, conversion webhooks, and generic Cloudflare resource management.
+1. Choose the CRs for the requested outcome.
+   - For a hostname, use one `CloudflareExposure` and create a `CloudflareTunnel` if needed. Configure Access for protected hostnames.
+   - For a reusable policy managed by Kubernetes, use `CloudflareAccessPolicy` and bind its name in each Exposure's Access application. Use `CloudflareExposureProfile` for shared origin, health or Access requirements.
+   - For a private network, use `CloudflareTunnelRoute` on an existing tunnel.
+   - For multi-cluster failover, use matching Exposures with the same group and hostname and one site-owned tunnel per cluster. Configure one coordinator URL and a distinct site ID per cluster. Use `CloudflareFailoverRequest` on the current primary for a planned switchover.
+2. When the repository is available, verify field shape and defaults against `api/v1alpha1/*_types.go` and the Helm CRDs for the target release. Use the publishing, Access, Gateway API and failover guides in `docs/` for current examples.
+3. Use plain Kubernetes YAML and commands. Set `metadata.namespace` on `CloudflareExposure`, `CloudflareExposureProfile`, and `CloudflareFailoverRequest`. The remaining CFZT kinds are cluster-scoped.
 
 ## References
 
-Load only what is needed:
+Load the relevant reference.
 
-- `references/crd-contract.md`: resource scopes, ownership, conditions, deletion, and upgrade behavior.
-- `references/field-rules.md`: required fields, defaults, validation rules, immutability, and gotchas.
-- `references/recipes.md`: copy-ready examples for common tunnel, exposure, policy, sourceRef, external-origin, DNS opt-out, and route cases.
+- [CRD contract](references/crd-contract.md) covers scope, ownership, conditions, deletion and upgrades.
+- [Field rules](references/field-rules.md) covers required fields, defaults, validation and immutability.
+- [Recipes](references/recipes.md) provides example manifests.
 
-## Authoring Checks
+## Authoring checks
 
-Before returning manifests:
+Check the manifests before returning them.
 
 - Confirm `apiVersion: cfzt.reid.ee/v1alpha1` on every CFZT CR.
-- Confirm Access-enabled Exposures set exactly one of `policyRef.uuid` or `policyRef.name`.
-- Confirm Service `sourceRef` examples keep `hostname` and set at least `origin.protocol`.
-- Confirm HTTPRoute `sourceRef` examples keep explicit `origin`.
-- Confirm LAN/external-origin examples account for reachability, usually by setting `CloudflareTunnel.spec.cloudflared.hostNetwork: true` when node networking is required.
+- Confirm Access-enabled Exposures have an explicit hostname and at least one application. Set exactly one of `policyRef.uuid` or `policyRef.name` in each `spec.access.applications[].policies[]` entry.
+- Confirm Service sources include `hostname` and set `origin.port` for a multiport Service. The protocol defaults to HTTP for Service sources.
+- Confirm Gateway API sources use served v1 kinds and the requested routing mode. Use `Gateway` to preserve listener routing and security controls. `Backend` sends traffic directly to the backend. An HTTPRoute source with mode omitted requires an explicit origin and skips attachment checks.
+- Confirm the configured origin is reachable from the connectors. Set `spec.cloudflared.hostNetwork: true` on the tunnel if the connectors need node networking.
 - Confirm route examples use one CIDR in `spec.network` and omit `virtualNetworkId` unless a non-default Cloudflare VNet UUID is intentionally required.
 - Confirm referenced credential Secrets supply `accountId` and `coordinatorToken`, or map the matching keys in `spec.credentialsSecretRef.keys`.
 - Confirm failover Exposures set `spec.failover.group` (RFC 1123 label, 3–63 chars), reference a tunnel with `dns.manage: true` (the default), and use a unique group within the cluster. Match the hostname and group across sites. Emit the `cfzt.reid.ee/force-promote` annotation only with a fresh token value for a requested promotion.

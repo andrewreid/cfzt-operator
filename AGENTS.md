@@ -4,8 +4,7 @@ This Go/Kubebuilder operator publishes workloads through Cloudflare Tunnel and A
 
 ## Where to look
 
-- [spec.md](spec.md) defines the product scope and architecture decisions. Read the sections relevant to the task and verify current behaviour in code and tests. Surface conflicts with an existing decision before changing it.
-- [docs/plan.md](docs/plan.md) records implementation progress. Use it when resuming planned work.
+- [docs/architecture.md](docs/architecture.md) defines the architecture and reconciliation decisions. Read the sections relevant to the task and verify current behaviour in code and tests. Surface conflicts with an existing decision before changing it.
 - [docs/testing.md](docs/testing.md) describes local envtest, deployment checks, and live Cloudflare smoke tests. The [Makefile](Makefile) and [CI workflows](.github/workflows/) define the commands.
 - Start with `api/v1alpha1/` for the CRDs, `internal/controller/` for reconciliation, `internal/cloudflare/` for the SDK boundary and fake, and `charts/cfzt-operator/` for deployment.
 

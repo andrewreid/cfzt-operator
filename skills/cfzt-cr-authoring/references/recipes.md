@@ -1,4 +1,4 @@
-# CFZT Recipes
+# CFZT recipes
 
 Replace example names, namespaces, hostnames, and IDs before use.
 
@@ -19,7 +19,7 @@ spec:
     namespace: cfzt-system
 ```
 
-## Public Exposure Without Access
+## Public Exposure without Access
 
 ```yaml
 apiVersion: cfzt.reid.ee/v1alpha1
@@ -39,7 +39,7 @@ spec:
     enabled: false
 ```
 
-## Exposure With Existing Access Policy UUID
+## Exposure with an existing Access policy UUID
 
 ```yaml
 apiVersion: cfzt.reid.ee/v1alpha1
@@ -57,11 +57,17 @@ spec:
     port: 8096
   access:
     enabled: true
-    policyRef:
-      uuid: 00000000-0000-4000-8000-000000000001
+    applications:
+      - name: root
+        domains: [jellyfin.example.com]
+        policies:
+          - policyRef:
+              uuid: 00000000-0000-4000-8000-000000000001
 ```
 
-## Managed Access Policy And Exposure
+## Managed Access policy and Exposure
+
+Grant the site coordinator `policyAdmin` permission before applying the policy.
 
 ```yaml
 apiVersion: cfzt.reid.ee/v1alpha1
@@ -94,13 +100,17 @@ spec:
     port: 8096
   access:
     enabled: true
-    policyRef:
-      name: family-only
+    applications:
+      - name: root
+        domains: [jellyfin.example.com]
+        policies:
+          - policyRef:
+              name: family-only
 ```
 
-## Service sourceRef Exposure
+## Exposure with a Service source
 
-Use this when a same-namespace Service has exactly one port. The Exposure still needs `hostname`; the Service can derive origin host and port.
+Use this when a same-namespace Service has exactly one port. The Exposure still needs `hostname`. The Service supplies its host and port, and the protocol defaults to HTTP.
 
 ```yaml
 apiVersion: cfzt.reid.ee/v1alpha1
@@ -122,9 +132,9 @@ spec:
     enabled: false
 ```
 
-## HTTPRoute sourceRef Exposure
+## Exposure through a Gateway listener
 
-Use this when the Gateway API CRD is installed before the operator starts and the route has exactly one hostname. Keep explicit origin fields.
+Use a same-namespace HTTPRoute that has an accepted attachment to the HTTP listener `web` for `jellyfin.example.com`. Install the served Gateway API v1 CRDs before starting the operator. If the listener Service cannot be inferred, set a trusted `origin.host` reachable from the connectors.
 
 ```yaml
 apiVersion: cfzt.reid.ee/v1alpha1
@@ -133,21 +143,22 @@ metadata:
   name: jellyfin
   namespace: media
 spec:
+  hostname: jellyfin.example.com
   tunnelRef:
     name: homelab
   sourceRef:
     apiVersion: gateway.networking.k8s.io/v1
     kind: HTTPRoute
     name: jellyfin
+    sectionName: web
   origin:
+    routingMode: Gateway
     protocol: http
-    host: jellyfin.media.svc.cluster.local
-    port: 8096
   access:
     enabled: false
 ```
 
-## External LAN Origin With hostNetwork
+## External LAN origin using hostNetwork
 
 Use `hostNetwork: true` when cloudflared pods need node networking to reach a LAN target.
 
@@ -179,13 +190,17 @@ spec:
     port: 8123
   access:
     enabled: true
-    policyRef:
-      name: family-only
+    applications:
+      - name: root
+        domains: [ha.example.com]
+        policies:
+          - policyRef:
+              name: family-only
 ```
 
-## DNS Opt-Out Tunnel
+## Tunnel with externally managed DNS
 
-When `dns.manage: false`, Exposures still publish tunnel ingress rules and Access apps, but the operator creates no DNS records. DNS must be managed elsewhere.
+Set `dns.manage: false` to manage DNS separately. The operator still manages ingress and configured Access apps. Confirm protection before making the route reachable through external DNS.
 
 ```yaml
 apiVersion: cfzt.reid.ee/v1alpha1
@@ -193,7 +208,7 @@ kind: CloudflareTunnel
 metadata:
   name: homelab-external-dns
 spec:
-  tunnelName: homelab-rke2
+  tunnelName: homelab-external-dns
   credentialsSecretRef:
     name: cloudflare-credentials
   dns:
@@ -202,7 +217,7 @@ spec:
     namespace: cfzt-system
 ```
 
-## Private CIDR Route
+## Private CIDR route
 
 ```yaml
 apiVersion: cfzt.reid.ee/v1alpha1
@@ -216,7 +231,7 @@ spec:
   comment: homelab LAN
 ```
 
-## Private CIDR Route With Explicit VNet
+## Private CIDR route with an explicit VNet
 
 ```yaml
 apiVersion: cfzt.reid.ee/v1alpha1
@@ -231,7 +246,7 @@ spec:
   comment: homelab LAN
 ```
 
-## DR Failover Exposure (two clusters)
+## Failover Exposure across two clusters
 
 Apply the same hostname and `spec.failover.group` in both clusters. Set `tunnelRef.name` to each site's own `CloudflareTunnel` with `dns.manage: true`. Set Helm `coordinator.url` to the same Worker and register a distinct `site.id` per cluster. Configure coordinator access to the group and hostname for both sites.
 
@@ -253,7 +268,15 @@ spec:
     port: 8096
   failover:
     group: jellyfin-dr         # same in every cluster
-    leaseSeconds: 60           # optional; default 60, min 30, max 600
+    leaseSeconds: 60
+  access:
+    enabled: true
+    applications:
+      - name: root
+        domains: [jellyfin.example.com]
+        policies:
+          - policyRef:
+              uuid: 00000000-0000-4000-8000-000000000001
 ```
 
 For a standby authorized to force-promote, use a fresh annotation token for each promotion.
@@ -261,4 +284,39 @@ For a standby authorized to force-promote, use a fresh annotation token for each
 ```sh
 kubectl annotate cfe jellyfin -n media \
   cfzt.reid.ee/force-promote="$(date +%s)" --overwrite
+```
+
+## Profile with Access and origin requirements
+
+For HTTPS Exposures in `media`, set `spec.profileRef.name: private-media`, provide an HTTPS origin, and bind an Access application covering the bare hostname.
+
+```yaml
+apiVersion: cfzt.reid.ee/v1alpha1
+kind: CloudflareExposureProfile
+metadata:
+  name: private-media
+  namespace: media
+spec:
+  origin:
+    tls:
+      verify: true
+  requireAccess: true
+```
+
+## Planned switchover
+
+Create this on the currently serving HealthAware primary after configuring the coordinator's switchover permission and public site identity verification. The target needs current promotion evidence.
+
+```yaml
+apiVersion: cfzt.reid.ee/v1alpha1
+kind: CloudflareFailoverRequest
+metadata:
+  name: jellyfin-to-backup
+  namespace: media
+spec:
+  exposureRef:
+    name: jellyfin
+  operation: Switchover
+  targetSite: backup
+  timeout: 5m
 ```

@@ -1,40 +1,39 @@
-# CFZT Field Rules
+# CFZT field rules
 
 Use these rules when authoring or reviewing manifests.
 
 ## CloudflareTunnel
 
-Required:
+Required fields
 
-- `spec.tunnelName`: Cloudflare-side tunnel name. Immutable.
-- `spec.credentialsSecretRef.name`: Secret name holding coordinator credentials for this site.
+- Set the immutable Cloudflare tunnel name in `spec.tunnelName`.
+- Set `spec.credentialsSecretRef.name` to the Secret holding the site's coordinator credentials.
 
-Defaults and options:
+Defaults and options
 
 - `spec.credentialsSecretRef.keys.accountId` defaults to `accountId`.
 - `spec.credentialsSecretRef.keys.coordinatorToken` defaults to `coordinatorToken`.
-- `spec.dns.manage` defaults to `true`. Set `false` to create no DNS records for Exposures on this tunnel.
+- `spec.dns.manage` defaults to `true`. Set `false` when you manage DNS separately. Confirm Access enforcement before making the tunnel reachable through externally managed DNS.
 - `spec.cloudflared.namespace` defaults to `cfzt-system`. This is also where the credentials Secret is read and the token Secret and DaemonSet are managed.
-- `spec.cloudflared.image` may override the pinned default but must not end in `:latest`.
+- To override the pinned `spec.cloudflared.image`, use a version tag or digest.
 - `spec.cloudflared.hostNetwork: true` is useful when `cloudflared` must reach LAN origins via node networking.
 - `resources`, `nodeSelector`, `tolerations`, and `affinity` are supported for the `cloudflared` DaemonSet.
 
-Do not include a namespace on `CloudflareTunnel`.
+`CloudflareTunnel` is cluster-scoped.
 
 ## CloudflareExposure
 
-Required:
+Required fields
 
-- `metadata.namespace`: Exposures are namespaced.
-- `spec.tunnelRef.name`: referenced `CloudflareTunnel`. Immutable.
-- `spec.hostname`: required unless derived from `sourceRef.kind: HTTPRoute`.
-- `spec.origin.protocol`, `host`, and `port`: required unless `sourceRef.kind: Service` can derive host and port.
+- Set `metadata.namespace` and `spec.tunnelRef.name`.
+- Set `spec.hostname` unless Access is disabled and an eligible Gateway API source can derive a single hostname. Native Gateway API routing requires a concrete hostname. Other origin types accept one leading wildcard label with at least two labels after it.
+- Set `spec.origin.protocol`, `host`, and `port` for an explicit origin. A Service or native Gateway API source can supply the destination.
 
 Origin trust and HTTP options
 
 - Explicitly set `spec.origin.protocol` to `https` for TLS, HTTP/2 or TLS handshake options. Use a bare IP or DNS name as the host.
 - Prefer the default `tls.verify: true`. Set `tls.serverName` for a certificate naming a different DNS host. Set `http.hostHeader` independently for virtual hosting.
-- Reference PEM CA certificates using `tls.caBundleRef.name` in the Exposure namespace. The selected key defaults to `ca.crt`. Do not supply a file path, private key, leaf certificate or CA reference with verification disabled.
+- With verification enabled, use `tls.caBundleRef.name` to select a ConfigMap containing PEM CA certificates in the Exposure namespace. The selected key defaults to `ca.crt`.
 - Use `http.http2: true` only for HTTPS. Use whole seconds from 1 to 3600 for `timeouts.connect` and `timeouts.tlsHandshake`.
 
 Application health
@@ -43,66 +42,69 @@ Application health
 - `interval` defaults to 15s and `timeout` to 5s. Use whole seconds and keep timeout at most the interval. Both thresholds default to three consecutive rounds.
 - Checks affect readiness. Automatic and Manual elections remain independent of the results. Keep workloads requiring manual recovery on Manual.
 
-Access:
+Access and sources
 
 - `spec.access.enabled` defaults to `false`.
-- If `access.enabled: true`, set exactly one of:
-  - `spec.access.policyRef.uuid`: existing Cloudflare Access policy UUID.
-  - `spec.access.policyRef.name`: managed `CloudflareAccessPolicy.metadata.name`.
-- Do not set both `uuid` and `name`. Do not omit both when Access is enabled.
+- With Access enabled, declare an explicit hostname and one to three `spec.access.applications` entries keyed by `name`. Each has one to three ordered `domains` under the Exposure hostname and one to three ordered `policies`. The first domain is the primary domain. A bare hostname and `hostname/*` count as duplicate coverage.
+- Each `policies[]` entry uses `policyRef.uuid` for an existing Cloudflare policy or `policyRef.name` for a managed `CloudflareAccessPolicy`. Use exactly one of these fields per binding.
+- Use same-namespace sources. A `Service` source with `apiVersion: v1` defaults the protocol to HTTP and the host to the Service DNS name. It fills in `origin.port` for a single-port Service. Use the Service port for an explicit setting.
+- A `Gateway`, `HTTPRoute`, or `TLSRoute` source uses `apiVersion: gateway.networking.k8s.io/v1`. Install the applicable Gateway API CRDs before starting the operator. Use `origin.routingMode: Gateway` to select a listener. An `HTTPRoute` or `TLSRoute` can use `Backend` to resolve a Service backend directly. This bypasses Gateway routing, filters and authorization.
+- Native modes require `origin.protocol`. Use HTTPS for TLSRoute. Use `sourceRef.sectionName` to disambiguate the listener. For `Backend`, an explicit destination requires both `origin.host` and `origin.port`. For `Gateway`, any explicit port must match the listener. With mode omitted, an HTTPRoute source can derive the hostname but needs a fully explicit origin and skips attachment checks.
+- The operator sets an owner reference on the Exposure, so deleting the source can trigger Exposure cleanup.
 
-Source refs:
-
-- `sourceRef` is immutable.
-- `sourceRef.kind: Service` requires `apiVersion: v1`; it can derive `origin.host` and `origin.port` only for a same-namespace Service with exactly one port. Keep `spec.hostname`; set at least `origin.protocol`.
-- `sourceRef.kind: HTTPRoute` requires `apiVersion: gateway.networking.k8s.io/v1`; it can derive hostname from a single route hostname. Keep explicit `origin.protocol`, `origin.host`, and `origin.port`.
-- Same-namespace sourceRefs get ownerReferences, so deleting the source can garbage-collect the Exposure and trigger Cloudflare cleanup.
-
-Immutable fields:
+Immutable fields
 
 - `spec.tunnelRef.name`
 - `spec.sourceRef`
-- `spec.hostname`, except when it was initially omitted and derived from an HTTPRoute sourceRef
+- `spec.hostname`, except when it is first derived from an eligible Gateway API source
 - Failover membership, including whether `spec.failover` exists and its `group`
 
-Failover:
+Failover
 
 - `spec.failover` opts the Exposure into active-passive multi-cluster DR. Omit it for normal single-cluster Exposures.
-- `spec.failover.group`: required when the block is present. RFC 1123 label, 3–63 chars. The cross-cluster identity of one logical exposure; apply the same group in every participating cluster. Do not derive it from the hostname.
+- Set `spec.failover.group` to the cross-cluster identity of one logical Exposure. Use the same RFC 1123 label of 3–63 characters in every participating cluster.
 - `spec.failover.leaseSeconds` sets the coordinator lease duration. The primary renews after half the interval. The default is 60 seconds, with a range of 30 to 600.
 - `spec.failover.promotionPolicy` defaults to `Automatic`. Choose `Manual` to require an explicit promotion even for the first primary.
-- `HealthAware` requires `spec.healthCheck` and always enforces matching configuration. For observation only, add `failover.health` under Manual or Automatic with the same probe. `healthyFor` and `unhealthyFor` default to 30s and 60s. Only HealthAware supports `priority` (0–1000), `failback.policy: Manual`, `cooldown` (10m by default) and `maintenance` (blocks acquisition). All hold and cooldown fields accept 1s through 24h in whole seconds.
+- `HealthAware` requires an effective health check, inline or from a profile, and always enforces matching configuration. Under Manual or Automatic, use `failover.health` and a health check to observe sustained health without automatic health-based decisions. `healthyFor` and `unhealthyFor` default to 30s and 60s. Only HealthAware supports `priority` (0–1000), `failback.policy: Manual`, `cooldown` (10m by default) and `maintenance` (blocks acquisition). All hold and cooldown fields accept 1s through 24h in whole seconds.
 - `spec.failover.configurationPolicy` defaults to `Observe`. Choose `RequireMatch` only with a compatible coordinator and a planned bootstrap or live primary migration. Check `status.promotion`. A protected group stays protected through lease expiry and release.
 - `spec.failover.readinessGates` supports up to eight allowlisted same-namespace conditions. Supply `apiVersion`, `kind`, `name`, `condition` and optionally `status` ("True" or "False"), `maxAge` (default 5m), and `maxDataAge`. Require a trusted source with an explicit probe or heartbeat timestamp and, for data age, `lastVerifiedTime`. Every gate must pass even for force promotion.
-- Status: `status.failover` reports `role` (`Primary`/`Standby`/`Unknown`), `siteId`, `leaseOwner`, `leaseExpiresAt`, and `lastForcePromoteToken`. The `Role` print column shows the role.
+- Check `status.failover` for the role (`Primary`, `Standby` or `Unknown`), site, lease owner, expiry and last accepted force token.
 - The referenced tunnel needs `dns.manage: true` and the group must be unique within the cluster. Register each cluster's Helm `site.id` with the same coordinator and give it access to the group and hostname.
 - To promote a site, set `cfzt.reid.ee/force-promote` to a fresh token such as a timestamp. The coordinator must authorize the site to force-promote and accepts each token once per site and group.
 
+## CloudflareExposureProfile
+
+- Match the consumer's namespace and set `spec.profileRef.name` on the Exposure.
+- Configure at least one of `origin`, `healthCheck`, or `requireAccess: true`.
+- `origin.tls` requires verified HTTPS. A profile CA reference fixes the ConfigMap and key. `origin.timeouts` supplies per-field defaults, and inline values take precedence.
+- A profile supplies the whole `healthCheck` when the Exposure omits it. An inline check replaces the profile check.
+- `requireAccess: true` requires an Access application including the bare hostname and policy bindings. Named policies must be Ready for their current generation.
+
 ## CloudflareAccessPolicy
 
-Required:
+Required fields
 
 - `spec.credentialsSecretRef.name`
 - `spec.credentialsSecretRef.namespace`
-- `spec.decision`: one of `allow`, `deny`, `bypass`, `non_identity`.
-- `spec.rules`: at least one item across `include`, `exclude`, or `require`.
+- Set `spec.decision` to `allow`, `deny`, `bypass`, or `non_identity`.
+- Set at least one item across `spec.rules.include`, `exclude` or `require`.
 
-Defaults and options:
+Defaults and options
 
 - `spec.credentialsSecretRef.keys.accountId` defaults to `accountId`.
 - `spec.credentialsSecretRef.keys.coordinatorToken` defaults to `coordinatorToken`. Give the corresponding site `policyAdmin` in the coordinator to manage Access policies.
 - `spec.policyName` is optional and immutable. If omitted, the base name defaults to `metadata.name`.
 - Cloudflare-side policy name is always `<base>-cfzt`.
 - `spec.sessionDuration` uses values like `30m`, `24h`, `7d`, or `1mo`.
-- `spec.purposeJustification.required` defaults to `false`; `prompt` is optional.
+- `spec.purposeJustification.required` defaults to `false`. The `prompt` is optional.
 
-Rule groups:
+Rule groups
 
-- `include`: any-of match.
-- `exclude`: none-of match.
-- `require`: all-of match.
+- `include` matches when any item matches.
+- `exclude` requires that none of its items match.
+- `require` requires all items to match.
 
-Each rule item must set exactly one discriminator:
+Set exactly one of these selectors in each rule item.
 
 - `email`
 - `emailDomain`
@@ -111,20 +113,26 @@ Each rule item must set exactly one discriminator:
 - `serviceToken`
 - `geoCountryCode`
 
-Do not include a namespace on `CloudflareAccessPolicy`; only its credentials reference carries a namespace.
+`CloudflareAccessPolicy` is cluster-scoped. Set the credentials namespace in `spec.credentialsSecretRef`.
 
 ## CloudflareTunnelRoute
 
-Required:
+Required fields
 
-- `spec.tunnelRef.name`: referenced `CloudflareTunnel`. Immutable.
-- `spec.network`: exactly one IPv4 or IPv6 CIDR.
+- Set the immutable `spec.tunnelRef.name` to the referenced `CloudflareTunnel`.
+- Set `spec.network` to one IPv4 or IPv6 CIDR.
 
-Defaults and options:
+Defaults and options
 
 - Omit `spec.virtualNetworkId` to let Cloudflare use the account default VNet. The operator omits Cloudflare's `virtual_network_id` in this case.
 - Set `spec.virtualNetworkId` only when intentionally targeting a specific Cloudflare VNet UUID.
 - Once a non-empty VNet is set, clearing it is invalid. Delete and recreate the route to return to the account default VNet.
 - `spec.comment` is optional user text appended after the ownership tag and is limited to 34 characters.
 
-Do not include a namespace on `CloudflareTunnelRoute`.
+`CloudflareTunnelRoute` is cluster-scoped.
+
+## CloudflareFailoverRequest
+
+- Create the request on the currently serving HealthAware primary, in the namespace of `spec.exposureRef.name`. The Exposure needs a concrete hostname and managed DNS.
+- Set `spec.operation: Switchover` and `spec.targetSite` to a distinct, eligible site. The source site needs coordinator `switchover` permission and public site identity verification configured.
+- `spec.timeout` defaults to `5m`. Use a whole-second duration from `30s` to `1h`. The request spec is immutable. Check `status.phase` for `Succeeded` before taking the source offline.
