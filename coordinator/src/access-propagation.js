@@ -17,33 +17,33 @@ async function policyDecision(env, reads, policy) {
 }
 
 function loginRedirect(response, hostname, aud) {
-  if (response.redirected || response.status !== 302) return false;
+  if (response.redirected || response.status !== 302) return undefined;
   const location = new URL(response.headers.get("Location"));
   const kids = location.searchParams.getAll("kid");
-  return location.protocol === "https:" && accessIssuer.test(location.hostname)
+  if (location.protocol === "https:" && accessIssuer.test(location.hostname)
     && !location.port && !location.username && !location.password && !location.hash
     && location.pathname === `/cdn-cgi/access/login/${hostname}`
-    && kids.length === 1 && kids[0] === aud;
+    && kids.length === 1 && kids[0] === aud) return location.hostname.split(".")[0];
 }
 
 async function challenge(url, aud, signal) {
   try {
-    if (signal.aborted) return false;
+    if (signal.aborted) return undefined;
     url.searchParams.set("cfzt-probe", crypto.randomUUID());
     const response = await fetch(url, {
       method: "GET", redirect: "manual", cache: "no-store", credentials: "omit", signal,
     });
     void response.body?.cancel().catch(() => {});
-    return !signal.aborted && loginRedirect(response, url.hostname, aud);
+    if (!signal.aborted) return loginRedirect(response, url.hostname, aud);
   } catch {
     // Upstream errors and redirects can contain sensitive details.
-    return false;
+    return undefined;
   }
 }
 
 // The caller verifies the owned app set and that the authorized hostname has a
 // proxied CNAME to the disconnected tunnel, then waits for the propagation floor.
-export async function accessChallengesReady(env, hostname, apps, authorizeProbes) {
+export async function accessChallengesReady(env, hostname, apps, authorizeProbes, {observeTeam, probePrefixes = false, rejectUnmanagedBypass = false} = {}) {
   try {
     if (canonicalHostname(hostname) !== hostname || hostname.startsWith("*.") || /^[\d.]+$/.test(hostname)) return false;
     const origin = new URL(`https://${hostname}`);
@@ -62,6 +62,7 @@ export async function accessChallengesReady(env, hostname, apps, authorizeProbes
         if (!policyDecisions.has(decision)) return false;
         decisions.add(decision);
       }
+      if (rejectUnmanagedBypass && decisions.has("bypass") && !app.public) return false;
       // Bypass and Service Auth precede Allow. This anonymous request can match
       // those policies, and a deny-only app has no browser login to prove.
       const needsLogin = decisions.has("allow") && !decisions.has("bypass") && !decisions.has("non_identity");
@@ -88,6 +89,12 @@ export async function accessChallengesReady(env, hostname, apps, authorizeProbes
         const previous = targets.get(url.pathname);
         if (previous && previous.app !== app) return false;
         targets.set(url.pathname, target);
+        if (probePrefixes && needsLogin) {
+          const child = new URL(origin);
+          child.pathname = `${path}/cfzt-access-${crypto.randomUUID()}`;
+          if (targets.has(child.pathname)) return false;
+          targets.set(child.pathname, {url: child, app, needsLogin});
+        }
       }
     }
 
@@ -108,11 +115,17 @@ export async function accessChallengesReady(env, hostname, apps, authorizeProbes
     const remaining = deadline - Date.now();
     if (remaining <= 0) return false;
     const signal = AbortSignal.timeout(remaining);
+    let teamName;
     for (let index = 0; index < probes.length; index += probeConcurrency) {
       const responses = await Promise.all(probes.slice(index, index + probeConcurrency)
         .map(({ url, app }) => challenge(url, app.aud, signal)));
       if (!responses.every(Boolean)) return false;
+      if (observeTeam) {
+        teamName ??= responses[0];
+        if (!responses.every((team) => team === teamName)) return false;
+      }
     }
+    if (observeTeam) observeTeam(teamName);
     return Date.now() < deadline;
   } catch {
     return false;

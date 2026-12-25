@@ -37,8 +37,16 @@ var errTunnelCAPruningPending = errors.New("waiting for cloudflared pods to rele
 func (r *CloudflareTunnelReconciler) stageTunnelCAs(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, token string, desired map[string][]byte, probe *workload.OriginProbe) (rotated, ready, hasExtraPaths bool, err error) {
 	bundles := make(map[string][]byte, len(desired))
 	for _, route := range tunnel.Status.Routes {
+		if route.AccessBlocked {
+			continue
+		}
 		if route.CAHash != "" {
 			bundles[route.CAHash] = nil
+		}
+		for _, path := range route.PathOrigins {
+			if path.CAHash != "" {
+				bundles[path.CAHash] = nil
+			}
 		}
 	}
 	if len(desired) != 0 || len(bundles) != 0 {

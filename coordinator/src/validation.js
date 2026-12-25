@@ -1,7 +1,7 @@
 import { Fault } from "./fault.js";
 
 const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$(?![\s\S])/;
 
 export function isID(value) {
   return typeof value === "string" && identifier.test(value);

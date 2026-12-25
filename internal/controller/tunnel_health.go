@@ -32,7 +32,8 @@ var errForeignProbeSecret = errors.New("origin probe Secret is not owned by this
 
 func tunnelProbeEnabled(exposures []cfztv1alpha1.CloudflareExposure, withdrawn map[types.UID]bool) bool {
 	return slices.ContainsFunc(exposures, func(exposure cfztv1alpha1.CloudflareExposure) bool {
-		return exposure.DeletionTimestamp.IsZero() && !withdrawn[exposure.UID] && exposure.Spec.HealthCheck != nil
+		return exposure.DeletionTimestamp.IsZero() && !withdrawn[exposure.UID] &&
+			(exposure.Spec.HealthCheck != nil || slices.ContainsFunc(exposure.Spec.Routes, func(route cfztv1alpha1.ExposureRoute) bool { return route.HealthCheck != nil }))
 	})
 }
 

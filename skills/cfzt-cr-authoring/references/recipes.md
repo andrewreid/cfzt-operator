@@ -108,6 +108,35 @@ spec:
               name: family-only
 ```
 
+## Route paths to two Services
+
+Use these fields under `spec` on a new Exposure with the v0.6 API and a tunnel with managed DNS. Bind existing reusable policies by name as shown or use `policyRef.uuid`. The hostname policy covers unmatched paths, `/test` uses `family-only`, and `/poop` uses `administrators`. Without a fallback origin, unmatched paths cannot reach a backend. [Full manifest and verification](../../../docs/path-routing.md)
+
+```yaml
+hostname: cloud.example.com
+tunnelRef:
+  name: homelab
+access:
+  enabled: true
+  policies:
+    - policyRef: {name: deny-everyone}
+routes:
+  - name: test
+    match: {pathPrefix: /test}
+    origin: {protocol: http, host: backend-service.applications.svc.cluster.local, port: 8080}
+    access:
+      policies:
+        - policyRef: {name: family-only}
+  - name: poop
+    match: {pathPrefix: /poop}
+    origin: {protocol: http, host: another-backend-service.applications.svc.cluster.local, port: 4040}
+    access:
+      policies:
+        - policyRef: {name: administrators}
+```
+
+For health checks, add `healthCheck` under each route or supply the default through `profileRef`. Read results in `status.routeHealth`. [Routed health and failover](../../../docs/path-routing.md#check-health-and-configure-failover)
+
 ## Exposure with a Service source
 
 Use this when a same-namespace Service has exactly one port. The Exposure still needs `hostname`. The Service supplies its host and port, and the protocol defaults to HTTP.

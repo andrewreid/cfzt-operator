@@ -237,7 +237,7 @@ func (r *CloudflareExposureReconciler) waitForIngress(ctx context.Context, expos
 		}
 		requeue.RequeueAfter = min(requeue.RequeueAfter, failoverRequeueAfter(state, leaseSeconds))
 	}
-	if state.Owner != "" && state.Owner != r.SiteID {
+	if state.Owner != "" && state.Owner != r.SiteID || protectedPathExposure(exposure) && state.Action == cloudflare.FailoverAwaitingPromotion {
 		role = roleStandby
 		r.recordStandbyTransition(exposure)
 	}
@@ -386,7 +386,7 @@ func (r *CloudflareExposureReconciler) setFailoverStatus(ctx context.Context, ex
 		promotion.apply(latest)
 		now := r.promotionTime(latest)
 		setPromotionConditions(latest, now)
-		if latest.Spec.HealthCheck == nil {
+		if !hasPublicationHealthChecks(latest) {
 			setUnprobedFailoverEligibility(latest, now)
 			return
 		}
@@ -400,9 +400,16 @@ func (r *CloudflareExposureReconciler) setFailoverStatus(ctx context.Context, ex
 }
 
 func (r *CloudflareExposureReconciler) setFailoverStatusAndReady(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, status cfztv1alpha1.ExposureFailoverStatus, ready bool, reason, message string, promotion *promotionEvaluation) error {
+	protected := protectedPathExposure(exposure)
+	if protected && status.Role == roleStandby {
+		ready = false
+	}
 	return r.updateExposurePublication(ctx, exposure, ready, reason, message, func(latest *cfztv1alpha1.CloudflareExposure) {
 		r.recordFailoverStatus(latest, status, reason == ReasonAwaitingPromotion)
 		latest.Status.Failover = status
+		if protected && status.Role == roleStandby {
+			invalidateRoutedAccess(&latest.Status.Cloudflare)
+		}
 		latest.Status.Cloudflare.PublicHostnameRouteHash = exposure.Status.Cloudflare.PublicHostnameRouteHash
 		promotion.apply(latest)
 	})

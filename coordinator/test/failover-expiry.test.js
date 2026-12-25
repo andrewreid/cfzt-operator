@@ -31,6 +31,7 @@ function fixture(t) {
   return {
     data, v2, v3, advance: (millis) => { now += millis; },
     confirm: (Generation) => invoke("Failover.Confirm", { ConfigurationFingerprint: fingerprint }, Generation),
+    inspect: () => invoke("Failover.Inspect"),
   };
 }
 
@@ -82,9 +83,14 @@ test("V3 checks health and gate expiry independently before acquiring", async (t
 });
 
 test("V3 suspends unconfirmed publication when the gate deadline becomes implausible", async (t) => {
-  const { v3, confirm } = fixture(t);
-  const acquired = await v3({ ForceToken: "bootstrap", EvidenceExpiresAtMillis: Date.now() + maxGateLead });
+  const { v3, confirm, inspect, advance } = fixture(t);
+  const acquired = await v3({ ForceToken: "bootstrap", EvidenceExpiresAtMillis: Date.now() + 5 });
   assert.equal(acquired.Action, "Acquire");
+  assert.equal((await inspect()).PublicationAllowed, true);
+  advance(5);
+  const expired = await inspect();
+  assert.equal(expired.Generation, acquired.Generation);
+  assert.equal(expired.PublicationAllowed, undefined);
 
   const blocked = await v3({ EvidenceExpiresAtMillis: Date.now() + maxGateLead + 1 });
   assert.equal(blocked.Action, "Hold");

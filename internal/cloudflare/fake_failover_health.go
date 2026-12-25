@@ -36,7 +36,7 @@ func (h fakeFailoverHealth) canPublish(nowMillis int64) bool {
 
 func (g *fakeFailoverGroup) suspendHealthPublication() {
 	if !g.health.suspended {
-		g.state.Generation++
+		g.fenceOwner()
 	}
 	g.health.suspended = true
 	g.health.publicationUntil = 0
@@ -93,7 +93,7 @@ func (g *fakeFailoverGroup) decideHealthIncumbent(in FailoverInput, now, nowMill
 
 	superseded := g.evidence.propose(in)
 	if superseded || !h.protected || !h.canPublish(nowMillis) {
-		g.state.Generation++
+		g.fenceOwner()
 	}
 	h.protected, h.suspended = true, false
 	h.publicationUntil, h.ownerCooldown = in.HealthExpiresAtMillis, in.CooldownSeconds

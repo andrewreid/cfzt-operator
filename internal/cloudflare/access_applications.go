@@ -12,6 +12,7 @@ type AccessApplication struct {
 	Domains     []string
 	PolicyUUIDs []string
 	Tags        []string
+	Public      bool `json:",omitempty"`
 }
 
 type AccessApplicationInput struct {
@@ -19,6 +20,18 @@ type AccessApplicationInput struct {
 	Domains     []string
 	PolicyUUIDs []string
 	Tags        []string
+	Public      bool `json:",omitempty"`
+}
+
+type AccessApplicationExpectation struct {
+	ID          string
+	Domains     []string
+	PolicyUUIDs []string
+	Public      bool `json:",omitempty"`
+}
+
+type AccessApplicationVerification struct {
+	Applications []AccessApplicationExpectation
 }
 
 type AccessApplications interface {
@@ -26,6 +39,7 @@ type AccessApplications interface {
 	Create(ctx context.Context, in AccessApplicationInput) (*AccessApplication, error)
 	Update(ctx context.Context, id string, in AccessApplicationInput) (*AccessApplication, error)
 	Delete(ctx context.Context, id string) error
+	Verify(ctx context.Context, in AccessApplicationVerification) error
 }
 
 func accessApplicationMatchesHostname(app AccessApplication, hostname string) bool {

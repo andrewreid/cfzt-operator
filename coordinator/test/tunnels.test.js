@@ -136,6 +136,55 @@ test("tunnel ingress writes match site and UID and use the complete authorized d
   assert.equal(fetch.mock.callCount(), 2);
 });
 
+test("V3 sends canonical ingress paths and applies verified Access only on the original tunnel", async (t) => {
+  const env = {ACCOUNT_ID: "routed-config", CF_API_TOKEN: "secret"};
+  const db = storage();
+  const hostname = "app.example.com";
+  const aud = "a".repeat(64);
+  await db.put("tunnel:owned-id", {site: "home", uid: "owner", name: "my-tunnel"});
+  await db.put("tunnel:other-id", {site: "home", uid: "owner", name: "my-tunnel"});
+  const exact = {Hostname: hostname, Path: String.raw`^/api/v1\.json$`, Service: "http://api:80", AccessAppID: "api-app"};
+  const prefix = {Hostname: hostname, Path: String.raw`^/api(?:/[\s\S]*)?$`, Service: "http_status:503"};
+  const fallback = {Hostname: hostname, Service: "http_status:404"};
+  const last = {Service: "http_status:404"};
+  const update = (Ingress, op = "Configurations.UpdateV3", ID = "owned-id") => run(db, env, op, {ID, Input: {Ingress}});
+  const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options.method === "GET") return ok(tunnelRecord(url.pathname.split("/").at(-1), "my-tunnel"));
+    assert.equal(url.pathname, "/client/v4/accounts/routed-config/cfd_tunnel/owned-id/configurations");
+    assert.equal(options.method, "PUT");
+    assert.deepEqual(JSON.parse(options.body), {config: {ingress: [
+      {hostname, path: exact.Path, service: exact.Service, originRequest: {access: {required: true, teamName: "team", audTag: [aud]}}},
+      {hostname, path: prefix.Path, service: prefix.Service},
+      {hostname, service: fallback.Service},
+      {service: last.Service},
+    ]}});
+    return ok({});
+  });
+  const paths = [exact, prefix, fallback, last];
+  const invalid = [
+    [prefix, exact, fallback, last], [prefix, last], [prefix, prefix, fallback, last],
+    [{...prefix, Path: String.raw`^/api/.*$`}, fallback, last],
+    [{...prefix, Path: String.raw`^/a\.\./\.\.$`}, fallback, last],
+    [{...exact, AccessAppID: "app\n"}, fallback, last],
+    [{...prefix, AccessAppID: "api-app"}, fallback, last],
+    [{...prefix, Hostname: "*.example.com"}, {...fallback, Hostname: "*.example.com"}, last],
+    [...Array.from({length: 9}, (_, index) => ({...prefix, Path: `^/route${index}$`})), fallback, last],
+  ];
+  for (const ingress of invalid) await assert.rejects(update(ingress), {code: "Invalid"});
+  for (const op of ["Configurations.Update", "Configurations.UpdateV2"]) {
+    await assert.rejects(update(paths, op), {code: "Invalid"});
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+  await assert.rejects(update(paths), {code: "AccessPending"});
+  const binding = "route-access:owned-id:app.example.com:api-app";
+  await db.put(binding, {aud, teamName: "team", domains: [`${hostname}/api2`]});
+  await assert.rejects(update(paths), {code: "AccessPending"});
+  await db.put(binding, {aud, teamName: "team", domains: [`${hostname}/api`]});
+  await assert.rejects(update(paths, "Configurations.UpdateV3", "other-id"), {code: "AccessPending"});
+  assert.equal(await update(paths), null);
+  assert.equal(fetch.mock.calls.filter(({arguments: [, options]}) => options.method === "PUT").length, 1);
+});
+
 test("tunnel ingress validates the entire document before reading or mutating upstream state", async (t) => {
   const env = {ACCOUNT_ID: "config", CF_API_TOKEN: "secret"};
   const db = storage();

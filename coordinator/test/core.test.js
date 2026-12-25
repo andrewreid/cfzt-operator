@@ -192,30 +192,40 @@ test("strict peers are fenced during publication and a reverted fingerprint rema
   const decide = (options) => home("Failover.DecideV2", options);
   const force = { ForceToken: "take-over" };
 
+  // The coordinator may commit acquisition even if the caller never sees its response.
   await home("Failover.Decide");
+  const inspected = await home("Failover.Inspect");
+  assert.equal(inspected.Action, "Hold");
+  assert.equal(inspected.AcquisitionGeneration, 1);
+  assert.equal(inspected.PublicationAllowed, true);
+  assert.equal((await backup("Failover.Inspect")).PublicationAllowed, undefined);
   await assert.rejects(home("Failover.Confirm", confirmation(1)), { code: "Conflict" });
   assert.equal((await decide(evidence())).ConfigurationResult, "Pending");
   await home("Failover.Confirm", confirmation(1));
   const updated = await decide(evidence(updatedFingerprint));
   assert.equal(updated.Action, "Hold");
   assert.equal(updated.Generation, 2);
+  assert.equal(updated.AcquisitionGeneration, 1);
   assert.equal(updated.ExpiresAt, 160);
   assert.equal(updated.ConfigurationResult, "Pending");
   assert.equal((await backup("Failover.DecideV2", evidence(updatedFingerprint, force))).Action, "Blocked");
   await assert.rejects(home("Failover.Confirm", confirmation(1)), { code: "Conflict" });
   const reverted = await decide(evidence());
   assert.equal(reverted.Generation, 3);
+  assert.equal(reverted.AcquisitionGeneration, 1);
   assert.equal(reverted.ConfigurationResult, "Pending");
   await assert.rejects(home("Failover.Confirm", confirmation(1)), { code: "Conflict" });
   await assert.rejects(home("Failover.Confirm", confirmation(2, updatedFingerprint)), { code: "Conflict" });
 
   now += 61_000;
+  assert.equal((await home("Failover.Inspect")).PublicationAllowed, undefined);
   await assert.rejects(home("Failover.Confirm", confirmation(3)), { code: "Conflict" });
   assert.equal((await backup("Failover.DecideV2", evidence(baselineFingerprint, force))).Action, "Blocked");
   assert.equal((await decide(evidence(updatedFingerprint))).Action, "Blocked");
   const resumed = await decide(evidence());
   assert.equal(resumed.Action, "Acquire");
   assert.equal(resumed.Generation, 4);
+  assert.equal(resumed.AcquisitionGeneration, 4);
   assert.equal(resumed.ConfigurationResult, "Pending");
   await assert.rejects(home("Failover.Confirm", confirmation(3)), { code: "Conflict" });
   assert.equal((await home("Failover.Confirm", confirmation(4))).ConfigurationResult, "Match");
@@ -224,6 +234,7 @@ test("strict peers are fenced during publication and a reverted fingerprint rema
   const taken = await backup("Failover.DecideV2", evidence(baselineFingerprint, force));
   assert.equal(taken.Action, "Acquire");
   assert.equal(taken.Generation, 5);
+  assert.equal(taken.AcquisitionGeneration, 5);
   assert.equal(taken.ConfigurationResult, "Match");
   await assert.rejects(home("Failover.Confirm", confirmation(4)), { code: "Conflict" });
   assert.equal((await backup("Failover.Confirm", confirmation(5))).ConfigurationResult, "Match");

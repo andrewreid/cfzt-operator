@@ -37,7 +37,7 @@ func (r *CloudflareExposureReconciler) updateExposurePublication(ctx context.Con
 			}
 			return
 		}
-		if latest.Spec.HealthCheck == nil || !latest.DeletionTimestamp.IsZero() {
+		if !hasPublicationHealthChecks(latest) || !latest.DeletionTimestamp.IsZero() {
 			setPromotionConditions(latest, now)
 			removeHealthStatus(latest)
 			setReadinessConditions(&latest.Status.Conditions, latest.Generation, ready, reason, message)
@@ -49,10 +49,15 @@ func (r *CloudflareExposureReconciler) updateExposurePublication(ctx context.Con
 			status = metav1.ConditionTrue
 		}
 		setExposureCondition(latest, ConditionPublicationReady, status, reason, message)
+		retainedRoute, _ := ctx.Value(preservePathHealthKey{}).(string)
+		waitingForChangedRoute := reason == ReasonTunnelNotReady && (retainedRoute == "" || retainedRoute != latest.Status.Cloudflare.PublicHostnameRouteHash)
+		if len(latest.Spec.Routes) != 0 && (waitingForChangedRoute || reason == ReasonHostnameConflict) {
+			latest.Status.RouteHealth = nil
+		}
 		// A previous accepted hash may remain in status during an ingress
 		// transition. Invalidate observations explicitly on that path.
 		if observed := latest.Status.HealthCheck; observed != nil && observed.RouteHash != "" &&
-			(reason == ReasonOriginInvalid || reason == ReasonTunnelNotReady ||
+			(reason == ReasonOriginInvalid || waitingForChangedRoute ||
 				(observed.RouteHash != latest.Status.Cloudflare.PublicHostnameRouteHash && beforeRoute != latest.Status.Cloudflare.PublicHostnameRouteHash)) {
 			latest.Status.HealthCheck = nil
 		}
@@ -102,12 +107,25 @@ func setHealthReadiness(exposure *cfztv1alpha1.CloudflareExposure, now time.Time
 	if !bound {
 		originHealth = metav1.ConditionUnknown
 	}
+	eligibleOriginHealth := originHealth
+	if len(exposure.Spec.Routes) != 0 {
+		originHealth = routedOriginHealth(exposure, now, false)
+		eligibleOriginHealth = routedOriginHealth(exposure, now, true)
+		switch originHealth {
+		case metav1.ConditionTrue:
+			setExposureCondition(exposure, ConditionOriginHealthy, originHealth, "RoutesHealthy", "Connector probes confirm all monitored routes are healthy")
+		case metav1.ConditionFalse:
+			setExposureCondition(exposure, ConditionOriginHealthy, originHealth, "RouteUnhealthy", "Connector probes report an unhealthy route")
+		default:
+			setExposureCondition(exposure, ConditionOriginHealthy, originHealth, "RouteHealthUnknown", "Waiting for current connector probes for all monitored routes")
+		}
+	}
 	tunnelReady := generationConditionStatus(exposure, ConditionTunnelReady)
 	localStatus := localHealthStatus(tunnelReady, originHealth)
 	setHealthServing(exposure, publication, localStatus, now)
 	setPromotionConditions(exposure, now)
 	setHealthPromotionReadiness(exposure, now)
-	setFailoverEligibility(exposure, publication, localStatus, now)
+	setFailoverEligibility(exposure, publication, localHealthStatus(tunnelReady, eligibleOriginHealth), now)
 
 	switch {
 	case publication.Status != metav1.ConditionTrue:
@@ -124,6 +142,9 @@ func setHealthReadiness(exposure *cfztv1alpha1.CloudflareExposure, now time.Time
 }
 
 func discardStaleHealthObservation(exposure *cfztv1alpha1.CloudflareExposure, now time.Time) {
+	if len(exposure.Spec.Routes) != 0 {
+		return
+	}
 	observed := exposure.Status.HealthCheck
 	if observed != nil && observed.ObservedGeneration == exposure.Generation &&
 		(observed.LastProbeTime == nil || healthObservationFresh(exposure, now)) {

@@ -42,6 +42,8 @@ profileRef:
 | `origin.tls` | Requires an HTTPS origin with certificate verification. Set `caBundleRef` to require a ConfigMap name and key in the same namespace. An inline CA reference must match both. The default key is `ca.crt`. [HTTPS origins](https-origins.md) |
 | `healthCheck` | Supplies the entire check when the Exposure omits it. A check on the Exposure replaces the entire profile check, including timings and thresholds. [Health checks](health-checks.md) |
 
+For [routed Exposures](path-routing.md), the profile applies origin settings and check defaults to each path origin and to an explicit fallback origin. An inline check replaces the default for that origin. With `requireAccess: true`, the Exposure must bind hostname default policies and every route must stay protected. The profile rejects `public: true` overrides.
+
 ## Verify and change a profile
 
 Read each Exposure's conditions with `kubectl -n media describe cfe jellyfin`. The profile's `Ready` condition covers its own configuration and CA availability. Verify publication and the Access challenge on each hostname. Before applying an Access requirement to an already public hostname, follow the [Access recovery procedure](access.md#first-publication-and-recovery).

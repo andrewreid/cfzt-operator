@@ -73,8 +73,13 @@ func (r *HealthReconciler) observeHealth(ctx context.Context, exposure *cfztv1al
 		obs.UnknownReason = healthProbeUnavailable
 		return obs
 	}
+	addCurrentConnectorResults(&obs, current.targets, results)
+	return obs
+}
+
+func addCurrentConnectorResults(obs *healthObservation, targets []connectorTarget, results map[connectorTarget]health.Result) {
 	obs.Results = make([]health.Result, 0, len(results))
-	for _, target := range current.targets {
+	for _, target := range targets {
 		if result, ok := results[target]; ok {
 			obs.Results = append(obs.Results, result)
 		}
@@ -82,7 +87,6 @@ func (r *HealthReconciler) observeHealth(ctx context.Context, exposure *cfztv1al
 	if len(obs.Results) == 0 {
 		obs.UnknownReason = healthProbeUnavailable
 	}
-	return obs
 }
 
 func (i healthInputs) sameRouteAndCredentials(current healthInputs) bool {
@@ -108,10 +112,15 @@ func (r *HealthReconciler) readHealthInputs(ctx context.Context, exposure *cfztv
 	inputs.tunnelUID = tunnel.UID
 	obs.DNSManaged = tunnel.Spec.Dns.Manage
 	inputs.request, obs.RouteHash, inputs.sourceOwners, obs.UnknownReason = healthRequestForRoute(ctx, reader, r.GatewayAPI, exposure, &tunnel, check)
-	geographic := geographicHealthConfigured(exposure)
-	inputs.readConnectorTargets(ctx, connectorReader, &tunnel, geographic)
+	inputs.readConnectorHealth(ctx, reader, connectorReader, &tunnel, geographicHealthConfigured(exposure))
+	return inputs
+}
+
+func (inputs *healthInputs) readConnectorHealth(ctx context.Context, reader, connectorReader client.Reader, tunnel *cfztv1alpha1.CloudflareTunnel, geographic bool) {
+	obs := &inputs.observation
+	inputs.readConnectorTargets(ctx, connectorReader, tunnel, geographic)
 	if obs.UnknownReason != "" {
-		return inputs
+		return
 	}
 	if len(inputs.targets) == 0 {
 		obs.UnknownReason = healthConnectorUnavailable
@@ -119,17 +128,16 @@ func (r *HealthReconciler) readHealthInputs(ctx context.Context, exposure *cfztv
 			obs.ConnectorsDown = true
 			obs.Attempted = true
 		}
-		return inputs
+		return
 	}
 	var secret corev1.Secret
 	key := client.ObjectKey{Namespace: tunnel.Spec.Cloudflared.Namespace, Name: probeSecretName(tunnel.Name)}
-	if err := reader.Get(ctx, key, &secret); err != nil || !isTunnelWorkloadOwned(&secret, &tunnel) || !secret.DeletionTimestamp.IsZero() {
+	if err := reader.Get(ctx, key, &secret); err != nil || !isTunnelWorkloadOwned(&secret, tunnel) || !secret.DeletionTimestamp.IsZero() {
 		obs.UnknownReason = healthProbeUnavailable
-		return inputs
+		return
 	}
 	inputs.secretUID = secret.UID
 	inputs.credentials = secret.Data
-	return inputs
 }
 
 func healthRequestForRoute(ctx context.Context, reader client.Reader, available GatewayAPIAvailability, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, check cfztv1alpha1.HealthCheckSpec) (health.Request, string, []metav1.OwnerReference, string) {
@@ -250,10 +258,7 @@ func probeContainerID(pod *corev1.Pod) string {
 
 func (r *HealthReconciler) collectConnectorHealth(ctx context.Context, inputs healthInputs, timeout time.Duration) map[connectorTarget]health.Result {
 	perConnector := timeout + healthTransportAllowance
-	batches := min(healthConnectorBatches, (len(inputs.targets)+healthConnectorWorkers-1)/healthConnectorWorkers)
-	freshness := 2*inputs.request.Check.Interval.Duration + timeout
-	budget := min(time.Duration(batches)*perConnector, max(perConnector, freshness-healthReadTimeout))
-	ctx, cancel := context.WithTimeout(ctx, budget)
+	ctx, cancel := context.WithTimeout(ctx, connectorHealthRoundBudget(len(inputs.targets), inputs.request.Check.Interval.Duration, timeout))
 	defer cancel()
 	query := r.Query
 	if query == nil {
@@ -288,4 +293,11 @@ func (r *HealthReconciler) collectConnectorHealth(ctx context.Context, inputs he
 	}
 	workers.Wait()
 	return results
+}
+
+func connectorHealthRoundBudget(targets int, interval, timeout time.Duration) time.Duration {
+	perConnector := timeout + healthTransportAllowance
+	batches := min(healthConnectorBatches, (targets+healthConnectorWorkers-1)/healthConnectorWorkers)
+	freshness := 2*interval + timeout
+	return min(time.Duration(batches)*perConnector, max(perConnector, freshness-healthReadTimeout))
 }

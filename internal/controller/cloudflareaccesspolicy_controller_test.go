@@ -187,6 +187,7 @@ var _ = Describe("CloudflareAccessPolicy Controller", func() {
 		policy := createAccessPolicy(ctx, "ref-policy", "")
 		first := createPolicyRefExposure(ctx, "ref-one", policy.Name)
 		second := createPolicyRefExposure(ctx, "ref-two", policy.Name)
+		waitForIndexedPolicyReferences(ctx, reconciler, policy.Name, first, second)
 
 		reconcileAccessPolicy(ctx, reconciler, policy.Name)
 
@@ -201,15 +202,27 @@ var _ = Describe("CloudflareAccessPolicy Controller", func() {
 	It("TestAccessPolicyReferencedByDecrements", func() {
 		policy := createAccessPolicy(ctx, "ref-decrement-policy", "")
 		first := createPolicyRefExposure(ctx, "ref-dec-one", policy.Name)
-		_ = createPolicyRefExposure(ctx, "ref-dec-two", policy.Name)
+		second := nativePathExposure("ref-dec-two", first.Spec.TunnelRef.Name)
+		second.Spec.Access = cfztv1alpha1.AccessSpec{
+			Enabled: true,
+			Policies: []cfztv1alpha1.AccessApplicationPolicyBinding{{
+				PolicyRef: cfztv1alpha1.AccessPolicyRef{Name: policy.Name},
+			}},
+		}
+		Expect(k8sClient.Create(ctx, second)).To(Succeed())
+		waitForIndexedPolicyReferences(ctx, reconciler, policy.Name, first, second)
 		reconcileAccessPolicy(ctx, reconciler, policy.Name)
-		Expect(k8sClient.Delete(ctx, first)).To(Succeed())
+		Expect(fetchAccessPolicy(ctx, policy.Name).Status.ReferencedByCount).To(Equal(int32(2)))
 
+		Expect(k8sClient.Delete(ctx, first)).To(Succeed())
+		waitForIndexedPolicyReferences(ctx, reconciler, policy.Name, second)
 		reconcileAccessPolicy(ctx, reconciler, policy.Name)
 
 		got := fetchAccessPolicy(ctx, policy.Name)
 		Expect(got.Status.ReferencedByCount).To(Equal(int32(1)))
-		Expect(got.Status.ReferencedBy[0].Name).To(Equal("ref-dec-two"))
+		Expect(got.Status.ReferencedBy).To(ConsistOf(
+			cfztv1alpha1.ReferencedExposure{Namespace: second.Namespace, Name: second.Name, Uid: second.UID},
+		))
 	})
 
 	It("TestAccessPolicyStaleStatusIDRecreates", func() {
@@ -279,7 +292,8 @@ var _ = Describe("CloudflareAccessPolicy Controller", func() {
 
 	It("TestAccessPolicyFinalizerBlockedByExposures", func() {
 		policy := createAccessPolicy(ctx, "blocked-policy", "")
-		_ = createPolicyRefExposure(ctx, "blocked-ref", policy.Name)
+		ref := createPolicyRefExposure(ctx, "blocked-ref", policy.Name)
+		waitForIndexedPolicyReferences(ctx, reconciler, policy.Name, ref)
 		reconcileAccessPolicy(ctx, reconciler, policy.Name)
 		current := fetchAccessPolicy(ctx, policy.Name)
 
@@ -294,12 +308,14 @@ var _ = Describe("CloudflareAccessPolicy Controller", func() {
 	It("TestAccessPolicyFinalizerUnblocks", func() {
 		policy := createAccessPolicy(ctx, "unblock-policy", "")
 		ref := createPolicyRefExposure(ctx, "unblock-ref", policy.Name)
+		waitForIndexedPolicyReferences(ctx, reconciler, policy.Name, ref)
 		reconcileAccessPolicy(ctx, reconciler, policy.Name)
 		current := fetchAccessPolicy(ctx, policy.Name)
 		policyID := current.Status.PolicyId
 		Expect(k8sClient.Delete(ctx, current)).To(Succeed())
 		reconcileAccessPolicy(ctx, reconciler, current.Name)
 		Expect(k8sClient.Delete(ctx, ref)).To(Succeed())
+		waitForIndexedPolicyReferences(ctx, reconciler, policy.Name)
 		drainRecordedEvents(recorder)
 
 		reconcileAccessPolicy(ctx, reconciler, current.Name)
@@ -405,7 +421,8 @@ var _ = Describe("CloudflareAccessPolicy Controller", func() {
 	It("TestAccessPolicyConditionsTransition", func() {
 		_ = k8sClient.Delete(ctx, &corev1.Secret{Name: testCredsSecretName, Namespace: credsNamespace})
 		policy := createAccessPolicy(ctx, "condition-policy", "")
-		_ = createPolicyRefExposure(ctx, "condition-ref", policy.Name)
+		ref := createPolicyRefExposure(ctx, "condition-ref", policy.Name)
+		waitForIndexedPolicyReferences(ctx, reconciler, policy.Name, ref)
 
 		reconcileAccessPolicy(ctx, reconciler, policy.Name)
 
@@ -473,6 +490,19 @@ func reconcileAccessPolicy(ctx context.Context, reconciler *CloudflareAccessPoli
 		_, err = reconciler.Reconcile(ctx, reconcile.Request{Name: name})
 		Expect(err).NotTo(HaveOccurred())
 	}
+}
+
+func waitForIndexedPolicyReferences(ctx context.Context, reconciler *CloudflareAccessPolicyReconciler, name string, exposures ...*cfztv1alpha1.CloudflareExposure) {
+	GinkgoHelper()
+	expected := make([]cfztv1alpha1.ReferencedExposure, 0, len(exposures))
+	for _, exposure := range exposures {
+		expected = append(expected, cfztv1alpha1.ReferencedExposure{Namespace: exposure.Namespace, Name: exposure.Name, Uid: exposure.UID})
+	}
+	Eventually(func(g Gomega) {
+		refs, err := reconciler.referencedBy(ctx, name)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(refs).To(ConsistOf(expected))
+	}).Should(Succeed())
 }
 
 func createPolicyRefExposure(ctx context.Context, name, policyName string) *cfztv1alpha1.CloudflareExposure {

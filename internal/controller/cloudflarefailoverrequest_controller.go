@@ -249,7 +249,7 @@ func (r *CloudflareFailoverRequestReconciler) switchoverAction(ctx context.Conte
 
 func (r *CloudflareFailoverRequestReconciler) sourceServing(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel) (bool, error) {
 	if tunnel == nil || !tunnel.DeletionTimestamp.IsZero() || !tunnel.Spec.Dns.Manage || tunnel.Status.TunnelId == "" ||
-		!healthAware(exposure) || (!profiledExposure(exposure) && exposure.Spec.HealthCheck == nil) ||
+		!healthAware(exposure) || (!profiledExposure(exposure) && !hasExposureHealthCheck(exposure)) ||
 		exposure.Spec.Hostname == "" || strings.Contains(exposure.Spec.Hostname, "*") {
 		return false, nil
 	}
@@ -260,7 +260,8 @@ func (r *CloudflareFailoverRequestReconciler) sourceServing(ctx context.Context,
 		promotion != nil && promotion.ObservedGeneration == exposure.Generation && promotion.ConfigurationFingerprint != "" &&
 		generationConditionStatus(exposure, ConditionConfigurationMatch) == metav1.ConditionTrue &&
 		generationConditionStatus(exposure, ConditionPublicationReady) == metav1.ConditionTrue
-	if !serving || !boundExposureSource(exposure) {
+	routed := len(exposure.Spec.Routes) != 0
+	if !serving || (!boundExposureSource(exposure) && !routed) {
 		return serving, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, switchoverPollInterval)
@@ -273,7 +274,7 @@ func (r *CloudflareFailoverRequestReconciler) sourceServing(ctx context.Context,
 	if err != nil {
 		return false, err
 	}
-	if profiledExposure(exposure) {
+	if profiledExposure(exposure) || routed {
 		state, _ := geographicHealth(effective, route, r.now())
 		return state == cloudflare.FailoverHealthHealthy, nil
 	}

@@ -82,7 +82,7 @@ func TestCloudflareLifecycle(t *testing.T) {
 	features := os.Getenv(envLifecycleFeatures) == "1"
 	timeout := lifecycleTimeout
 	if features {
-		timeout += 5 * time.Minute
+		timeout += 15 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
@@ -291,6 +291,13 @@ func TestCloudflareLifecycle(t *testing.T) {
 		featureHarness := *h
 		featureHarness.t = t
 		runFeatureLifecycle(&featureHarness, tunnelIDBefore)
+	}) {
+		return
+	}
+	if features && !t.Run("HostnamePathRouting", func(t *testing.T) {
+		pathHarness := *h
+		pathHarness.t = t
+		runPathLifecycle(&pathHarness, tunnelIDBefore, policyIDBefore)
 	}) {
 		return
 	}

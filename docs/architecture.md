@@ -33,6 +33,10 @@ The [resource reference](README.md#resource-reference) lists the six Kubernetes 
 4. **Publish Access and DNS.** The Exposure controller manages the Access applications and proxied CNAME for the hostname. Only the primary writes shared resources for a failover group. Access reconciliation checks for conflicting targets before changing applications. For a new managed record with Access, the [publication check](access.md#first-publication-and-recovery) keeps the CNAME pointed at a disconnected tunnel until verification passes.
 5. **Report health.** When a check is configured, the health controller collects evidence from an authenticated sidecar in each ready connector pod. It updates status independently of publication. A controller can successfully publish a route while requests to the origin still fail. See [health conditions](health-checks.md#verify-and-troubleshoot).
 
+## How paths share a hostname
+
+A [routed Exposure](path-routing.md) owns the entire hostname. The Tunnel controller compiles its paths into a contiguous group of rules, ordered by specificity, followed by one hostname fallback. The Exposure controller derives Access applications from the same matches. A path can select a different backend, but the CNAME, failover generation and finalizer belong to the Exposure.
+
 ## Why a tunnel has one writer
 
 A Cloudflare ingress update replaces the entire document. Only the Tunnel controller constructs that document (D11). Keep leader election enabled (D12). The Tunnel, Exposure, AccessPolicy and TunnelRoute controllers each reconcile one item at a time per manager (D19).

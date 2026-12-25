@@ -47,10 +47,12 @@ const (
 	probeMaxBody        = 16 * 1024
 	probeMaxHeader      = 8 * 1024
 	probeMaxConnections = 32
-	probeMaxConcurrent  = 8
 	probeIOTimeout      = 5 * time.Second
 	probeMaxDuration    = 30 * time.Second
 )
+
+// ConnectorProbeConcurrency is the maximum number of concurrent probes a sidecar serves.
+const ConnectorProbeConcurrency = 8
 
 var errProbeCredentials = errors.New("invalid probe credentials")
 
@@ -275,7 +277,7 @@ func probeConnState(limit int) func(net.Conn, http.ConnState) {
 }
 
 func probeHandler(caDir string, probe func(context.Context, Request, string) Result) http.Handler {
-	active := make(chan struct{}, probeMaxConcurrent)
+	active := make(chan struct{}, ConnectorProbeConcurrency)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.EscapedPath() != probePath || r.URL.RawQuery != "" || r.URL.ForceQuery {
 			w.WriteHeader(http.StatusNotFound)

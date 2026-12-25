@@ -1,6 +1,8 @@
 # Protect a hostname with Cloudflare Access
 
-Set `spec.access.enabled: true`, set `spec.hostname` explicitly, and declare the applications and policy bindings in `spec.access.applications`. The [first publication example](publish.md) uses one application to cover the whole hostname.
+For one origin, set `spec.access.enabled: true`, set `spec.hostname` explicitly, and declare the applications and policy bindings in `spec.access.applications`. The [first publication example](publish.md) uses one application to cover the whole hostname.
+
+For [multiple origins on one hostname](path-routing.md), use `spec.access.policies` and overrides on route prefixes. The operator derives the Access applications from your routes.
 
 ## Protect individual paths
 
@@ -66,4 +68,4 @@ The coordinator reads back the owned Access applications and waits at least 30 s
 
 If `AccessPending` persists, leave the temporary CNAME in place. Check that it is proxied and that the owned Access applications cover the requested paths and have the expected policy bindings. For a browser login target, check that the zone is active, unpaused, and fully managed by Cloudflare, with no separate delegation for the hostname. Check the covering edge certificate, then make an HTTPS request without cookies or credentials and without following redirects. Expect HTTP `302` to `https://<team>.cloudflareaccess.com/cdn-cgi/access/login/<hostname>`. A `DNSWriteFailed` condition warrants checking the deployed Worker version and its DNS and Access permissions.
 
-The gate covers the first publication through managed DNS. For an already published hostname or externally managed DNS, restrict origin reachability before adding or changing Access. Reconcile and verify the expected challenges from an unauthenticated client before restoring access to the origin. Sign in and check the workload using an allowed identity.
+This DNS gate covers first publication through managed DNS. Protected [routed Exposures](path-routing.md#control-access) also block ingress while verifying changed Access bindings. For single-origin Exposures on already published hostnames or externally managed DNS, restrict origin reachability before adding or changing Access. Reconcile and verify the expected challenges from an unauthenticated client before restoring access to the origin. Sign in and check the workload using an allowed identity.

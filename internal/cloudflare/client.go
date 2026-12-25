@@ -14,7 +14,7 @@ var ErrNotFound = errors.New("cloudflare: resource not found")
 var ErrUnsupportedAccessRule = errors.New("cloudflare: unsupported access rule")
 
 // ErrAccessPending is returned when the coordinator is waiting to confirm
-// Access enforcement before publishing managed DNS.
+// Access enforcement before publishing managed DNS or opening routed ingress.
 var ErrAccessPending = errors.New("cloudflare: Access enforcement pending")
 
 var (

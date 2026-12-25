@@ -101,6 +101,19 @@ Save the full revised array as `sites.json` in your private directory and set `C
 
 For [planned switchovers](../docs/switchover.md), explicitly grant `switchover` to each initiating site. If Access protects the verification endpoint, use the runbook's hostname-to-service-token mapping in the optional `SWITCHOVER_ACCESS_JSON` Worker secret.
 
+### Configure Access for path routing
+
+The Worker normally learns the Access team name from a browser login challenge. If an account uses deny-only or Service Auth applications without a discoverable login challenge, set `ACCESS_TEAM_NAME` to the lowercase team name in `<team>.cloudflareaccess.com`. Any observed team must match the configured name.
+
+To allow an explicit `public: true` prefix, set `PUBLIC_BYPASS_POLICY_ID` to the UUID of a reusable Bypass policy in this account. Its only Include selector must be Everyone. Leave Exclude and Require empty and disable approval. The Worker verifies these rules before binding and verifying public applications. Omit this setting to disallow public overrides on Access-enabled Exposures. Run the applicable commands in `coordinator/` and enter the requested values.
+
+```sh
+npm exec wrangler -- secret put ACCESS_TEAM_NAME
+npm exec wrangler -- secret put PUBLIC_BYPASS_POLICY_ID
+```
+
+[Path routing guide](../docs/path-routing.md) · [Protected path publication](../docs/coordinator.md#protected-path-publication)
+
 ### Add a backup site
 
 From `coordinator/`, generate a separate token for `backup` and print its digest. Keep the token file private.
@@ -138,4 +151,4 @@ npm ci
 npm exec wrangler -- deploy --var "ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID:?}"
 ```
 
-For troubleshooting, see [protected DNS publication](../docs/access.md#first-publication-and-recovery) and [coordinator operating limits](../docs/coordinator.md#operating-limits).
+For v0.6 path routing, deploy the compatible Worker before applying the Exposure and Tunnel CRDs and upgrading the operator. For troubleshooting, see [protected DNS publication](../docs/access.md#first-publication-and-recovery) and [coordinator operating limits](../docs/coordinator.md#operating-limits).

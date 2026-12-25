@@ -231,6 +231,31 @@ var _ = Describe("CloudflareExposure Controller", func() {
 		Expect(updated.ResourceVersion).To(Equal(resourceVersionBefore))
 	})
 
+	It("keeps an existing single-origin Access binding when its policy becomes the public override", func() {
+		const name = "legacy-bypass-binding"
+		tunnel := readyTunnel(ctx, tunnelReconciler, name, name)
+		exposure := createExposure(ctx, name, tunnel.Name, name+".example.com", true)
+		exposure.Spec.Access.Applications = defaultAccessApplications(exposure.Spec.Hostname + "/health")
+		Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		reconcileTunnel(ctx, tunnelReconciler, tunnel.Name)
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		before := fetchExposure(ctx, exposure.Name)
+		Expect(meta.FindStatusCondition(before.Status.Conditions, ConditionReady).Status).To(Equal(metav1.ConditionTrue))
+		drainRecordedEvents(exposureRecorder)
+
+		fakeCF.SetPublicBypassPolicyID(defaultPolicyUUID)
+		apps, err := fakeCF.AccessApplications().List(ctx, exposure.Spec.Hostname)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apps).To(ConsistOf(HaveField("Public", true)))
+		reconcileExposure(ctx, exposureReconciler, before)
+		reconcileExposure(ctx, exposureReconciler, before)
+		expectNoRecordedEvent(exposureRecorder, EventUpdatedAccessApp)
+		after := fetchExposure(ctx, exposure.Name)
+		Expect(after.Status.Cloudflare.AccessApplications).To(Equal(before.Status.Cloudflare.AccessApplications))
+		Expect(meta.FindStatusCondition(after.Status.Conditions, ConditionReady).Status).To(Equal(metav1.ConditionTrue))
+	})
+
 	It("TestTunnelConfigUpdateSkippedWhenUnchanged", func() {
 		tunnel := readyTunnel(ctx, tunnelReconciler, "skip-config", "skip-config")
 		drainRecordedEvents(tunnelRecorder)

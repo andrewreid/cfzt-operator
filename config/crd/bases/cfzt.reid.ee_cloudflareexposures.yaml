@@ -96,7 +96,7 @@ spec:
                             description: |-
                               AccessApplicationPolicyBinding references one policy attached to an Access
                               application. The policy ref shape stays shared with the legacy top-level
-                              access.policyRef field, but only nested bindings are accepted in v1alpha1.
+                              access.policyRef field. Supply policy references in a policies list.
                             properties:
                               policyRef:
                                 description: AccessPolicyRef points at an existing
@@ -135,6 +135,38 @@ spec:
                   enabled:
                     default: false
                     type: boolean
+                  policies:
+                    description: Policies are the hostname's default Access policy
+                      bindings for native routes.
+                    items:
+                      description: |-
+                        AccessApplicationPolicyBinding references one policy attached to an Access
+                        application. The policy ref shape stays shared with the legacy top-level
+                        access.policyRef field. Supply policy references in a policies list.
+                      properties:
+                        policyRef:
+                          description: AccessPolicyRef points at an existing Cloudflare
+                            Access policy.
+                          properties:
+                            name:
+                              maxLength: 253
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                              type: string
+                            uuid:
+                              pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$
+                              type: string
+                          type: object
+                      required:
+                      - policyRef
+                      type: object
+                      x-kubernetes-validations:
+                      - message: policyRef requires exactly one of uuid or name
+                        rule: (has(self.policyRef.uuid) && size(self.policyRef.uuid)
+                          > 0) != (has(self.policyRef.name) && size(self.policyRef.name)
+                          > 0)
+                    maxItems: 3
+                    minItems: 1
+                    type: array
                   policyRef:
                     description: AccessPolicyRef points at an existing Cloudflare
                       Access policy.
@@ -556,6 +588,320 @@ spec:
                 required:
                 - name
                 type: object
+              routes:
+                description: |-
+                  Routes map URL paths to origins. Exact matches and longer matching
+                  prefixes take precedence. Origin is the fallback when no route matches.
+                items:
+                  description: ExposureRoute publishes requests for one path or path
+                    prefix to an origin.
+                  properties:
+                    access:
+                      description: |-
+                        Access inherits the closest enclosing prefix's policy or the hostname
+                        default when omitted.
+                      properties:
+                        policies:
+                          description: Policies replace the inherited policy bindings
+                            for this prefix.
+                          items:
+                            description: |-
+                              AccessApplicationPolicyBinding references one policy attached to an Access
+                              application. The policy ref shape stays shared with the legacy top-level
+                              access.policyRef field. Supply policy references in a policies list.
+                            properties:
+                              policyRef:
+                                description: AccessPolicyRef points at an existing
+                                  Cloudflare Access policy.
+                                properties:
+                                  name:
+                                    maxLength: 253
+                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                    type: string
+                                  uuid:
+                                    pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$
+                                    type: string
+                                type: object
+                            required:
+                            - policyRef
+                            type: object
+                            x-kubernetes-validations:
+                            - message: policyRef requires exactly one of uuid or name
+                              rule: (has(self.policyRef.uuid) && size(self.policyRef.uuid)
+                                > 0) != (has(self.policyRef.name) && size(self.policyRef.name)
+                                > 0)
+                          maxItems: 3
+                          minItems: 1
+                          type: array
+                        public:
+                          description: Public allows unauthenticated requests to this
+                            prefix.
+                          type: boolean
+                      type: object
+                      x-kubernetes-validations:
+                      - message: 'route access requires either public: true or policies'
+                        rule: (has(self.public) && self.public) != has(self.policies)
+                    healthCheck:
+                      description: HealthCheck overrides the probe default from the
+                        exposure profile.
+                      properties:
+                        failureThreshold:
+                          default: 3
+                          description: FailureThreshold is the number of consecutive
+                            failed rounds required to report an unhealthy origin.
+                          format: int32
+                          maximum: 20
+                          minimum: 1
+                          type: integer
+                        httpGet:
+                          description: HTTPGet checks that the origin returns one
+                            of the expected status codes.
+                          properties:
+                            expectedStatusCodes:
+                              default:
+                              - 200
+                              description: ExpectedStatusCodes is the set of HTTP
+                                status codes that count as success.
+                              items:
+                                format: int32
+                                maximum: 599
+                                minimum: 100
+                                type: integer
+                              maxItems: 32
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-type: set
+                            path:
+                              default: /
+                              description: Path is an absolute URL path without an
+                                authority, query string or fragment.
+                              maxLength: 2048
+                              pattern: ^(/|/(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)$
+                              type: string
+                          type: object
+                        interval:
+                          default: 15s
+                          description: Interval is the time between probe rounds,
+                            in whole seconds from 5s to 1h.
+                          maxLength: 64
+                          type: string
+                          x-kubernetes-validations:
+                          - message: interval must be a whole number of seconds between
+                              5s and 1h
+                            rule: '[duration(self)].all(d, d >= duration(''5s'') &&
+                              d <= duration(''1h'') && (d - duration(''1ns'')).getSeconds()
+                              < d.getSeconds())'
+                        successThreshold:
+                          default: 3
+                          description: SuccessThreshold is the number of consecutive
+                            successful rounds required to report a healthy origin.
+                          format: int32
+                          maximum: 20
+                          minimum: 1
+                          type: integer
+                        timeout:
+                          default: 5s
+                          description: Timeout bounds a probe round, in whole seconds
+                            from 1s to 30s.
+                          maxLength: 64
+                          type: string
+                          x-kubernetes-validations:
+                          - message: timeout must be a whole number of seconds between
+                              1s and 30s
+                            rule: '[duration(self)].all(d, d >= duration(''1s'') &&
+                              d <= duration(''30s'') && (d - duration(''1ns'')).getSeconds()
+                              < d.getSeconds())'
+                      required:
+                      - httpGet
+                      type: object
+                      x-kubernetes-validations:
+                      - message: timeout must not exceed interval
+                        rule: duration(self.timeout) <= duration(self.interval)
+                    match:
+                      description: |-
+                        RouteMatch selects an absolute literal path. Prefix matches include a path
+                        and its descendants. An exact match selects only that path.
+                      properties:
+                        exactPath:
+                          description: ExactPath matches only the supplied path, including
+                            the root path "/".
+                          maxLength: 128
+                          pattern: ^(/|(/[A-Za-z0-9._~-]+)+)$
+                          type: string
+                        pathPrefix:
+                          description: |-
+                            PathPrefix matches on segment boundaries. The default origin handles
+                            paths outside all routes.
+                          maxLength: 128
+                          pattern: ^(/[A-Za-z0-9._~-]+)+$
+                          type: string
+                      type: object
+                      x-kubernetes-validations:
+                      - message: match requires exactly one of pathPrefix or exactPath
+                        rule: has(self.pathPrefix) != has(self.exactPath)
+                      - message: pathPrefix must not contain dot segments
+                        rule: '!has(self.pathPrefix) || !(self.pathPrefix.endsWith(''/.'')
+                          || self.pathPrefix.endsWith(''/..'') || self.pathPrefix.contains(''/./'')
+                          || self.pathPrefix.contains(''/../''))'
+                      - message: exactPath must not contain dot segments
+                        rule: '!has(self.exactPath) || !(self.exactPath.endsWith(''/.'')
+                          || self.exactPath.endsWith(''/..'') || self.exactPath.contains(''/./'')
+                          || self.exactPath.contains(''/../''))'
+                    name:
+                      description: |-
+                        Name identifies this route across updates. The name "default" is reserved
+                        for the fallback origin.
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                      x-kubernetes-validations:
+                      - message: route name default is reserved for the fallback origin
+                        rule: self != 'default'
+                    origin:
+                      description: OriginSpec describes the origin cloudflared should
+                        proxy to.
+                      properties:
+                        host:
+                          description: Host is a DNS hostname or bare IP address.
+                            Use no brackets around IPv6.
+                          maxLength: 254
+                          minLength: 1
+                          pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*)$
+                          type: string
+                        http:
+                          description: OriginHTTP configures HTTP requests sent to
+                            the origin.
+                          properties:
+                            hostHeader:
+                              description: HostHeader overrides the HTTP Host header,
+                                with an optional port.
+                              maxLength: 260
+                              pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|\[[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*\])(:[0-9]{1,5})?$
+                              type: string
+                            http2:
+                              description: HTTP2 enables HTTP/2 for an HTTPS origin.
+                              type: boolean
+                          type: object
+                        port:
+                          format: int32
+                          maximum: 65535
+                          minimum: 1
+                          type: integer
+                        protocol:
+                          enum:
+                          - http
+                          - https
+                          type: string
+                        routingMode:
+                          description: RoutingMode selects how to resolve a Gateway
+                            API origin.
+                          enum:
+                          - Gateway
+                          - Backend
+                          type: string
+                        timeouts:
+                          description: |-
+                            OriginTimeouts configures connection and TLS handshake limits. A supplied
+                            timeout must be a whole number of seconds from 1 to 3600.
+                          properties:
+                            connect:
+                              maxLength: 64
+                              type: string
+                            tlsHandshake:
+                              maxLength: 64
+                              type: string
+                          type: object
+                        tls:
+                          description: OriginTLS configures TLS for an HTTPS origin.
+                          properties:
+                            caBundleRef:
+                              description: CABundleRef identifies the CA bundle used
+                                to verify the HTTPS origin.
+                              properties:
+                                key:
+                                  default: ca.crt
+                                  description: Key is the ConfigMap key containing
+                                    the bundle. Defaults to ca.crt.
+                                  maxLength: 253
+                                  pattern: ^[-._a-zA-Z0-9]+$
+                                  type: string
+                                name:
+                                  maxLength: 253
+                                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            serverName:
+                              description: ServerName is the DNS name to send as SNI
+                                and verify on the certificate.
+                              maxLength: 253
+                              pattern: ^[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*$
+                              type: string
+                            verify:
+                              description: Verify controls certificate and hostname
+                                verification. Defaults to true.
+                              type: boolean
+                          type: object
+                      type: object
+                      x-kubernetes-validations:
+                      - message: route origin requires protocol, host, and port and
+                          forbids routingMode
+                        rule: '!has(self.routingMode) && has(self.protocol) && has(self.host)
+                          && has(self.port)'
+                      - message: origin.tls, origin.http.http2, and origin.timeouts.tlsHandshake
+                          require HTTPS
+                        rule: (has(self.protocol) && self.protocol == 'https') ||
+                          (!has(self.tls) && (!has(self.http) || !has(self.http.http2)
+                          || !self.http.http2) && (!has(self.timeouts) || !has(self.timeouts.tlsHandshake)))
+                      - message: origin.tls.caBundleRef requires TLS verification
+                        rule: '!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.verify)
+                          || self.tls.verify'
+                      - message: origin.tls.serverName must be a DNS hostname
+                        rule: '!has(self.tls) || !has(self.tls.serverName) || self.tls.serverName.matches(''[a-zA-Z]'')'
+                      - message: origin.tls.caBundleRef.key must be a valid ConfigMap
+                          key
+                        rule: '!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.caBundleRef.key)
+                          || (self.tls.caBundleRef.key != ''.'' && !self.tls.caBundleRef.key.startsWith(''..''))'
+                      - message: origin.timeouts.connect must be a whole number of
+                          seconds between 1 and 3600
+                        rule: '!has(self.timeouts) || !has(self.timeouts.connect)
+                          || [duration(self.timeouts.connect)].all(d, d >= duration(''1s'')
+                          && d <= duration(''1h'') && (d - duration(''1ns'')).getSeconds()
+                          < d.getSeconds())'
+                      - message: origin.timeouts.tlsHandshake must be a whole number
+                          of seconds between 1 and 3600
+                        rule: '!has(self.timeouts) || !has(self.timeouts.tlsHandshake)
+                          || [duration(self.timeouts.tlsHandshake)].all(d, d >= duration(''1s'')
+                          && d <= duration(''1h'') && (d - duration(''1ns'')).getSeconds()
+                          < d.getSeconds())'
+                    requiredForFailover:
+                      default: true
+                      description: |-
+                        RequiredForFailover includes this route's health check in failover
+                        evaluation. Defaults to true.
+                      type: boolean
+                  required:
+                  - match
+                  - name
+                  - origin
+                  type: object
+                  x-kubernetes-validations:
+                  - message: exactPath routes must inherit Access
+                    rule: '!has(self.match.exactPath) || !has(self.access)'
+                maxItems: 8
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+                x-kubernetes-validations:
+                - message: route match paths must be unique
+                  rule: 'self.map(route, has(route.match.pathPrefix) ? route.match.pathPrefix
+                    : (has(route.match.exactPath) ? route.match.exactPath : '''')).all(path,
+                    self.exists_one(route, (has(route.match.pathPrefix) && route.match.pathPrefix
+                    == path) || (has(route.match.exactPath) && route.match.exactPath
+                    == path)))'
               sourceRef:
                 description: SourceRef identifies a same-namespace source object used
                   for origin resolution.
@@ -604,9 +950,9 @@ spec:
             x-kubernetes-validations:
             - message: origin protocol, host, and port are required unless sourceRef.kind
                 is Service or origin.routingMode is set
-              rule: (has(self.sourceRef) && self.sourceRef.kind == 'Service') || (has(self.origin)
-                && (has(self.origin.routingMode) || (has(self.origin.protocol) &&
-                has(self.origin.host) && has(self.origin.port))))
+              rule: (has(self.routes) && !has(self.origin)) || (has(self.sourceRef)
+                && self.sourceRef.kind == 'Service') || (has(self.origin) && (has(self.origin.routingMode)
+                || (has(self.origin.protocol) && has(self.origin.host) && has(self.origin.port))))
             - message: origin.routingMode requires a Gateway, HTTPRoute, or TLSRoute
                 sourceRef
               rule: '!has(self.origin) || !has(self.origin.routingMode) || (has(self.sourceRef)
@@ -633,16 +979,16 @@ spec:
               rule: '!has(self.origin) || !has(self.origin.routingMode) || !has(self.hostname)
                 || !self.hostname.startsWith(''*.'')'
             - message: access.enabled=true requires spec.hostname and access.applications[]
-              rule: '!has(self.access) || !self.access.enabled || (has(self.hostname)
-                && size(self.hostname) > 0 && has(self.access.applications) && size(self.access.applications)
-                > 0)'
+              rule: has(self.routes) || !has(self.access) || !self.access.enabled
+                || (has(self.hostname) && size(self.hostname) > 0 && has(self.access.applications)
+                && size(self.access.applications) > 0)
             - message: access.policyRef was removed in v1alpha1; use access.applications[]
               rule: '!has(self.access) || !has(self.access.policyRef)'
             - message: access.applications[].domains must equal spec.hostname or start
                 with spec.hostname + "/"
-              rule: '!has(self.access) || !self.access.enabled || self.access.applications.all(app,
-                app.domains.all(domain, domain == self.hostname || domain.startsWith(self.hostname
-                + ''/'')))'
+              rule: '!has(self.access) || !self.access.enabled || !has(self.access.applications)
+                || (has(self.hostname) && self.access.applications.all(app, app.domains.all(domain,
+                domain == self.hostname || domain.startsWith(self.hostname + ''/''))))'
             - message: hostname is immutable except when initially derived from a
                 Gateway API sourceRef
               rule: 'has(oldSelf.hostname) ? (has(self.hostname) && self.hostname
@@ -656,11 +1002,49 @@ spec:
             - message: failover membership is immutable
               rule: has(self.failover) == has(oldSelf.failover) && (!has(self.failover)
                 || self.failover.group == oldSelf.failover.group)
+            - message: routes mode is immutable
+              rule: has(self.routes) == has(oldSelf.routes)
+            - message: access.enabled is immutable when routes are configured
+              rule: '!has(self.routes) || (has(self.access) && self.access.enabled)
+                == (has(oldSelf.access) && oldSelf.access.enabled)'
             - message: HealthAware and failover.health require spec.healthCheck or
                 spec.profileRef
-              rule: has(self.healthCheck) || has(self.profileRef) || !has(self.failover)
-                || (!has(self.failover.health) && (!has(self.failover.promotionPolicy)
+              rule: has(self.routes) || has(self.healthCheck) || has(self.profileRef)
+                || !has(self.failover) || (!has(self.failover.health) && (!has(self.failover.promotionPolicy)
                 || self.failover.promotionPolicy != 'HealthAware'))
+            - message: HealthAware and failover.health require at least one participating
+                route or a fallback origin
+              rule: '!has(self.routes) || !has(self.failover) || (!has(self.failover.health)
+                && (!has(self.failover.promotionPolicy) || self.failover.promotionPolicy
+                != ''HealthAware'')) || has(self.origin) || self.routes.exists(route,
+                !has(route.requiredForFailover) || route.requiredForFailover)'
+            - message: HealthAware and failover.health require health checks for every
+                participating route and the fallback origin, supplied inline or through
+                spec.profileRef
+              rule: '!has(self.routes) || !has(self.failover) || (!has(self.failover.health)
+                && (!has(self.failover.promotionPolicy) || self.failover.promotionPolicy
+                != ''HealthAware'')) || has(self.profileRef) || ((!has(self.origin)
+                || has(self.healthCheck)) && self.routes.all(route, (has(route.requiredForFailover)
+                && !route.requiredForFailover) || has(route.healthCheck)))'
+            - message: routes and sourceRef are mutually exclusive
+              rule: '!has(self.routes) || !has(self.sourceRef)'
+            - message: routes require a concrete hostname
+              rule: '!has(self.routes) || (has(self.hostname) && !self.hostname.startsWith(''*.''))'
+            - message: spec.healthCheck requires the fallback origin when routes are
+                configured
+              rule: '!has(self.routes) || !has(self.healthCheck) || has(self.origin)'
+            - message: routes and access.applications are mutually exclusive
+              rule: '!has(self.routes) || !has(self.access) || !has(self.access.applications)'
+            - message: access.policies requires routes and access.enabled=true
+              rule: '!has(self.access) || !has(self.access.policies) || (has(self.routes)
+                && self.access.enabled)'
+            - message: access.enabled=true requires access.policies when routes are
+                configured
+              rule: '!has(self.routes) || !has(self.access) || !self.access.enabled
+                || has(self.access.policies)'
+            - message: route access overrides require access.enabled=true
+              rule: '!has(self.routes) || (has(self.access) && self.access.enabled)
+                || self.routes.all(route, !has(route.access))'
           status:
             description: CloudflareExposureStatus defines the observed state of CloudflareExposure.
             properties:
@@ -693,6 +1077,23 @@ spec:
                   dnsRecordId:
                     type: string
                   publicHostnameRouteHash:
+                    type: string
+                  routesAccessHash:
+                    description: RoutesAccessHash identifies the last observed Access
+                      configuration for native routes.
+                    type: string
+                  routesAccessLeaseGeneration:
+                    description: RoutesAccessLeaseGeneration is the failover acquisition
+                      generation whose Access was verified.
+                    format: int64
+                    type: integer
+                  routesAccessReady:
+                    description: RoutesAccessReady reports whether the desired native
+                      route Access configuration is ready.
+                    type: boolean
+                  routesAccessTunnelId:
+                    description: RoutesAccessTunnelID is the tunnel whose ingress
+                      publication was verified.
                     type: string
                 type: object
               conditions:
@@ -930,6 +1331,90 @@ spec:
                     - index
                     x-kubernetes-list-type: map
                 type: object
+              routeHealth:
+                description: |-
+                  RouteHealth records the latest health evidence for each monitored route.
+                  The fallback origin, when monitored, is named "default".
+                items:
+                  description: RouteHealthStatus records one native route's latest
+                    health evidence.
+                  properties:
+                    expiresAt:
+                      description: ExpiresAt is the freshness deadline for this route's
+                        last probe.
+                      format: date-time
+                      type: string
+                    healthCheck:
+                      description: HealthCheckStatus records the latest connector-side
+                        evidence for an accepted route.
+                      properties:
+                        assessmentTime:
+                          description: AssessmentTime records the most recent geographic
+                            health assessment.
+                          format: date-time
+                          type: string
+                        consecutiveFailures:
+                          format: int32
+                          type: integer
+                        consecutiveSuccesses:
+                          format: int32
+                          type: integer
+                        durationMillis:
+                          format: int64
+                          type: integer
+                        healthyConnectors:
+                          format: int32
+                          type: integer
+                        healthySince:
+                          description: HealthySince is the start of the current continuous
+                            healthy hold.
+                          format: date-time
+                          type: string
+                        lastProbeTime:
+                          format: date-time
+                          type: string
+                        observedGeneration:
+                          format: int64
+                          type: integer
+                        readyConnectors:
+                          format: int32
+                          type: integer
+                        respondingConnectors:
+                          format: int32
+                          type: integer
+                        routeHash:
+                          type: string
+                        tlsExpiryTime:
+                          format: date-time
+                          type: string
+                        unhealthySince:
+                          description: UnhealthySince is the start of the current
+                            continuous unhealthy hold.
+                          format: date-time
+                          type: string
+                      type: object
+                    name:
+                      type: string
+                    reason:
+                      description: Reason identifies the latest health assessment.
+                      type: string
+                    status:
+                      description: Status indicates whether the available probe evidence
+                        is healthy.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                  required:
+                  - healthCheck
+                  - name
+                  type: object
+                maxItems: 9
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
             type: object
         required:
         - spec

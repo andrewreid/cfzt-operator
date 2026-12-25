@@ -30,6 +30,8 @@ Use priority 50 at backup. Higher values win among eligible sites. Priority defa
 
 HealthAware requires an effective health check and always enforces configuration matching, even with `configurationPolicy` omitted. Keep the effective probe settings, hold durations, cooldown and failback policy the same across sites. Priority and maintenance are local. Use readiness gates if a trusted controller can attest application readiness, including verified replica freshness where needed. [Health checks](health-checks.md) · [Promotion evidence](promotion-evidence.md)
 
+For a routed Exposure, use [per-origin checks](path-routing.md#check-health-and-configure-failover) on the paths that participate in failover and on any explicit fallback origin. One lease controls every path on the hostname.
+
 ## Enable health-aware failover
 
 Check that the [coordinator, CRDs and operators are up to date](install.md#upgrade) before enabling HealthAware. **Once activated, the group requires HealthAware for renewal and acquisition.** Reverting the manifest or downgrading the operator leaves that requirement in effect. See [group retirement](failover.md#retire-a-group) if you need to replace the group.

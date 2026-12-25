@@ -4,12 +4,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
 
+	"github.com/andrewreid/cfzt-operator/internal/ownership"
 	"github.com/google/uuid"
+	"k8s.io/apimachinery/pkg/types"
 )
+
+const fakePublicBypassPolicyID = "fake-public-bypass"
 
 // FakeClient is an in-memory implementation of Client for unit tests.
 // No global state; each instance is independent.
@@ -20,6 +25,7 @@ type FakeClient struct {
 	configurations            map[string]TunnelConfiguration
 	configurationUpdateCalls  map[string]int
 	accessApps                map[string]*AccessApplication
+	publicBypassPolicyID      string
 	accessTags                map[string]bool
 	accessPolicies            map[string]*AccessPolicy
 	unsupportedAccessPolicies map[string]bool
@@ -49,6 +55,7 @@ func NewFake() *FakeClient {
 		configurations:            make(map[string]TunnelConfiguration),
 		configurationUpdateCalls:  make(map[string]int),
 		accessApps:                make(map[string]*AccessApplication),
+		publicBypassPolicyID:      fakePublicBypassPolicyID,
 		accessTags:                make(map[string]bool),
 		accessPolicies:            make(map[string]*AccessPolicy),
 		unsupportedAccessPolicies: make(map[string]bool),
@@ -108,6 +115,13 @@ func (f *FakeClient) SetAccessApplicationPolicyUUIDs(id string, policyUUIDs []st
 	}
 	app.PolicyUUIDs = append([]string(nil), policyUUIDs...)
 	return nil
+}
+
+// SetPublicBypassPolicyID changes the configured reusable policy for public path overrides.
+func (f *FakeClient) SetPublicBypassPolicyID(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.publicBypassPolicyID = id
 }
 
 func (f *FakeClient) Tunnels() Tunnels {
@@ -299,13 +313,80 @@ func (a *fakeAccessApplications) List(_ context.Context, domain string) ([]Acces
 		if !accessApplicationMatchesHostname(*app, domain) {
 			continue
 		}
-		out = append(out, copyAccessApplication(app))
+		out = append(out, a.fc.copyAccessApplication(app))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
 
+func (a *fakeAccessApplications) Verify(ctx context.Context, in AccessApplicationVerification) error {
+	scope := scopeFromContext(ctx)
+	if scope.Kind != scopeKindExposure || scope.Hostname == "" || scope.TunnelID == "" || len(in.Applications) == 0 {
+		return ErrInvalid
+	}
+	owner := ownership.From(types.UID(scope.UID))
+	if scope.Group != "" {
+		owner = ownership.FromFailoverGroup(scope.Group)
+	}
+	a.fc.mu.Lock()
+	defer a.fc.mu.Unlock()
+	if err := a.fc.checkExposureWriteLocked(ctx, fakeAccess, false); err != nil {
+		return err
+	}
+	hostname := canonicalFakeHostname(scope.Hostname)
+	var nameRecords int
+	for _, record := range a.fc.dnsRecords {
+		if canonicalFakeHostname(record.Name) == hostname && record.Type == dnsTypeCNAME {
+			nameRecords++
+			if !owner.MatchesComment(record.Comment) || !record.Proxied || record.Content != scope.TunnelID+".cfargotunnel.com" {
+				return ErrConflict
+			}
+		}
+	}
+	if nameRecords == 0 {
+		return ErrAccessPending
+	}
+	if nameRecords != 1 {
+		return ErrConflict
+	}
+	expected := make(map[string]AccessApplicationExpectation, len(in.Applications))
+	for _, app := range in.Applications {
+		if _, exists := expected[app.ID]; app.ID == "" || exists || len(app.Domains) == 0 || app.Public == (len(app.PolicyUUIDs) > 0) {
+			return ErrInvalid
+		}
+		expected[app.ID] = app
+	}
+	for id, live := range a.fc.accessApps {
+		if !accessApplicationMatchesHostname(*live, hostname) {
+			continue
+		}
+		app, present := expected[id]
+		if !present || !owner.MatchesTags(live.Tags) || !slices.Equal(live.Domains, app.Domains) ||
+			!a.fc.matchesRoutedAccessPolicies(live, app) {
+			return ErrConflict
+		}
+		delete(expected, id)
+	}
+	if len(expected) != 0 {
+		return ErrAccessPending
+	}
+	return nil
+}
+
+func (f *FakeClient) matchesRoutedAccessPolicies(live *AccessApplication, want AccessApplicationExpectation) bool {
+	if want.Public {
+		return f.isPublicAccessApp(live)
+	}
+	return slices.Equal(live.PolicyUUIDs, want.PolicyUUIDs) && !slices.ContainsFunc(live.PolicyUUIDs, func(id string) bool {
+		policy := f.accessPolicies[id]
+		return id == f.publicBypassPolicyID || (policy != nil && policy.Decision == "bypass")
+	})
+}
+
 func (a *fakeAccessApplications) Create(ctx context.Context, in AccessApplicationInput) (*AccessApplication, error) {
+	if in.Public && len(in.PolicyUUIDs) != 0 {
+		return nil, ErrInvalid
+	}
 	a.fc.mu.Lock()
 	defer a.fc.mu.Unlock()
 	if err := a.fc.checkExposureWriteLocked(ctx, fakeAccess, false); err != nil {
@@ -313,14 +394,19 @@ func (a *fakeAccessApplications) Create(ctx context.Context, in AccessApplicatio
 	}
 	id := uuid.New().String()
 	app := &AccessApplication{ID: id}
+	if err := a.fc.applyAccessApplication(app, in); err != nil {
+		return nil, err
+	}
 	ensureFakeAccessTagsLocked(a.fc, in.Tags)
-	applyAccessApplication(app, in)
 	a.fc.accessApps[id] = app
-	copy := copyAccessApplication(app)
+	copy := a.fc.copyAccessApplication(app)
 	return &copy, nil
 }
 
 func (a *fakeAccessApplications) Update(ctx context.Context, id string, in AccessApplicationInput) (*AccessApplication, error) {
+	if in.Public && len(in.PolicyUUIDs) != 0 {
+		return nil, ErrInvalid
+	}
 	a.fc.mu.Lock()
 	defer a.fc.mu.Unlock()
 	if err := a.fc.checkExposureWriteLocked(ctx, fakeAccess, false); err != nil {
@@ -330,9 +416,11 @@ func (a *fakeAccessApplications) Update(ctx context.Context, id string, in Acces
 	if !ok {
 		return nil, ErrNotFound
 	}
+	if err := a.fc.applyAccessApplication(app, in); err != nil {
+		return nil, err
+	}
 	ensureFakeAccessTagsLocked(a.fc, in.Tags)
-	applyAccessApplication(app, in)
-	copy := copyAccessApplication(app)
+	copy := a.fc.copyAccessApplication(app)
 	return &copy, nil
 }
 
@@ -553,15 +641,22 @@ func copyConfiguration(config TunnelConfiguration) *TunnelConfiguration {
 	return &out
 }
 
-func applyAccessApplication(app *AccessApplication, in AccessApplicationInput) {
+func (f *FakeClient) applyAccessApplication(app *AccessApplication, in AccessApplicationInput) error {
 	domains := accessApplicationInputDomains(in)
 	policyUUIDs := accessApplicationInputPolicyUUIDs(in)
+	if in.Public {
+		if f.publicBypassPolicyID == "" {
+			return ErrUnavailable
+		}
+		policyUUIDs = []string{f.publicBypassPolicyID}
+	}
 
 	app.Name = in.Name
 	app.Domains = append([]string(nil), domains...)
 	app.Domain = accessApplicationPrimaryDomain(domains)
 	app.PolicyUUIDs = append([]string(nil), policyUUIDs...)
 	app.Tags = append([]string(nil), in.Tags...)
+	return nil
 }
 
 func ensureFakeAccessTagsLocked(fc *FakeClient, tags []string) {
@@ -570,8 +665,13 @@ func ensureFakeAccessTagsLocked(fc *FakeClient, tags []string) {
 	}
 }
 
-func copyAccessApplication(app *AccessApplication) AccessApplication {
+func (f *FakeClient) isPublicAccessApp(app *AccessApplication) bool {
+	return f.publicBypassPolicyID != "" && len(app.PolicyUUIDs) == 1 && app.PolicyUUIDs[0] == f.publicBypassPolicyID
+}
+
+func (f *FakeClient) copyAccessApplication(app *AccessApplication) AccessApplication {
 	copy := *app
+	copy.Public = f.isPublicAccessApp(app)
 	copy.Domains = append([]string(nil), app.Domains...)
 	copy.PolicyUUIDs = append([]string(nil), app.PolicyUUIDs...)
 	copy.Tags = append([]string(nil), app.Tags...)

@@ -30,12 +30,14 @@ type fingerprintConfiguration struct {
 	ConfigurationPolicy string
 	ReadinessGates      []fingerprintReadinessGate
 	HealthAware         *fingerprintHealthAware `json:",omitempty"`
+	Routes              *fingerprintRoutes      `json:",omitempty"`
 }
 
 type fingerprintAccessApplication struct {
 	PrimaryDomain   string
 	CoverageDomains []string
 	PolicyUUIDs     []string
+	Public          bool `json:",omitempty"`
 }
 
 type fingerprintOriginTLS struct {
@@ -66,6 +68,39 @@ type fingerprintHealthAware struct {
 	SuccessThreshold    int32
 }
 
+type fingerprintRoutes struct {
+	Fallback     *fingerprintPathOrigin
+	Paths        []fingerprintPath
+	HealthPolicy *fingerprintHealthPolicy
+}
+
+type fingerprintPath struct {
+	Match               cfztv1alpha1.RouteMatch
+	Origin              fingerprintPathOrigin
+	RequiredForFailover bool
+}
+
+type fingerprintPathOrigin struct {
+	TLS   fingerprintOriginTLS
+	Probe *fingerprintProbe
+}
+
+type fingerprintProbe struct {
+	Path                string
+	ExpectedStatusCodes []int32
+	Interval            time.Duration
+	Timeout             time.Duration
+	FailureThreshold    int32
+	SuccessThreshold    int32
+}
+
+type fingerprintHealthPolicy struct {
+	HealthyFor     time.Duration
+	UnhealthyFor   time.Duration
+	Cooldown       time.Duration
+	FailbackPolicy string
+}
+
 func (r *CloudflareExposureReconciler) configurationFingerprint(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure) (string, error) {
 	apps, err := r.desiredAccessApplications(ctx, exposure)
 	if err != nil {
@@ -79,18 +114,10 @@ func (r *CloudflareExposureReconciler) configurationFingerprint(ctx context.Cont
 func configurationFingerprintFor(exposure *cfztv1alpha1.CloudflareExposure, apps []desiredAccessApplication) (string, error) {
 	failover := exposure.Spec.Failover
 	hostname := normalizeFingerprintDomain(exposure.Spec.Hostname)
-	if failover == nil || failover.Group == "" || hostname == "" || exposure.Spec.Origin == nil {
+	if failover == nil || failover.Group == "" || hostname == "" || (exposure.Spec.Origin == nil && len(exposure.Spec.Routes) == 0) {
 		return "", errors.New("configuration fingerprint requires a failover group, hostname and resolved origin")
 	}
 	accessApps, err := fingerprintApplications(exposure.Spec.Access.Enabled, apps)
-	if err != nil {
-		return "", err
-	}
-	tls, err := fingerprintTLS(exposure.Spec.Origin)
-	if err != nil {
-		return "", err
-	}
-	health, err := fingerprintHealth(exposure.Spec.HealthCheck, failover)
 	if err != nil {
 		return "", err
 	}
@@ -98,19 +125,86 @@ func configurationFingerprintFor(exposure *cfztv1alpha1.CloudflareExposure, apps
 		Hostname:            hostname,
 		AccessEnabled:       exposure.Spec.Access.Enabled,
 		AccessApplications:  accessApps,
-		OriginTLS:           tls,
 		Group:               failover.Group,
 		LeaseSeconds:        failoverLeaseSeconds(exposure),
 		PromotionPolicy:     cmp.Or(failover.PromotionPolicy, cfztv1alpha1.PromotionAutomatic),
 		ConfigurationPolicy: failover.EffectiveConfigurationPolicy(),
 		ReadinessGates:      fingerprintGates(failover.ReadinessGates),
-		HealthAware:         health,
+	}
+	if len(exposure.Spec.Routes) == 0 {
+		config.OriginTLS, err = fingerprintTLS(exposure.Spec.Origin)
+		if err != nil {
+			return "", err
+		}
+		config.HealthAware, err = fingerprintHealth(exposure.Spec.HealthCheck, failover)
+	} else {
+		config.Routes, err = fingerprintRoutedExposure(exposure)
+	}
+	if err != nil {
+		return "", err
 	}
 	encoded, err := json.Marshal(config)
 	if err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("v1:%x", sha256.Sum256(encoded)), nil
+}
+
+func fingerprintRoutedExposure(exposure *cfztv1alpha1.CloudflareExposure) (*fingerprintRoutes, error) {
+	if err := validateRoutedHealthChecks(exposure); err != nil {
+		return nil, err
+	}
+	spec := &exposure.Spec
+	config := fingerprintRoutes{Paths: make([]fingerprintPath, 0, len(spec.Routes))}
+	if spec.Origin != nil {
+		fallback, err := fingerprintRoutedOrigin(spec.Origin, spec.HealthCheck)
+		if err != nil {
+			return nil, err
+		}
+		config.Fallback = &fallback
+	}
+	for _, route := range spec.Routes {
+		configured, err := fingerprintRoutedOrigin(&route.Origin, route.HealthCheck)
+		if err != nil {
+			return nil, err
+		}
+		required := route.EffectiveRequiredForFailover()
+		config.Paths = append(config.Paths, fingerprintPath{Match: route.Match, Origin: configured, RequiredForFailover: required})
+	}
+	slices.SortFunc(config.Paths, func(a, b fingerprintPath) int {
+		return cmp.Or(strings.Compare(a.Match.PathPrefix, b.Match.PathPrefix), strings.Compare(a.Match.ExactPath, b.Match.ExactPath))
+	})
+	if geographicHealthConfigured(exposure) {
+		config.HealthPolicy = &fingerprintHealthPolicy{
+			HealthyFor:   spec.Failover.EffectiveHealthyFor(),
+			UnhealthyFor: spec.Failover.EffectiveUnhealthyFor(),
+		}
+		if healthAware(exposure) {
+			config.HealthPolicy.Cooldown = spec.Failover.EffectiveCooldown()
+			config.HealthPolicy.FailbackPolicy = fingerprintFailbackPolicy(spec.Failover)
+		}
+	}
+	return &config, nil
+}
+
+func fingerprintRoutedOrigin(spec *cfztv1alpha1.OriginSpec, health *cfztv1alpha1.HealthCheckSpec) (fingerprintPathOrigin, error) {
+	tls, err := fingerprintTLS(spec)
+	if err != nil {
+		return fingerprintPathOrigin{}, err
+	}
+	value := fingerprintPathOrigin{TLS: tls}
+	if health != nil {
+		check := health.Effective()
+		value.Probe = &fingerprintProbe{
+			Path:                check.HTTPGet.Path,
+			ExpectedStatusCodes: slices.Sorted(slices.Values(check.HTTPGet.ExpectedStatusCodes)),
+			Interval:            check.Interval.Duration,
+			Timeout:             check.Timeout.Duration,
+			FailureThreshold:    check.FailureThreshold,
+			SuccessThreshold:    check.SuccessThreshold,
+		}
+	}
+	return value, nil
 }
 
 func fingerprintHealth(healthCheck *cfztv1alpha1.HealthCheckSpec, failover *cfztv1alpha1.FailoverSpec) (*fingerprintHealthAware, error) {
@@ -121,15 +215,11 @@ func fingerprintHealth(healthCheck *cfztv1alpha1.HealthCheckSpec, failover *cfzt
 		return nil, errors.New("HealthAware configuration fingerprint requires a health check")
 	}
 	check := healthCheck.Effective()
-	policy := cfztv1alpha1.FailbackManual
-	if failover.Failback != nil {
-		policy = cmp.Or(failover.Failback.Policy, policy)
-	}
 	return &fingerprintHealthAware{
 		HealthyFor:          failover.EffectiveHealthyFor(),
 		UnhealthyFor:        failover.EffectiveUnhealthyFor(),
 		Cooldown:            failover.EffectiveCooldown(),
-		FailbackPolicy:      policy,
+		FailbackPolicy:      fingerprintFailbackPolicy(failover),
 		Path:                check.HTTPGet.Path,
 		ExpectedStatusCodes: slices.Sorted(slices.Values(check.HTTPGet.ExpectedStatusCodes)),
 		Interval:            check.Interval.Duration,
@@ -137,6 +227,13 @@ func fingerprintHealth(healthCheck *cfztv1alpha1.HealthCheckSpec, failover *cfzt
 		FailureThreshold:    check.FailureThreshold,
 		SuccessThreshold:    check.SuccessThreshold,
 	}, nil
+}
+
+func fingerprintFailbackPolicy(spec *cfztv1alpha1.FailoverSpec) string {
+	if spec.Failback != nil {
+		return cmp.Or(spec.Failback.Policy, cfztv1alpha1.FailbackManual)
+	}
+	return cfztv1alpha1.FailbackManual
 }
 
 func fingerprintApplications(enabled bool, apps []desiredAccessApplication) ([]fingerprintAccessApplication, error) {
@@ -149,7 +246,7 @@ func fingerprintApplications(enabled bool, apps []desiredAccessApplication) ([]f
 	canonical := make([]fingerprintAccessApplication, 0, len(apps))
 	for _, app := range apps {
 		primary := accessApplicationPrimaryDomain(app.input.Domains)
-		if primary == "" || len(app.canonicalDomains) == 0 || len(app.input.PolicyUUIDs) == 0 {
+		if primary == "" || len(app.canonicalDomains) == 0 || (len(app.input.PolicyUUIDs) == 0 && !app.input.Public) {
 			return nil, errors.New("configuration fingerprint requires resolved Access domains and policies")
 		}
 		coverage := make([]string, 0, len(app.canonicalDomains))
@@ -162,6 +259,7 @@ func fingerprintApplications(enabled bool, apps []desiredAccessApplication) ([]f
 			PrimaryDomain:   normalizeFingerprintDomain(primary),
 			CoverageDomains: coverage,
 			PolicyUUIDs:     app.input.PolicyUUIDs,
+			Public:          app.input.Public,
 		})
 	}
 	// Validated applications cannot share coverage, so the primary domains

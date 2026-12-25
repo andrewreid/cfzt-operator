@@ -1,6 +1,7 @@
 import { api, list } from "./api.js";
 import { configurationIngress } from "./configurations.js";
 import { Fault } from "./fault.js";
+import { applyIngressAccess } from "./route-access.js";
 import { isID, isObject } from "./validation.js";
 
 const stagingName = /^cfzt-pending-[0-9a-f-]{36}$/;
@@ -224,8 +225,9 @@ async function createTunnel(storage, env, input, site, uid) {
 }
 
 async function updateConfiguration(storage, env, req, site) {
-  const ingress = configurationIngress(req.Input, site, req.Op === "Configurations.UpdateV2");
+  const ingress = configurationIngress(req.Input, site, req.Op);
   const tunnel = await requireTunnel(storage, env, req.ID, site, req.Scope.UID);
+  await applyIngressAccess(storage, tunnel.ID, ingress);
   await api(env, `${tunnelPath(env)}/${tunnel.ID}/configurations`, "PUT", {config: {ingress}});
   return null;
 }
@@ -500,7 +502,8 @@ export async function tunnels(storage, env, req, site) {
       return token;
     }
     case "Configurations.Update":
-    case "Configurations.UpdateV2": return updateConfiguration(storage, env, req, site);
+    case "Configurations.UpdateV2":
+    case "Configurations.UpdateV3": return updateConfiguration(storage, env, req, site);
     case "TunnelRoutes.List": return listRoutes(storage, env, req, site, uid);
     case "TunnelRoutes.Get": return getRoute(storage, env, checkID(req.ID), site, uid);
     case "TunnelRoutes.Create": return writeRoute(storage, env, req, site, uid);

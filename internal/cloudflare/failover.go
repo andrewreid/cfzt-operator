@@ -73,21 +73,26 @@ type FailoverInput struct {
 // MatchRequired are reported by V2 and V3. V3 also reports HealthDecision and
 // the caller's cooldown deadline, if any. CutoverPending means the acquiring
 // site still needs to confirm publication while its acquisition gates pass.
+// AcquisitionGeneration identifies the owner acquisition across publication
+// fences. Generation authorizes writes. Inspect sets PublicationAllowed for a
+// matching live owner when the publication gates currently pass.
 type FailoverState struct {
-	Owner               string
-	TunnelID            string
-	Generation          int64
-	RenewedAt           int64
-	ExpiresAt           int64
-	Action              string
-	RetryAfterSeconds   int64
-	DNSClaimed          bool
-	AccessClaimed       bool
-	ConfigurationResult string
-	MatchRequired       bool
-	HealthDecision      string `json:",omitempty"`
-	CooldownUntil       int64  `json:",omitempty"`
-	CutoverPending      bool   `json:",omitempty"`
+	Owner                 string
+	TunnelID              string
+	Generation            int64
+	AcquisitionGeneration int64 `json:",omitempty"`
+	PublicationAllowed    bool  `json:",omitempty"`
+	RenewedAt             int64
+	ExpiresAt             int64
+	Action                string
+	RetryAfterSeconds     int64
+	DNSClaimed            bool
+	AccessClaimed         bool
+	ConfigurationResult   string
+	MatchRequired         bool
+	HealthDecision        string `json:",omitempty"`
+	CooldownUntil         int64  `json:",omitempty"`
+	CutoverPending        bool   `json:",omitempty"`
 }
 
 const (

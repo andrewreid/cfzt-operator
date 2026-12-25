@@ -34,7 +34,7 @@ func init() {
 
 func recordHealthMetrics(exposure *cfztv1alpha1.CloudflareExposure) {
 	namespace, name := exposure.Namespace, exposure.Name
-	if exposure.Spec.HealthCheck == nil || !exposure.DeletionTimestamp.IsZero() {
+	if !hasPublicationHealthChecks(exposure) || !exposure.DeletionTimestamp.IsZero() {
 		deleteHealthMetrics(namespace, name)
 		return
 	}

@@ -19,6 +19,16 @@ export function nextGeneration(state) {
   return generation;
 }
 
+export function acquisitionGeneration(state) {
+  return state.acquisitionGeneration ?? state.generation;
+}
+
+export function fenceOwner(state) {
+  // An existing binding may predate acquisition generations. Anchor it at its
+  // current generation before the first publication fence after the upgrade.
+  return { ...state, acquisitionGeneration: acquisitionGeneration(state), generation: nextGeneration(state) };
+}
+
 export function renewOwner(state, now, seconds) {
   const retry = state.renewedAt + Math.ceil((state.expiresAt - state.renewedAt) / 2) - now;
   return retry > 0
@@ -27,12 +37,14 @@ export function renewOwner(state, now, seconds) {
 }
 
 export function acquireOwner(state, scope, site, evidence, now, seconds) {
+  const generation = nextGeneration(state);
   let next = {
     hostname: scope.Hostname,
     owner: site.id,
     uid: scope.UID,
     tunnelID: scope.TunnelID,
-    generation: nextGeneration(state),
+    generation,
+    acquisitionGeneration: generation,
     renewedAt: now,
     expiresAt: now + seconds,
     dns: true,
