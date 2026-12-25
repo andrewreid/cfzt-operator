@@ -20,12 +20,19 @@ func applyHealthObservation(exposure *cfztv1alpha1.CloudflareExposure, obs healt
 		clearHealthStatus(exposure)
 		return
 	}
+	if applyProbeObservation(exposure, obs) {
+		setHealthDNSCondition(exposure, obs.DNSManaged, obs.UnknownReason != healthTunnelUnavailable)
+		setHealthReadiness(exposure, obs.Now)
+	}
+}
+
+func applyProbeObservation(exposure *cfztv1alpha1.CloudflareExposure, obs healthObservation) bool {
 	check := exposure.Spec.HealthCheck.Effective()
 	previous := exposure.Status.HealthCheck
 	sameRoute := previous != nil && previous.ObservedGeneration == exposure.Generation && previous.RouteHash == obs.RouteHash
 	attempted := obs.Attempted || obs.ConnectorsDown || len(obs.Results) > 0
 	if attempted && sameRoute && previous.LastProbeTime != nil && obs.Now.Truncate(time.Second).Equal(previous.LastProbeTime.Time) {
-		return
+		return false
 	}
 	previousHealth := metav1.ConditionUnknown
 	status := &cfztv1alpha1.HealthCheckStatus{
@@ -73,8 +80,7 @@ func applyHealthObservation(exposure *cfztv1alpha1.CloudflareExposure, obs healt
 		setUnknownOriginConditions(exposure, unavailableProbeReason(obs.UnknownReason))
 	}
 	updateGeographicHealth(exposure, previous, check, obs.Now)
-	setHealthDNSCondition(exposure, obs.DNSManaged, obs.UnknownReason != healthTunnelUnavailable)
-	setHealthReadiness(exposure, obs.Now)
+	return true
 }
 
 func setObservedTunnelReadiness(exposure *cfztv1alpha1.CloudflareExposure, obs healthObservation) {
@@ -247,6 +253,7 @@ func clearHealthStatus(exposure *cfztv1alpha1.CloudflareExposure) {
 
 func removeHealthStatus(exposure *cfztv1alpha1.CloudflareExposure) {
 	exposure.Status.HealthCheck = nil
+	exposure.Status.RouteHealth = nil
 	for _, condition := range originHealthConditions {
 		meta.RemoveStatusCondition(&exposure.Status.Conditions, condition)
 	}

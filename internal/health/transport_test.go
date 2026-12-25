@@ -272,7 +272,7 @@ func TestProbeRequestLimits(t *testing.T) {
 
 func TestProbeConcurrencyLimit(t *testing.T) {
 	credentials := probeTestCredentials(t, time.Now())
-	started := make(chan struct{}, probeMaxConcurrent)
+	started := make(chan struct{}, ConnectorProbeConcurrency)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	handler := probeHandler("", func(context.Context, Request, string) Result {
@@ -281,15 +281,15 @@ func TestProbeConcurrencyLimit(t *testing.T) {
 		return probeTestResult()
 	})
 	server := newProbeTestRPC(t, credentials, handler)
-	done := make(chan error, probeMaxConcurrent)
-	for range probeMaxConcurrent {
+	done := make(chan error, ConnectorProbeConcurrency)
+	for range ConnectorProbeConcurrency {
 		go func() {
 			_, err := queryProbe(t.Context(), server.Listener.Addr().String(), credentials, Request{})
 			done <- err
 		}()
 	}
 	deadline := time.After(5 * time.Second)
-	for range probeMaxConcurrent {
+	for range ConnectorProbeConcurrency {
 		select {
 		case <-started:
 		case err := <-done:
@@ -303,7 +303,7 @@ func TestProbeConcurrencyLimit(t *testing.T) {
 		t.Errorf("overload error = %v, want HTTP 503", err)
 	}
 	cancel()
-	for range probeMaxConcurrent {
+	for range ConnectorProbeConcurrency {
 		if err := <-done; err != nil {
 			t.Errorf("query failed after acquiring a slot: %v", err)
 		}

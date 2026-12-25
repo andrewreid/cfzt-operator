@@ -140,7 +140,7 @@ func (f fakeFailover) decideLegacy(
 	case live && owns:
 		action, retry = group.renew(now, seconds)
 		if group.evidence.propose(in) {
-			group.state.Generation++
+			group.fenceOwner()
 		}
 	case forced || (!live && in.Policy != failoverPolicyManual):
 		if !group.evidence.canAcquire(in, forced, live, owns) {
@@ -222,7 +222,10 @@ func (f fakeFailover) Inspect(ctx context.Context, in FailoverInput) (*FailoverS
 	}
 	switch {
 	case group.matches(scope, in.SiteID):
-		return group.result(FailoverHold, 0), nil
+		state := group.result(FailoverHold, 0)
+		now := f.fc.failoverNow()
+		state.PublicationAllowed = !scope.Cleanup && group.live(now.Unix()) && group.health.canPublish(now.UnixMilli())
+		return state, nil
 	case group != nil && group.released:
 		return group.result(FailoverReleased, 0), nil
 	default:
@@ -397,22 +400,34 @@ func (g *fakeFailoverGroup) renew(now, seconds int64) (action string, retry int6
 
 func (g *fakeFailoverGroup) acquire(scope Scope, in FailoverInput, now, seconds int64) {
 	g.uid = scope.UID
+	generation := g.state.Generation + 1
 	g.state = FailoverState{
-		Owner:      in.SiteID,
-		TunnelID:   scope.TunnelID,
-		Generation: g.state.Generation + 1,
-		RenewedAt:  now,
-		ExpiresAt:  now + seconds,
+		Owner:                 in.SiteID,
+		TunnelID:              scope.TunnelID,
+		Generation:            generation,
+		AcquisitionGeneration: generation,
+		RenewedAt:             now,
+		ExpiresAt:             now + seconds,
 	}
 	g.released = false
 	g.resources |= fakeDNS
 	g.evidence.proposeOnAcquire(in)
 }
 
+func (g *fakeFailoverGroup) fenceOwner() {
+	if g.state.AcquisitionGeneration == 0 {
+		g.state.AcquisitionGeneration = g.state.Generation
+	}
+	g.state.Generation++
+}
+
 func (g *fakeFailoverGroup) result(action string, retry int64) *FailoverState {
 	var result FailoverState
 	if g != nil {
 		result = g.state
+		if result.Owner != "" && result.AcquisitionGeneration == 0 {
+			result.AcquisitionGeneration = result.Generation
+		}
 		result.DNSClaimed = g.resources&fakeDNS != 0
 		result.AccessClaimed = g.resources&fakeAccess != 0
 	}

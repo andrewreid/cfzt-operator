@@ -1,7 +1,7 @@
 import { Fault } from "./fault.js";
 import { elect, removeCandidate } from "./failover-election.js";
 import { acquisitionAllowed, propose } from "./failover-evidence.js";
-import { acquireOwner, nextGeneration, renewOwner } from "./failover-lease.js";
+import { acquireOwner, fenceOwner, renewOwner } from "./failover-lease.js";
 
 export function parseHealth(input, evidence) {
   const healthState = input.HealthState === undefined ? "Unknown" : input.HealthState;
@@ -32,7 +32,7 @@ export function cooldownUntil(state, site, now) {
 
 function suspendPublication(state) {
   if (state.publicationSuspended) return state;
-  const next = { ...state, publicationSuspended: true, generation: nextGeneration(state) };
+  const next = { ...fenceOwner(state), publicationSuspended: true };
   delete next.healthExpiresAtMillis;
   delete next.gateExpiresAtMillis;
   return next;
@@ -67,7 +67,7 @@ function maintainOwner(state, evidence, health, assessment, nowMillis, now, seco
     delete next.publicationSuspended;
     if (gateExpiry === undefined) delete next.gateExpiresAtMillis;
     else next.gateExpiresAtMillis = gateExpiry;
-    if (fence) next.generation = nextGeneration(state);
+    if (fence) next = fenceOwner(next);
   }
   return { ...lease, next, decision: "Serving", consumeForce: force };
 }

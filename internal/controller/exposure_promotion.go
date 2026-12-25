@@ -29,6 +29,9 @@ type promotionEvaluation struct {
 	geoGateExpiry   int64
 	geoRouteFailure string
 	geoRouteMessage string
+	// For decisions only, direct origin probes can use a current logical
+	// path plan while a public ingress write awaits its acknowledgement.
+	pathPublicationPending bool
 }
 
 func (r *CloudflareExposureReconciler) evaluatePromotion(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, routeReady bool) promotionEvaluation {
@@ -118,7 +121,7 @@ func configurationMessage(reason string) string {
 
 func (p *promotionEvaluation) apply(exposure *cfztv1alpha1.CloudflareExposure) {
 	exposure.Status.Promotion = p.status.DeepCopy()
-	if exposure.Spec.HealthCheck == nil {
+	if !hasPublicationHealthChecks(exposure) {
 		status, reason, message := p.tunnel, ReasonTunnelNotReady, "Waiting for a ready tunnel and its accepted route"
 		if !p.routeReady {
 			status = metav1.ConditionFalse
@@ -278,7 +281,11 @@ func (r *CloudflareExposureReconciler) confirmPromotion(ctx context.Context, exp
 		})
 	}
 	fingerprint := promotion.status.ConfigurationFingerprint
-	if err := r.verifyPromotionConfirmation(ctx, exposure, tunnel, promotion, state); err != nil {
+	verifyErr := r.verifyPromotionConfirmation(ctx, exposure, tunnel, promotion, state)
+	if verifyErr == nil && protectedPathExposure(exposure) {
+		verifyErr = r.verifyPathPublication(ctx, exposure, tunnel, status.RoutesAccessHash, false)
+	}
+	if err := verifyErr; err != nil {
 		if boundExposureSource(exposure) && errors.Is(err, origin.ErrInvalidOrigin) {
 			return r.rejectGatewaySource(ctx, exposure, err)
 		}
@@ -304,6 +311,9 @@ func (r *CloudflareExposureReconciler) confirmPromotion(ctx context.Context, exp
 		return ctrl.Result{}, errors.Join(fmt.Errorf("confirm failover configuration: %w", err), statusErr)
 	}
 	promotion.observeConfiguration(confirmed.ConfigurationResult)
+	if message := unavailablePathOrigins(tunnel, exposure); message != "" {
+		return requeue, setPublication(false, ReasonOriginInvalid, message)
+	}
 	return requeue, setPublication(true, ReasonReconciled, "Exposure reconciled")
 }
 
@@ -401,7 +411,14 @@ func verifyExpectedPromotionRoute(ctx context.Context, reader client.Reader, ava
 }
 
 func resolveExpectedPromotionRoute(ctx context.Context, reader client.Reader, available GatewayAPIAvailability, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, publishedRoute string) (*cfztv1alpha1.CloudflareExposure, error) {
-	if tunnel.Status.PendingIngressDocHash != "" || tunnel.Status.IngressDocHash == "" {
+	if tunnel.Status.PendingIngressDocHash != "" {
+		return nil, errPromotionInputsChanged
+	}
+	return resolveAcceptedPromotionRoute(ctx, reader, available, exposure, tunnel, publishedRoute)
+}
+
+func resolveAcceptedPromotionRoute(ctx context.Context, reader client.Reader, available GatewayAPIAvailability, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, publishedRoute string) (*cfztv1alpha1.CloudflareExposure, error) {
+	if tunnel.Status.IngressDocHash == "" {
 		return nil, errPromotionInputsChanged
 	}
 	resolved, sourceHash, err := currentExposureOrigin(ctx, reader, available, exposure)
@@ -422,6 +439,10 @@ func resolveExpectedPromotionRoute(ctx context.Context, reader client.Reader, av
 }
 
 func resolvedExposureRouteHash(ctx context.Context, reader client.Reader, resolved *cfztv1alpha1.CloudflareExposure, sourceHash string) (string, error) {
+	if len(resolved.Spec.Routes) > 0 {
+		plan, _, err := resolveExposurePathPlan(ctx, reader, resolved)
+		return acceptedExposureRouteHash(plan.Hash, sourceHash), err
+	}
 	caHash, _, err := resolveExposureCA(ctx, reader, resolved)
 	if err != nil {
 		return "", fmt.Errorf("verify current origin CA: %w", err)

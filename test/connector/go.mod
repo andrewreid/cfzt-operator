@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	// cloudflare/cloudflared:2026.12.2 was built from 73fc76dfd2d2af8e9714d0b31fbb81b95e4f40df.
 	github.com/cloudflare/cloudflared v0.0.0-20261217131526-73fc76dfd2d2
+	github.com/go-jose/go-jose/v4 v4.1.6
 	github.com/rs/zerolog v1.20.0
 )
 
@@ -20,7 +21,6 @@ require (
 	github.com/getsentry/sentry-go v0.43.0 // indirect
 	github.com/go-chi/chi/v5 v5.5.0 // indirect
 	github.com/go-chi/cors v1.2.1 // indirect
-	github.com/go-jose/go-jose/v4 v4.1.6 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/gobwas/httphead v0.1.0 // indirect

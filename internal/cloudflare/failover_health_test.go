@@ -38,6 +38,15 @@ func (s healthTestSite) confirm(t *testing.T, want error) {
 	}
 }
 
+func (s healthTestSite) inspectPublication(t *testing.T, generation, acquisition int64, allowed bool) {
+	t.Helper()
+	state, err := s.client.Failover().Inspect(WithScope(t.Context(), s.scope), s.input)
+	requireFailoverDecision(t, state, err, FailoverHold, generation)
+	if state.AcquisitionGeneration != acquisition || state.PublicationAllowed != allowed {
+		t.Fatalf("Inspect = %#v, want acquisition %d and publication allowed %t", state, acquisition, allowed)
+	}
+}
+
 func TestHealthAwareFailoverParity(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -101,6 +110,10 @@ func exerciseHealthAwarePublication(t *testing.T, home, peer healthTestSite, set
 	home.decide(t, FailoverBlocked, HealthDecisionIneligible, 0)
 	home.input.HealthExpiresAtMillis = 1002000
 	lease := home.decide(t, FailoverAcquire, HealthDecisionServing, 1)
+	// Recover ownership even if the caller did not record the Acquire result.
+	beforeAcquire := home
+	beforeAcquire.scope.Generation = 0
+	beforeAcquire.inspectPublication(t, 1, 1, true)
 	home.confirm(t, nil)
 	scope := home.scope
 	scope.ConfigurationFingerprint = ""
@@ -109,13 +122,16 @@ func exerciseHealthAwarePublication(t *testing.T, home, peer healthTestSite, set
 	home.decide(t, FailoverHold, HealthDecisionServing, 1)
 
 	setTime(1003)
+	home.inspectPublication(t, 1, 1, false)
 	home.confirm(t, ErrConflict)
 	home.checkHealthDelete(t, record, ErrConflict)
 	home.input.HealthExpiresAtMillis = 1100000
 	home.decide(t, FailoverHold, HealthDecisionServing, 2)
+	home.inspectPublication(t, 2, 1, true)
 	setTime(1004)
 	home.input.HealthState = FailoverHealthUnknown
 	home.decide(t, FailoverHold, HealthDecisionUnknown, 3)
+	home.inspectPublication(t, 3, 1, false)
 	home.confirm(t, ErrConflict)
 	home.checkHealthDelete(t, record, ErrConflict)
 	legacy := home
@@ -125,6 +141,7 @@ func exerciseHealthAwarePublication(t *testing.T, home, peer healthTestSite, set
 	legacy.decide(t, FailoverBlocked, "", 3)
 	home.input.HealthState = FailoverHealthHealthy
 	home.decide(t, FailoverHold, HealthDecisionServing, 4)
+	home.inspectPublication(t, 4, 1, true)
 	home.confirm(t, nil)
 
 	home.input.HealthState = FailoverHealthUnhealthy
@@ -170,6 +187,7 @@ func exerciseHealthAwareElection(t *testing.T, home, peer healthTestSite, setTim
 	setTime(1035)
 	home.decide(t, FailoverBlocked, HealthDecisionElecting, 1)
 	peer.decide(t, FailoverAcquire, HealthDecisionServing, 2)
+	peer.inspectPublication(t, 2, 2, true)
 	if state := home.decide(t, FailoverBlocked, HealthDecisionCooldown, 2); state.CooldownUntil != 1095 || state.RetryAfterSeconds > 5 {
 		t.Fatalf("cooldown = %#v, want deadline 1095 and a bounded retry", state)
 	}

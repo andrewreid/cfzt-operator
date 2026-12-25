@@ -13,7 +13,7 @@ import (
 const (
 	exposureIndexTunnelRefName = "spec.tunnelRef.name"
 	exposureIndexHostname      = "spec.hostname"
-	exposureIndexPolicyRefName = "spec.access.applications.policies.policyRef.name"
+	exposureIndexPolicyRefName = "accessPolicyRefName"
 	exposureIndexFailoverGroup = "spec.failover.group"
 	exposureIndexCABundleRef   = "spec.origin.tls.caBundleRef.name"
 	exposureIndexProfileRef    = "spec.profileRef.name"
@@ -53,11 +53,7 @@ func indexCloudflareExposureFields(ctx context.Context, mgr ctrl.Manager) error 
 	}
 	if err := indexer.IndexField(ctx, &cfztv1alpha1.CloudflareExposure{}, exposureIndexCABundleRef, func(obj client.Object) []string {
 		exposure := obj.(*cfztv1alpha1.CloudflareExposure)
-		origin := exposure.Spec.Origin
-		if origin == nil || origin.TLS == nil || origin.TLS.CABundleRef == nil || origin.TLS.CABundleRef.Name == "" {
-			return nil
-		}
-		return []string{origin.TLS.CABundleRef.Name}
+		return exposureCABundleRefNames(exposure)
 	}); err != nil {
 		return err
 	}
@@ -171,7 +167,7 @@ func listRoutesByTunnel(ctx context.Context, c client.Client, tunnelName string)
 
 func exposurePolicyRefNames(exposure *cfztv1alpha1.CloudflareExposure) []string {
 	names := make(map[string]struct{})
-	for _, app := range exposure.Spec.Access.Applications {
+	for _, app := range effectiveAccessTargets(exposure) {
 		for _, policy := range app.Policies {
 			if policy.PolicyRef.Name == "" {
 				continue

@@ -420,3 +420,52 @@ func (r *failedProfileRead) Get(ctx context.Context, key client.ObjectKey, objec
 	r.reads++
 	return r.err
 }
+
+func TestApplyExposureProfileToNativeRoutes(t *testing.T) {
+	exposure, profile := resolverProfileObjects()
+	exposure.Spec.Origin = nil
+	exposure.Spec.Failover = &cfztv1alpha1.FailoverSpec{PromotionPolicy: cfztv1alpha1.PromotionHealthAware}
+	exposure.Spec.Routes = []cfztv1alpha1.ExposureRoute{
+		pathAdmissionRoute(testNativePathAPIName, cfztv1alpha1.RouteMatch{PathPrefix: testNativePathAPIMatch}),
+		pathAdmissionRoute("root", cfztv1alpha1.RouteMatch{ExactPath: "/"}),
+	}
+	exposure.Spec.Routes[1].HealthCheck = &cfztv1alpha1.HealthCheckSpec{HTTPGet: cfztv1alpha1.HTTPGetHealthCheck{Path: "/inline-root"}}
+	profile.Spec.Origin = &cfztv1alpha1.ExposureProfileOrigin{Timeouts: &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: 4 * time.Second}}}
+	profile.Spec.HealthCheck = &cfztv1alpha1.ExposureProfileHealthCheck{HTTPGet: cfztv1alpha1.HTTPGetHealthCheck{Path: "/profile-check"}}
+
+	withoutDefaultProbe := profile.DeepCopy()
+	withoutDefaultProbe.Spec.HealthCheck = nil
+	withoutDefaultReader := resolverProfileClient(t, withoutDefaultProbe)
+	missing := exposure.DeepCopy()
+	if _, err := applyExposureProfile(t.Context(), withoutDefaultReader, missing, ""); !errors.Is(err, errInvalidProfile) || !strings.Contains(err.Error(), "for route") {
+		t.Fatalf("missing participating route probe returned %v", err)
+	}
+	missing.Spec.Routes[0].RequiredForFailover = new(false)
+	if _, err := applyExposureProfile(t.Context(), withoutDefaultReader, missing, ""); err != nil {
+		t.Fatalf("optional route without a probe invalidated the profile: %v", err)
+	}
+	missing.Spec.Origin = missing.Spec.Routes[0].Origin.DeepCopy()
+	if _, err := applyExposureProfile(t.Context(), withoutDefaultReader, missing, ""); !errors.Is(err, errInvalidProfile) || !strings.Contains(err.Error(), "fallback origin") {
+		t.Fatalf("missing fallback probe returned %v", err)
+	}
+
+	if _, err := applyExposureProfile(t.Context(), resolverProfileClient(t, profile), exposure, ""); err != nil {
+		t.Fatal(err)
+	}
+	if exposure.Spec.Origin != nil || exposure.Spec.HealthCheck != nil {
+		t.Fatal("profile synthesized a fallback origin or health check")
+	}
+	for i, want := range []string{"/profile-check", "/inline-root"} {
+		route := &exposure.Spec.Routes[i]
+		if route.HealthCheck.HTTPGet.Path != want || route.Origin.Timeouts.Connect.Duration != 4*time.Second {
+			t.Fatalf("profile produced unexpected effective origin or probe for %s", route.Name)
+		}
+	}
+
+	profile.Spec.RequireAccess = true
+	exposure.Spec.Access = pathAdmissionAccess()
+	exposure.Spec.Routes[0].Access = &cfztv1alpha1.RouteAccessSpec{Public: true}
+	if _, err := applyExposureProfile(t.Context(), resolverProfileClient(t, profile), exposure, ""); !errors.Is(err, errInvalidProfile) || !strings.Contains(err.Error(), "requires Access for route") {
+		t.Fatalf("profile requiring Access admitted a public route: %v", err)
+	}
+}

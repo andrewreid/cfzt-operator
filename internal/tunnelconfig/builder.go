@@ -30,6 +30,11 @@ type Route struct {
 	SourceHash        string
 	LastAppliedOrigin *cfztv1alpha1.OriginSpec
 	CAHash            string
+	FallbackReason    string
+	PathOrigins       []cfztv1alpha1.PathOriginStatus
+	AccessBlocked     bool
+	RoutesAccessHash  string
+	AccessAppID       string
 }
 
 type Result struct {
@@ -42,6 +47,16 @@ type PlanOptions struct {
 	SourceHashes map[types.UID]string
 	Invalid      map[types.UID]bool
 	Withdrawn    map[types.UID]bool
+	PathPlans    map[types.UID]ExposurePlan
+	PathAccess   map[types.UID]PathAccess
+}
+
+// PathAccess distinguishes the desired path snapshot from the ingress that
+// may serve traffic while the Access controller reconciles authorization.
+type PathAccess struct {
+	Blocked        bool
+	Hash           string
+	ApplicationIDs map[string]string
 }
 
 type HostnameConflictError struct {
@@ -69,6 +84,17 @@ func Build(exposures []cfztv1alpha1.CloudflareExposure) (*Result, error) {
 
 	result := &Result{}
 	for _, exposure := range ordered {
+		if len(exposure.Spec.Routes) != 0 {
+			plan, err := PathPlan(&exposure, PathOriginResult{}, nil)
+			if err != nil {
+				return nil, fmt.Errorf("exposure %s/%s: %w", exposure.Namespace, exposure.Name, err)
+			}
+			if plan.HasUnavailableOrigins() {
+				return nil, fmt.Errorf("exposure %s/%s: invalid or unresolved path origin", exposure.Namespace, exposure.Name)
+			}
+			result.addPathPlan(exposure, plan, "", PathAccess{Blocked: exposure.Spec.Access.Enabled})
+			continue
+		}
 		rule, err := Rule(exposure.Spec.Hostname, exposure.Spec.Origin, "")
 		if err != nil {
 			return nil, fmt.Errorf("exposure %s/%s: %w", exposure.Namespace, exposure.Name, err)
@@ -113,9 +139,27 @@ func Plan(exposures []cfztv1alpha1.CloudflareExposure, previous []cfztv1alpha1.R
 		hostname := exposure.Spec.Hostname
 		caHash := options.CAHashes[exposure.UID]
 		rule, err := Rule(hostname, exposure.Spec.Origin, caHash)
-		if err == nil && counts[hostname] == 1 && !options.Invalid[exposure.UID] {
-			result.add(exposure, rule, exposure.Spec.Origin, caHash, options.SourceHashes[exposure.UID])
-			continue
+		if counts[hostname] == 1 && !options.Invalid[exposure.UID] {
+			if len(exposure.Spec.Routes) > 0 {
+				plan, ok := options.PathPlans[exposure.UID]
+				if !ok {
+					plan, err = PathPlan(&exposure, PathOriginResult{CAHash: caHash}, nil)
+					if err != nil {
+						blocked[hostname] = struct{}{}
+						continue
+					}
+				}
+				access, ok := options.PathAccess[exposure.UID]
+				if !ok {
+					access.Blocked = exposure.Spec.Access.Enabled
+				}
+				result.addPathPlan(exposure, plan, options.SourceHashes[exposure.UID], access)
+				continue
+			}
+			if err == nil {
+				result.add(exposure, rule, exposure.Spec.Origin, caHash, options.SourceHashes[exposure.UID])
+				continue
+			}
 		}
 
 		key := identity{exposure.UID, exposure.Namespace, exposure.Name, hostname}
@@ -134,6 +178,23 @@ func Plan(exposures []cfztv1alpha1.CloudflareExposure, previous []cfztv1alpha1.R
 			return nil, fmt.Errorf("multiple accepted routes for %s/%s at %q", exposure.Namespace, exposure.Name, hostname)
 		}
 		old := matches[0]
+		if len(old.PathOrigins) > 0 {
+			plan, err := restorePathPlan(old)
+			if err != nil {
+				return nil, err
+			}
+			access := PathAccess{Blocked: old.AccessBlocked, Hash: old.RoutesAccessHash}
+			if current, ok := options.PathAccess[exposure.UID]; ok {
+				if current.Blocked || current.Hash != access.Hash {
+					access = PathAccess{Blocked: true, Hash: current.Hash}
+				} else if !access.Blocked {
+					access = current
+				}
+			}
+			replayed[hostname] = key
+			result.addPathPlan(exposure, plan, old.SourceHash, access)
+			continue
+		}
 		acceptedOrigin := old.LastAppliedOrigin
 		if acceptedOrigin != nil {
 			rule, err = Rule(hostname, acceptedOrigin, old.CAHash)
@@ -153,6 +214,23 @@ func Plan(exposures []cfztv1alpha1.CloudflareExposure, previous []cfztv1alpha1.R
 	result.guardBlockedHostnames(blocked)
 	result.Config.Ingress = append(result.Config.Ingress, cloudflare.IngressRule{Service: CatchAllService})
 	return result, nil
+}
+
+func (r *Result) addPathPlan(exposure cfztv1alpha1.CloudflareExposure, plan ExposurePlan, sourceHash string, access PathAccess) {
+	if access.ApplicationIDs != nil {
+		plan = plan.withAccessApps(access.ApplicationIDs)
+	}
+	if access.Blocked {
+		r.Config.Ingress = append(r.Config.Ingress, unavailableHost(exposure.Spec.Hostname))
+	} else {
+		r.Config.Ingress = append(r.Config.Ingress, plan.Ingress...)
+	}
+	r.Routes = append(r.Routes, Route{
+		ExposureUID: exposure.UID, Namespace: exposure.Namespace, Name: exposure.Name, Hostname: exposure.Spec.Hostname,
+		Hash: plan.Hash, SourceHash: sourceHash, LastAppliedOrigin: plan.LastAppliedOrigin, CAHash: plan.CAHash,
+		FallbackReason: plan.FallbackReason, PathOrigins: plan.PathOrigins, AccessBlocked: access.Blocked, RoutesAccessHash: access.Hash,
+		AccessAppID: plan.Ingress[len(plan.Ingress)-1].AccessAppID,
+	})
 }
 
 func (r *Result) add(exposure cfztv1alpha1.CloudflareExposure, rule cloudflare.IngressRule, acceptedOrigin *cfztv1alpha1.OriginSpec, caHash, sourceHash string) {
@@ -199,7 +277,7 @@ func (r *Result) guardBlockedHostnames(blocked map[string]struct{}) {
 			suffix = parent
 		}
 	}
-	slices.SortFunc(r.Config.Ingress, func(left, right cloudflare.IngressRule) int {
+	slices.SortStableFunc(r.Config.Ingress, func(left, right cloudflare.IngressRule) int {
 		return compareHostnames(left.Hostname, right.Hostname)
 	})
 }
@@ -324,15 +402,21 @@ func HashRule(rule cloudflare.IngressRule) string {
 	}
 	canonical := struct {
 		Hostname      string                    `json:"hostname,omitempty"`
+		Path          string                    `json:"path,omitempty"`
 		Service       string                    `json:"service"`
 		OriginRequest *cloudflare.OriginRequest `json:"originRequest,omitempty"`
 	}{
 		Hostname:      rule.Hostname,
+		Path:          rule.Path,
 		Service:       rule.Service,
 		OriginRequest: request,
 	}
 	// The hash input contains only strings, booleans and integers.
 	data, _ := json.Marshal(canonical)
+	return hashJSON(data)
+}
+
+func hashJSON(data []byte) string {
 	sum := sha256.Sum256(data)
 	return fmt.Sprintf("sha256:%x", sum)
 }

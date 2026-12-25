@@ -26,8 +26,15 @@ Defaults and options
 Required fields
 
 - Set `metadata.namespace` and `spec.tunnelRef.name`.
-- Set `spec.hostname` unless Access is disabled and an eligible Gateway API source can derive a single hostname. Native Gateway API routing requires a concrete hostname. Other origin types accept one leading wildcard label with at least two labels after it.
+- Set `spec.hostname` unless Access is disabled and an eligible Gateway API source can derive a single hostname. Native Gateway API routing and path routes require a concrete hostname. Other origin types accept one leading wildcard label with at least two labels after it.
 - Set `spec.origin.protocol`, `host`, and `port` for an explicit origin. A Service or native Gateway API source can supply the destination.
+
+Native path routing (v0.6)
+
+- Use one Exposure per hostname. Choose `spec.routes` at creation. Omit `sourceRef`. Supply one to eight routes with unique names (`default` is reserved), explicit `origin` and one of `match.pathPrefix` or `match.exactPath`. The optional `spec.origin` handles unmatched requests. Without it the tunnel returns 404.
+- Select unique absolute paths up to 128 characters. Segments allow ASCII letters, digits, dots, underscores, tildes and hyphens. Reject empty segments and dot segments. Use `exactPath: /` for the root. The longest matching literal wins. A prefix covers itself and descendants. Prefixes remain on the forwarded request.
+- For Access, require managed DNS, `spec.access.enabled: true` and one to three bindings in `spec.access.policies`. Omit `applications`. Prefix overrides use `routes[].access.policies`. Omitted overrides inherit the nearest enclosing prefix override or the hostname defaults. Exact matches always inherit. `access.public: true` on a prefix requires the Worker's configured `PUBLIC_BYPASS_POLICY_ID` and is incompatible with a profile's `requireAccess: true`. [Worker settings](../../../coordinator/README.md#configure-access-for-path-routing)
+- Set `healthCheck` on the route whose origin serves the check. A top-level check needs a fallback origin. `HealthAware` and `failover.health` require effective checks on each participating path and any explicit fallback. `requiredForFailover` defaults to true on routes. At least one required check must remain. Failover moves the whole hostname.
 
 Origin trust and HTTP options
 
@@ -45,7 +52,7 @@ Application health
 Access and sources
 
 - `spec.access.enabled` defaults to `false`.
-- With Access enabled, declare an explicit hostname and one to three `spec.access.applications` entries keyed by `name`. Each has one to three ordered `domains` under the Exposure hostname and one to three ordered `policies`. The first domain is the primary domain. A bare hostname and `hostname/*` count as duplicate coverage.
+- For single-origin Access, declare an explicit hostname and one to three `spec.access.applications` entries keyed by `name`. Each has one to three ordered `domains` under the Exposure hostname and one to three ordered `policies`. The first domain is the primary domain. A bare hostname and `hostname/*` count as duplicate coverage.
 - Each `policies[]` entry uses `policyRef.uuid` for an existing Cloudflare policy or `policyRef.name` for a managed `CloudflareAccessPolicy`. Use exactly one of these fields per binding.
 - Use same-namespace sources. A `Service` source with `apiVersion: v1` defaults the protocol to HTTP and the host to the Service DNS name. It fills in `origin.port` for a single-port Service. Use the Service port for an explicit setting.
 - A `Gateway`, `HTTPRoute`, or `TLSRoute` source uses `apiVersion: gateway.networking.k8s.io/v1`. Install the applicable Gateway API CRDs before starting the operator. Use `origin.routingMode: Gateway` to select a listener. An `HTTPRoute` or `TLSRoute` can use `Backend` to resolve a Service backend directly. This bypasses Gateway routing, filters and authorization.
@@ -56,6 +63,7 @@ Immutable fields
 
 - `spec.tunnelRef.name`
 - `spec.sourceRef`
+- The choice of routed or single-origin mode, and `spec.access.enabled` on a routed Exposure
 - `spec.hostname`, except when it is first derived from an eligible Gateway API source
 - Failover membership, including whether `spec.failover` exists and its `group`
 
@@ -77,8 +85,8 @@ Failover
 - Match the consumer's namespace and set `spec.profileRef.name` on the Exposure.
 - Configure at least one of `origin`, `healthCheck`, or `requireAccess: true`.
 - `origin.tls` requires verified HTTPS. A profile CA reference fixes the ConfigMap and key. `origin.timeouts` supplies per-field defaults, and inline values take precedence.
-- A profile supplies the whole `healthCheck` when the Exposure omits it. An inline check replaces the profile check.
-- `requireAccess: true` requires an Access application including the bare hostname and policy bindings. Named policies must be Ready for their current generation.
+- A profile supplies the whole `healthCheck` when an origin omits it. An inline check replaces the profile check for that origin.
+- `requireAccess: true` requires a bare-host application and policy bindings. For a routed Exposure, `spec.access.policies` supplies these bindings and every route must stay protected. Named policies must be Ready for their current generation.
 
 ## CloudflareAccessPolicy
 

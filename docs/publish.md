@@ -57,6 +57,8 @@ curl -sS -D - -o /dev/null https://jellyfin.example.com/
 
 ## Choose an origin and DNS settings
 
+To send different paths on this hostname to different applications, use [native path routing](path-routing.md) when creating the Exposure. For a single origin, choose one of the following options.
+
 For a Service reference, the operator fills in the missing host as `<service>.<namespace>.svc.cluster.local`. It defaults the protocol to `http` and fills in the port if the Service has exactly one. Set `origin.port` explicitly for a multiport Service and use the Service port. The operator persists these defaults and adds an owner reference so Kubernetes removes the Exposure when you delete the Service. A [Gateway API source](gateway-api.md) can also resolve a listener or route backend.
 
 For a standalone origin, leave out `sourceRef` and set `origin.protocol`, `origin.host`, and `origin.port` when creating the Exposure. The host can be a DNS name or a bare IP address reachable from `cloudflared`. HTTPS origins verify the certificate by default. [HTTPS origins](https-origins.md)

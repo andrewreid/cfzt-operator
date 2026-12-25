@@ -131,7 +131,7 @@ jobs:
           }
 
           run_test TestCloudflarePreflight 5m
-          run_test TestCloudflareLifecycle 20m
+          run_test TestCloudflareLifecycle 30m
           run_test TestFailoverLifecycle 20m
           run_test TestCloudflareHTTPSOriginConfiguration 5m
           CF_EVIDENCE_GROUP="$CF_CI_EVIDENCE_GROUP" \

@@ -1206,15 +1206,28 @@ spec:
                 type: string
               ingressDocHash:
                 type: string
+              ingressObservedGeneration:
+                description: IngressObservedGeneration is the tunnel generation of
+                  the verified ingress document.
+                format: int64
+                type: integer
               pendingIngressDocHash:
                 description: PendingIngressDocHash marks an ingress configuration
                   write awaiting confirmation.
                 type: string
               routes:
                 items:
-                  description: RouteStatus records the last-written ingress rule for
-                    one CloudflareExposure.
+                  description: RouteStatus records the last-written ingress configuration
+                    for one CloudflareExposure.
                   properties:
+                    accessAppId:
+                      description: AccessAppID identifies the application whose token
+                        the fallback rule verifies.
+                      type: string
+                    accessBlocked:
+                      description: AccessBlocked indicates that ingress returns 503
+                        pending Access verification.
+                      type: boolean
                     caHash:
                       description: CAHash is the lowercase SHA-256 hex digest of the
                         CA bundle bytes used for this rule.
@@ -1225,6 +1238,10 @@ spec:
                         UID is a type that holds unique ID values, including UUIDs.  Because we
                         don't ONLY use UUIDs, this is an alias to string.  Being a type captures
                         intent and helps make sure that UIDs and names do not get conflated.
+                      type: string
+                    fallbackReason:
+                      description: FallbackReason records why the fallback origin
+                        is unavailable.
                       type: string
                     hash:
                       type: string
@@ -1323,6 +1340,153 @@ spec:
                     name:
                       type: string
                     namespace:
+                      type: string
+                    pathOrigins:
+                      description: PathOrigins records the accepted origin and request
+                        path for each native route.
+                      items:
+                        description: PathOriginStatus records the last accepted native
+                          route.
+                        properties:
+                          accessAppId:
+                            description: AccessAppID identifies the application whose
+                              token this path rule verifies.
+                            type: string
+                          caHash:
+                            description: CAHash is the SHA-256 hex digest of the CA
+                              bundle bytes for this path.
+                            pattern: ^[0-9a-f]{64}$
+                            type: string
+                          hash:
+                            description: Hash identifies the ingress configuration
+                              for this path.
+                            type: string
+                          lastAppliedOrigin:
+                            description: LastAppliedOrigin is the origin resolved
+                              at the last successful ingress write.
+                            properties:
+                              host:
+                                description: Host is a DNS hostname or bare IP address.
+                                  Use no brackets around IPv6.
+                                maxLength: 254
+                                minLength: 1
+                                pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*)$
+                                type: string
+                              http:
+                                description: OriginHTTP configures HTTP requests sent
+                                  to the origin.
+                                properties:
+                                  hostHeader:
+                                    description: HostHeader overrides the HTTP Host
+                                      header, with an optional port.
+                                    maxLength: 260
+                                    pattern: ^([a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*\.?|\[[a-fA-F0-9.]*:[a-fA-F0-9.:]*:[a-fA-F0-9.]*\])(:[0-9]{1,5})?$
+                                    type: string
+                                  http2:
+                                    description: HTTP2 enables HTTP/2 for an HTTPS
+                                      origin.
+                                    type: boolean
+                                type: object
+                              port:
+                                format: int32
+                                maximum: 65535
+                                minimum: 1
+                                type: integer
+                              protocol:
+                                enum:
+                                - http
+                                - https
+                                type: string
+                              routingMode:
+                                description: RoutingMode selects how to resolve a
+                                  Gateway API origin.
+                                enum:
+                                - Gateway
+                                - Backend
+                                type: string
+                              timeouts:
+                                description: |-
+                                  OriginTimeouts configures connection and TLS handshake limits. A supplied
+                                  timeout must be a whole number of seconds from 1 to 3600.
+                                properties:
+                                  connect:
+                                    maxLength: 64
+                                    type: string
+                                  tlsHandshake:
+                                    maxLength: 64
+                                    type: string
+                                type: object
+                              tls:
+                                description: OriginTLS configures TLS for an HTTPS
+                                  origin.
+                                properties:
+                                  caBundleRef:
+                                    description: CABundleRef identifies the CA bundle
+                                      used to verify the HTTPS origin.
+                                    properties:
+                                      key:
+                                        default: ca.crt
+                                        description: Key is the ConfigMap key containing
+                                          the bundle. Defaults to ca.crt.
+                                        maxLength: 253
+                                        pattern: ^[-._a-zA-Z0-9]+$
+                                        type: string
+                                      name:
+                                        maxLength: 253
+                                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  serverName:
+                                    description: ServerName is the DNS name to send
+                                      as SNI and verify on the certificate.
+                                    maxLength: 253
+                                    pattern: ^[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([-a-zA-Z0-9]{0,61}[a-zA-Z0-9])?)*$
+                                    type: string
+                                  verify:
+                                    description: Verify controls certificate and hostname
+                                      verification. Defaults to true.
+                                    type: boolean
+                                type: object
+                            type: object
+                          match:
+                            description: |-
+                              RouteMatch selects an absolute literal path. Prefix matches include a path
+                              and its descendants. An exact match selects only that path.
+                            properties:
+                              exactPath:
+                                description: ExactPath matches only the supplied path,
+                                  including the root path "/".
+                                maxLength: 128
+                                pattern: ^(/|(/[A-Za-z0-9._~-]+)+)$
+                                type: string
+                              pathPrefix:
+                                description: |-
+                                  PathPrefix matches on segment boundaries. The default origin handles
+                                  paths outside all routes.
+                                maxLength: 128
+                                pattern: ^(/[A-Za-z0-9._~-]+)+$
+                                type: string
+                            type: object
+                          name:
+                            type: string
+                          reason:
+                            description: Reason records why this route's origin is
+                              unavailable.
+                            type: string
+                        required:
+                        - match
+                        - name
+                        type: object
+                      maxItems: 8
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - name
+                      x-kubernetes-list-type: map
+                    routesAccessHash:
+                      description: RoutesAccessHash identifies the intended Access
+                        configuration at the ingress write.
                       type: string
                     sourceHash:
                       description: |-

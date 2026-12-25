@@ -455,6 +455,11 @@ func (c *realConfigurations) Update(ctx context.Context, tunnelID string, config
 	if err := config.validate(); err != nil {
 		return err
 	}
+	for _, rule := range config.Ingress {
+		if rule.AccessAppID != "" {
+			return ErrUnavailable
+		}
+	}
 	return c.client.withRetry(ctx, func() error {
 		ingress := make([]zero_trust.TunnelCloudflaredConfigurationUpdateParamsConfigIngress, 0, len(config.Ingress))
 		for _, rule := range config.Ingress {
@@ -463,6 +468,9 @@ func (c *realConfigurations) Update(ctx context.Context, tunnelID string, config
 			}
 			if rule.Hostname != "" {
 				param.Hostname = cf.F(canonicalIngressHostname(rule.Hostname))
+			}
+			if rule.Path != "" {
+				param.Path = cf.F(rule.Path)
 			}
 			if rule.OriginRequest != nil {
 				param.OriginRequest = cf.F(originRequestParams(*rule.OriginRequest))
@@ -555,6 +563,10 @@ func (t *realAccessTags) Delete(ctx context.Context, name string) error {
 	})
 }
 
+func (a *realAccessApplications) Verify(context.Context, AccessApplicationVerification) error {
+	return ErrUnavailable
+}
+
 func (a *realAccessApplications) List(ctx context.Context, domain string) ([]AccessApplication, error) {
 	var out []AccessApplication
 	err := a.client.withRetry(ctx, func() error {
@@ -582,6 +594,9 @@ func accessApplicationListParams(accountID, domain string) zero_trust.AccessAppl
 }
 
 func (a *realAccessApplications) Create(ctx context.Context, in AccessApplicationInput) (*AccessApplication, error) {
+	if in.Public {
+		return nil, ErrUnavailable
+	}
 	if err := a.ensureTags(ctx, in.Tags); err != nil {
 		return nil, err
 	}
@@ -601,6 +616,9 @@ func (a *realAccessApplications) Create(ctx context.Context, in AccessApplicatio
 }
 
 func (a *realAccessApplications) Update(ctx context.Context, id string, in AccessApplicationInput) (*AccessApplication, error) {
+	if in.Public {
+		return nil, ErrUnavailable
+	}
 	if err := a.ensureTags(ctx, in.Tags); err != nil {
 		return nil, err
 	}

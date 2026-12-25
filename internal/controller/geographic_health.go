@@ -27,7 +27,7 @@ func healthAware(exposure *cfztv1alpha1.CloudflareExposure) bool {
 }
 
 func geographicHealthEnabled(exposure *cfztv1alpha1.CloudflareExposure) bool {
-	return exposure.Spec.HealthCheck != nil && geographicHealthConfigured(exposure)
+	return hasPublicationHealthChecks(exposure) && geographicHealthConfigured(exposure)
 }
 
 func geographicHealthConfigured(exposure *cfztv1alpha1.CloudflareExposure) bool {
@@ -43,6 +43,9 @@ func geographicHealth(exposure *cfztv1alpha1.CloudflareExposure, routeHash strin
 }
 
 func assessGeographicHealth(exposure *cfztv1alpha1.CloudflareExposure, routeHash string, now time.Time) (state string, expiry time.Time, pending bool) {
+	if len(exposure.Spec.Routes) != 0 {
+		return assessRoutedGeographicHealth(exposure, routeHash, now)
+	}
 	state, deadline := geographicRound(exposure, routeHash, now)
 	status := exposure.Status.HealthCheck
 	switch state {

@@ -111,7 +111,7 @@ type TokenSecretRef struct {
 	Name string `json:"name"`
 }
 
-// RouteStatus records the last-written ingress rule for one CloudflareExposure.
+// RouteStatus records the last-written ingress configuration for one CloudflareExposure.
 type RouteStatus struct {
 	ExposureUid   types.UID   `json:"exposureUid"`
 	Namespace     string      `json:"namespace"`
@@ -135,6 +135,59 @@ type RouteStatus struct {
 	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
 	// +optional
 	CAHash string `json:"caHash,omitempty"`
+
+	// PathOrigins records the accepted origin and request path for each native route.
+	// +kubebuilder:validation:MaxItems=8
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	PathOrigins []PathOriginStatus `json:"pathOrigins,omitempty"`
+
+	// FallbackReason records why the fallback origin is unavailable.
+	// +optional
+	FallbackReason string `json:"fallbackReason,omitempty"`
+
+	// AccessBlocked indicates that ingress returns 503 pending Access verification.
+	// +optional
+	AccessBlocked bool `json:"accessBlocked,omitempty"`
+
+	// RoutesAccessHash identifies the intended Access configuration at the ingress write.
+	// +optional
+	RoutesAccessHash string `json:"routesAccessHash,omitempty"`
+
+	// AccessAppID identifies the application whose token the fallback rule verifies.
+	// +optional
+	AccessAppID string `json:"accessAppId,omitempty"`
+}
+
+// PathOriginStatus records the last accepted native route.
+type PathOriginStatus struct {
+	// +required
+	Name string `json:"name"`
+
+	// +required
+	Match RouteMatch `json:"match"`
+
+	// Hash identifies the ingress configuration for this path.
+	// +optional
+	Hash string `json:"hash,omitempty"`
+
+	// CAHash is the SHA-256 hex digest of the CA bundle bytes for this path.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
+	// +optional
+	CAHash string `json:"caHash,omitempty"`
+
+	// AccessAppID identifies the application whose token this path rule verifies.
+	// +optional
+	AccessAppID string `json:"accessAppId,omitempty"`
+
+	// LastAppliedOrigin is the origin resolved at the last successful ingress write.
+	// +optional
+	LastAppliedOrigin *OriginSpec `json:"lastAppliedOrigin,omitempty"`
+
+	// Reason records why this route's origin is unavailable.
+	// +optional
+	Reason string `json:"reason,omitempty"`
 }
 
 // CloudflareTunnelStatus defines the observed state of CloudflareTunnel.
@@ -145,6 +198,10 @@ type CloudflareTunnelStatus struct {
 	// +optional
 	IngressDocHash string        `json:"ingressDocHash,omitempty"`
 	Routes         []RouteStatus `json:"routes,omitempty"`
+
+	// IngressObservedGeneration is the tunnel generation of the verified ingress document.
+	// +optional
+	IngressObservedGeneration int64 `json:"ingressObservedGeneration,omitempty"`
 
 	// PendingIngressDocHash marks an ingress configuration write awaiting confirmation.
 	// +optional

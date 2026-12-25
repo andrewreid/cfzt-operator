@@ -1,7 +1,7 @@
 import { Fault } from "./fault.js";
 import { acquisitionAllowed, configurationResult, evidenceResult, hasFingerprint, parseEvidence, propose } from "./failover-evidence.js";
 import { canPublish, cooldownUntil, decideHealth, parseHealth, publicationDeadline } from "./failover-health.js";
-import { acquireOwner, groupKey, hostKey, isLive, nextGeneration, renewOwner } from "./failover-lease.js";
+import { acquireOwner, acquisitionGeneration, fenceOwner, groupKey, hostKey, isLive, renewOwner } from "./failover-lease.js";
 import { assertPublicReleased, publish } from "./public.js";
 import { pendingSwitchover, switchover, transferSwitchover } from "./switchover.js";
 import { tunnels } from "./tunnels.js";
@@ -10,13 +10,13 @@ import { authorizesGroup, authorizesHostname, canonicalHostname, isGroup, isID, 
 export { Fault } from "./fault.js";
 
 const operations = new Map([
-  ["Tunnel", ["Tunnels.Create", "Tunnels.Rename", "Tunnels.List", "Tunnels.Get", "Tunnels.Delete", "Tunnels.Token", "Tunnels.CleanupPending", "Configurations.Update", "Configurations.UpdateV2"]],
+  ["Tunnel", ["Tunnels.Create", "Tunnels.Rename", "Tunnels.List", "Tunnels.Get", "Tunnels.Delete", "Tunnels.Token", "Tunnels.CleanupPending", "Configurations.Update", "Configurations.UpdateV2", "Configurations.UpdateV3"]],
   ["TunnelRoute", ["TunnelRoutes.List", "TunnelRoutes.Create", "TunnelRoutes.Get", "TunnelRoutes.Edit", "TunnelRoutes.Delete", "TunnelRoutes.CleanupPending"]],
   ["AccessPolicy", ["AccessPolicies.List", "AccessPolicies.GetMetadata", "AccessPolicies.Get", "AccessPolicies.Create", "AccessPolicies.Update", "AccessPolicies.Delete", "AccessPolicies.CleanupPending"]],
   ["Exposure", [
     "Zones.Resolve", "Zones.List", "DNSRecords.List", "DNSRecords.Create", "DNSRecords.Update", "DNSRecords.Delete",
     "DNSRecords.CreateProtected", "DNSRecords.UpdateProtected",
-    "AccessApplications.List", "AccessApplications.Create", "AccessApplications.Update", "AccessApplications.Delete",
+    "AccessApplications.List", "AccessApplications.Create", "AccessApplications.Update", "AccessApplications.Delete", "AccessApplications.Verify",
     "AccessTags.Ensure", "AccessTags.Delete", "Failover.Decide", "Failover.DecideV2", "Failover.DecideV3", "Failover.Confirm",
     "Failover.Inspect", "Failover.Release", "Failover.Switchover", "Groups.Unreserve",
   ]],
@@ -99,6 +99,7 @@ function groupResult(state, action, retryAfterSeconds = 0) {
     Owner: state?.owner ?? "",
     TunnelID: state?.tunnelID ?? "",
     Generation: state?.generation ?? 0,
+    ...(state?.owner ? { AcquisitionGeneration: acquisitionGeneration(state) } : {}),
     RenewedAt: state?.renewedAt ?? 0,
     ExpiresAt: state?.expiresAt ?? 0,
     Action: action,
@@ -225,7 +226,7 @@ async function decide(storage, env, req, site, state) {
     next = propose(next, evidence);
     if (state.proposedFingerprint && state.proposedFingerprint !== next.proposedFingerprint) {
       // Fence requests issued before a replacement, even if that fingerprint is proposed again later.
-      next.generation = nextGeneration(state);
+      next = fenceOwner(next);
     }
   } else if (wantsAcquisition) {
     if (!acquisitionAllowed(state, evidence, live, own, force)) {
@@ -277,8 +278,12 @@ async function groupOperation(storage, env, req, site) {
     }
     case "Failover.Inspect": {
       // A last owner can clean up an expired epoch until an acquisition replaces it.
-      const action = matchesOwner(state, scope, site) ? "Hold" : state?.released ? "Released" : "Wait";
-      return groupResult(state, action);
+      const own = matchesOwner(state, scope, site);
+      const action = own ? "Hold" : state?.released ? "Released" : "Wait";
+      const result = groupResult(state, action);
+      const now = Date.now();
+      if (own && !scope.Cleanup && isLive(state, Math.floor(now / 1000)) && canPublish(state, now)) result.PublicationAllowed = true;
+      return result;
     }
     case "Failover.Release": {
       const retired = await storage.get(retiredKey(scope, site));

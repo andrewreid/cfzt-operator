@@ -77,6 +77,9 @@ func (r *HealthReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 		return ctrl.Result{}, err
 	}
+	if len(exposure.Spec.Routes) != 0 {
+		return r.reconcileRoutedHealth(ctx, &exposure)
+	}
 	if !exposure.DeletionTimestamp.IsZero() {
 		deleteHealthMetrics(req.Namespace, req.Name)
 		_, err := r.updateHealthStatus(ctx, &exposure, nil)
@@ -307,7 +310,7 @@ func (r *HealthReconciler) requestsForHealthProfile(ctx context.Context, obj cli
 func requestsForEnabledHealth(exposures []cfztv1alpha1.CloudflareExposure) []ctrl.Request {
 	requests := make([]ctrl.Request, 0, len(exposures))
 	for _, exposure := range exposures {
-		if (exposure.Spec.HealthCheck != nil || exposure.Spec.ProfileRef != nil) && exposure.DeletionTimestamp.IsZero() {
+		if (hasExposureHealthCheck(&exposure) || exposure.Spec.ProfileRef != nil) && exposure.DeletionTimestamp.IsZero() {
 			requests = append(requests, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&exposure)})
 		}
 	}

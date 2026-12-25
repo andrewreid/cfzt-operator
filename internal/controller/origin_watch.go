@@ -23,6 +23,23 @@ var profileDependencyChanges = predicate.Funcs{
 	},
 }
 
+func exposureCABundleRefNames(exposure *cfztv1alpha1.CloudflareExposure) []string {
+	var names []string
+	add := func(spec *cfztv1alpha1.OriginSpec) {
+		if spec != nil && spec.TLS != nil && spec.TLS.CABundleRef != nil {
+			name := spec.TLS.CABundleRef.Name
+			if name != "" && !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	add(exposure.Spec.Origin)
+	for _, route := range exposure.Spec.Routes {
+		add(&route.Origin)
+	}
+	return names
+}
+
 func exposuresForProfile(ctx context.Context, c client.Client, obj client.Object) []cfztv1alpha1.CloudflareExposure {
 	key := client.ObjectKeyFromObject(obj)
 	exposures, err := listExposuresByProfile(ctx, c, key)
@@ -94,7 +111,7 @@ func (r *CloudflareTunnelReconciler) requestsForProfilePolicy(ctx context.Contex
 		return nil
 	}
 	exposures = slices.DeleteFunc(exposures, func(exposure cfztv1alpha1.CloudflareExposure) bool {
-		return !profiledExposure(&exposure)
+		return !profiledExposure(&exposure) && len(exposure.Spec.Routes) == 0
 	})
 	return requestsForExposureTunnels(exposures)
 }

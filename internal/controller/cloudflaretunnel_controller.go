@@ -34,11 +34,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
 	"github.com/andrewreid/cfzt-operator/internal/naming"
+	"github.com/andrewreid/cfzt-operator/internal/tunnelconfig"
 	"github.com/andrewreid/cfzt-operator/internal/workload"
 )
 
@@ -143,6 +146,9 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 		return ctrl.Result{}, err
 	}
 	if len(exposures) > 0 {
+		if err := r.withdrawTerminatingPathExposures(ctx, tunnel, exposures); err != nil {
+			return ctrl.Result{}, err
+		}
 		setCondition(&tunnel.Status.Conditions, ConditionReady, metav1.ConditionFalse, ReasonBlockedByExposures, "CloudflareTunnel still has referencing CloudflareExposures", tunnel.Generation)
 		setCondition(&tunnel.Status.Conditions, ConditionProgressing, metav1.ConditionTrue, ReasonBlockedByExposures, "waiting for CloudflareExposures to be deleted", tunnel.Generation)
 		if err := r.Status().Update(ctx, tunnel); err != nil {
@@ -208,6 +214,33 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, r.removeCloudflareFinalizers(ctx, tunnel)
+}
+
+// A terminating protected Exposure retains its finalizer until ingress is
+// withdrawn. Allow that withdrawal even when the tunnel is also terminating.
+func (r *CloudflareTunnelReconciler) withdrawTerminatingPathExposures(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, exposures []cfztv1alpha1.CloudflareExposure) error {
+	if tunnel.Status.TunnelId == "" {
+		return nil
+	}
+	current, err := r.currentBoundExposures(ctx, tunnel.Name, exposures)
+	if err != nil {
+		return err
+	}
+	withdrawn := make(map[types.UID]bool)
+	for i := range current {
+		exposure := &current[i]
+		if protectedPathExposure(exposure) && !exposure.DeletionTimestamp.IsZero() && !pathExposureWithdrawn(tunnel, exposure) {
+			withdrawn[exposure.UID] = true
+		}
+	}
+	if len(withdrawn) == 0 {
+		return nil
+	}
+	cfClient, err := r.CloudflareClient(ctx, credentialsRefFromTunnel(tunnel))
+	if err != nil {
+		return err
+	}
+	return r.publishRouteWithdrawals(ctx, tunnel, cfClient, current, tunnelconfig.PlanOptions{Withdrawn: withdrawn})
 }
 
 func (r *CloudflareTunnelReconciler) deleteTrackedTunnel(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client) error {
@@ -367,6 +400,7 @@ func (r *CloudflareTunnelReconciler) setTunnelStatus(ctx context.Context, tunnel
 	return r.setReady(ctx, tunnel, &tunnel.Status.Conditions, tunnel.Generation, ready, reason, message, func() {
 		if tunnel.Status.TunnelId != tunnelID {
 			tunnel.Status.IngressDocHash = ""
+			tunnel.Status.IngressObservedGeneration = 0
 			tunnel.Status.PendingIngressDocHash = ""
 			tunnel.Status.Routes = nil
 		}
@@ -381,6 +415,20 @@ func (r *CloudflareTunnelReconciler) setTunnelStatus(ctx context.Context, tunnel
 }
 
 // SetupWithManager sets up the controller with the Manager.
+var tunnelExposureChanges = predicate.Or(exposureDependencyChanges, predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		before := e.ObjectOld.(*cfztv1alpha1.CloudflareExposure)
+		after := e.ObjectNew.(*cfztv1alpha1.CloudflareExposure)
+		if len(after.Spec.Routes) == 0 || !after.Spec.Access.Enabled {
+			return false
+		}
+		old, current := before.Status.Cloudflare, after.Status.Cloudflare
+		return old.RoutesAccessHash != current.RoutesAccessHash || old.RoutesAccessReady != current.RoutesAccessReady ||
+			old.RoutesAccessTunnelID != current.RoutesAccessTunnelID || old.RoutesAccessLeaseGeneration != current.RoutesAccessLeaseGeneration ||
+			!equality.Semantic.DeepEqual(old.AccessApplications, current.AccessApplications)
+	},
+})
+
 func (r *CloudflareTunnelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// D19: MaxConcurrentReconciles=1 — Tunnel controller is the single writer of
 	// the tunnel-config doc per D11. Combined with leader election (D12) this
@@ -398,7 +446,7 @@ func (r *CloudflareTunnelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return nil
 			}
 			return []types.NamespacedName{{Name: exposure.Spec.TunnelRef.Name}}
-		})), builder.WithPredicates(exposureDependencyChanges)).
+		})), builder.WithPredicates(tunnelExposureChanges)).
 		Watches(&cfztv1alpha1.CloudflareTunnelRoute{}, handler.EnqueueRequestsFromMapFunc(enqueueNamed(func(route *cfztv1alpha1.CloudflareTunnelRoute) []types.NamespacedName {
 			if route.Spec.TunnelRef.Name == "" {
 				return nil

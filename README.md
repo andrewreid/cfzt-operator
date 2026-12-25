@@ -23,7 +23,7 @@ Already running an older release? Follow the [upgrade steps](docs/install.md#upg
 
 ## Next steps
 
-- [Protect individual paths](docs/access.md) or [share security settings across applications](docs/exposure-profiles.md).
+- [Route paths to different backends](docs/path-routing.md), [protect individual paths](docs/access.md) or [share security settings](docs/exposure-profiles.md).
 - [Check origin health](docs/health-checks.md) and [troubleshoot a hostname](docs/operations.md).
 - [Set up active-passive failover](docs/failover.md) or [switch sites for maintenance](docs/switchover.md).
 

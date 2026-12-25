@@ -72,7 +72,8 @@ function fixture(t) {
   t.mock.method(globalThis, "fetch", async (url, options) => {
     if (url.origin === `https://${hostname}`) {
       probes.push({ path: url.pathname, method: options.method });
-      const aud = challenges.get(url.pathname);
+      const probeBase = url.pathname.replace(/\/cfzt-access-[a-f0-9-]+$/, "");
+      const aud = challenges.get(url.pathname) ?? challenges.get(`${probeBase}/cfzt-access-*`);
       if (!aud) return new Response(null, { status: 530 });
       const query = new URLSearchParams({ kid: aud, meta: "dummy", redirect_url: url.pathname });
       const Location = `https://team.cloudflareaccess.com/cdn-cgi/access/login/${hostname}?${query}`;
@@ -147,6 +148,81 @@ const policyInput = {
   Require: [{ IP: "192.0.2.0/24" }, { GeoCountryCode: "US" }], SessionDuration: "24h",
   PurposeJustificationRequired: true, PurposeJustificationPrompt: "Why do you need access?",
 };
+
+test("published routed Access verifies the exact scope, live app set, and base and child audiences", async (t) => {
+  const {call, records, apps, probes, challenges, appReadbacks, storage, requests} = fixture(t);
+  const aud = "1".repeat(64);
+  const rootAud = "2".repeat(64);
+  const root = protectedApp("root-app", hostname, {aud: rootAud});
+  const api = protectedApp("api-app", `${hostname}/api`, {aud});
+  const Input = {Applications: [root, api].map((app) => ({ID: app.id, Domains: [app.domain], PolicyUUIDs: ["external-policy"]}))};
+  const verify = () => call("AccessApplications.Verify", {Input});
+  records.set("current", stagedRecord());
+  apps.set(root.id, root);
+  apps.set(api.id, api);
+  await assert.rejects(verify(), {code: "AccessPending"});
+  assert.equal(probes.length, 0);
+  records.get("current").content = dnsInput.Content;
+  apps.set("foreign", protectedApp("foreign", `${hostname}/other`, {tags: []}));
+  await assert.rejects(verify(), {code: "Conflict"});
+  apps.delete("foreign");
+  appReadbacks.set(api.id, {...api, policies: [{id: "wrong-policy", decision: "allow"}]});
+  await assert.rejects(verify(), {code: "Conflict"});
+  appReadbacks.delete(api.id);
+  challenges.set("/", rootAud);
+  challenges.set("/api", aud);
+  challenges.set("/api/cfzt-access-*", rootAud);
+  await assert.rejects(verify(), {code: "AccessPending"});
+  assert.equal(await storage.get(`route-access:tunnel-one:${hostname}:${api.id}`), undefined);
+  challenges.set("/api/cfzt-access-*", aud);
+  assert.equal(await verify(), null);
+  assert.deepEqual(await storage.get(`route-access:tunnel-one:${hostname}:${api.id}`), {aud, domains: [api.domain], teamName: "team"});
+  assert.deepEqual(await storage.get(`route-access:tunnel-one:${hostname}:${root.id}`), {aud: rootAud, domains: [hostname], teamName: "team"});
+  assert.equal(await storage.get("access-team-name"), "team");
+  assert.equal(requests.some(({method}) => method !== "GET"), false);
+});
+
+test("explicit public Access paths use only the configured Bypass Everyone policy", async (t) => {
+  const {call, env, apps, policies, records, storage, probes} = fixture(t);
+  const Input = {Name: "health-cfzt", Domains: [`${hostname}/health`], Tags: tags, Public: true};
+  const create = () => call("AccessApplications.Create", {Input});
+  await assert.rejects(create(), {code: "Unavailable"});
+  env.PUBLIC_BYPASS_POLICY_ID = "configured-public";
+  const policy = {id: env.PUBLIC_BYPASS_POLICY_ID, decision: "bypass", include: [{everyone: {}}]};
+  policies.set(policy.id, {...policy, require: [{ip: {ip: "192.0.2.0/24"}}]});
+  await assert.rejects(create(), {code: "Conflict"});
+  policies.set(policy.id, policy);
+  await assert.rejects(call("AccessApplications.Create", {Input: {...Input, PolicyUUIDs: ["user-policy"]}}), {code: "Invalid"});
+  const result = await create();
+  assert.equal(result.Public, true);
+  assert.deepEqual(result.PolicyUUIDs, [policy.id]);
+  const live = apps.get(result.ID);
+  assert.deepEqual(live.policies, [{id: policy.id, precedence: 0}]);
+  live.updated_at = timestamp;
+  records.set("current", stagedRecord({content: dnsInput.Content}));
+  const verify = () => call("AccessApplications.Verify", {Input: {Applications: [{ID: result.ID, Domains: result.Domains, Public: true}]}});
+  assert.equal(await verify(), null);
+  assert.equal(probes.length, 0);
+  assert.equal(await storage.get(`route-access:tunnel-one:${hostname}:${result.ID}`), undefined);
+  await assert.rejects(call("AccessApplications.Verify", {Input: {Applications: [
+    {ID: result.ID, Domains: result.Domains, PolicyUUIDs: [policy.id]},
+  ]}}), {code: "Conflict"});
+  policies.set(policy.id, {...policy, decision: "allow"});
+  await assert.rejects(verify(), {code: "Conflict"});
+
+  env.PUBLIC_BYPASS_POLICY_ID = "replacement-bypass";
+  policies.set(env.PUBLIC_BYPASS_POLICY_ID, {...policy, id: env.PUBLIC_BYPASS_POLICY_ID});
+  const [beforeRotation] = await call("AccessApplications.List", {Hostname: hostname});
+  assert.equal(beforeRotation.Public, undefined);
+  assert.deepEqual(beforeRotation.PolicyUUIDs, [policy.id]);
+  await assert.rejects(verify(), {code: "Conflict"});
+  const rotated = await call("AccessApplications.Update", {ID: result.ID, Input});
+  assert.equal(rotated.ID, result.ID);
+  assert.equal(rotated.Public, true);
+  assert.deepEqual(rotated.PolicyUUIDs, [env.PUBLIC_BYPASS_POLICY_ID]);
+  apps.get(rotated.ID).updated_at = timestamp;
+  assert.equal(await verify(), null);
+});
 
 test("zone resolution stays in the account and selects its longest matching zone", async (t) => {
   const { call, env, requests } = fixture(t);

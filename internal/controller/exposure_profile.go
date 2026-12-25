@@ -40,23 +40,69 @@ func applyExposureProfile(ctx context.Context, reader client.Reader, exposure *c
 	if err != nil {
 		return "", err
 	}
+	if len(exposure.Spec.Routes) != 0 {
+		if profile.Spec.RequireAccess {
+			if err := validateRequiredProfileAccess(ctx, reader, exposure); err != nil {
+				return "", err
+			}
+		}
+		if err := applyRoutedExposureProfile(exposure, profile); err != nil {
+			return "", err
+		}
+	} else if err := applySingleOriginProfile(ctx, reader, exposure, profile); err != nil {
+		return "", err
+	}
+	revision := fmt.Sprintf("exposure-profile %q %q %d", sourceHash, profile.UID, profile.Generation)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(revision))), nil
+}
+
+func applySingleOriginProfile(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure, profile *cfztv1alpha1.CloudflareExposureProfile) error {
 	effectiveOrigin, err := mergeProfileOrigin(exposure.Spec.Origin, profile.Spec.Origin)
 	if err != nil {
-		return "", profileValidationError(err)
+		return profileValidationError(err)
 	}
 	if profile.Spec.RequireAccess {
 		if err := validateRequiredProfileAccess(ctx, reader, exposure); err != nil {
-			return "", err
+			return err
 		}
 	}
 	check, err := profileHealthCheck(exposure, profile)
 	if err != nil {
-		return "", err
+		return err
 	}
 	exposure.Spec.Origin = effectiveOrigin
 	exposure.Spec.HealthCheck = check
-	revision := fmt.Sprintf("exposure-profile %q %q %d", sourceHash, profile.UID, profile.Generation)
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(revision))), nil
+	return nil
+}
+
+func applyRoutedExposureProfile(exposure *cfztv1alpha1.CloudflareExposure, profile *cfztv1alpha1.CloudflareExposureProfile) error {
+	if exposure.Spec.Origin != nil {
+		fallback, err := mergeProfileOrigin(exposure.Spec.Origin, profile.Spec.Origin)
+		if err != nil {
+			return profileValidationError(fmt.Errorf("fallback origin: %w", err))
+		}
+		check, err := mergeProfileHealthCheck(exposure.Spec.HealthCheck, profile)
+		if err != nil {
+			return profileValidationError(fmt.Errorf("fallback healthCheck: %w", err))
+		}
+		exposure.Spec.Origin, exposure.Spec.HealthCheck = fallback, check
+	}
+	for i := range exposure.Spec.Routes {
+		route := &exposure.Spec.Routes[i]
+		effective, err := mergeProfileOrigin(&route.Origin, profile.Spec.Origin)
+		if err != nil {
+			return profileValidationError(fmt.Errorf("route %q origin: %w", route.Name, err))
+		}
+		check, err := mergeProfileHealthCheck(route.HealthCheck, profile)
+		if err != nil {
+			return profileValidationError(fmt.Errorf("route %q healthCheck: %w", route.Name, err))
+		}
+		route.Origin, route.HealthCheck = *effective, check
+	}
+	if err := validateRoutedHealthChecks(exposure); err != nil {
+		return profileValidationError(err)
+	}
+	return nil
 }
 
 // effectiveProfileHealth determines whether health work is configured. Route
@@ -185,21 +231,32 @@ func validateRequiredProfileAccess(ctx context.Context, reader client.Reader, ex
 	if !exposure.Spec.Access.Enabled || exposure.Spec.Hostname == "" {
 		return profileValidationError(errors.New("profile requires Access enabled with an explicit hostname"))
 	}
-	hasBareApplication := false
-	for _, app := range exposure.Spec.Access.Applications {
-		if len(app.Policies) == 0 {
-			return profileValidationError(fmt.Errorf("profile requires at least one policy in Access application %q", app.Name))
-		}
-		hasBareApplication = hasBareApplication || slices.Contains(app.Domains, cfztv1alpha1.AccessApplicationDomain(exposure.Spec.Hostname))
-		for _, policy := range app.Policies {
-			ref := policy.PolicyRef
-			if (ref.Name != "") == (ref.UUID != "") {
-				return profileValidationError(errors.New("profile requires exactly one policy name or UUID in each Access binding"))
+	if len(exposure.Spec.Routes) != 0 {
+		for _, route := range exposure.Spec.Routes {
+			if route.Access != nil && route.Access.Public {
+				return profileValidationError(fmt.Errorf("profile requires Access for route %q", route.Name))
 			}
 		}
-	}
-	if !hasBareApplication {
-		return profileValidationError(errors.New("profile requires an Access application with the bare hostname and at least one policy"))
+		if len(exposure.Spec.Access.Policies) == 0 {
+			return profileValidationError(errors.New("profile requires a default Access policy"))
+		}
+	} else {
+		hasBareApplication := false
+		for _, app := range exposure.Spec.Access.Applications {
+			if len(app.Policies) == 0 {
+				return profileValidationError(fmt.Errorf("profile requires at least one policy in Access application %q", app.Name))
+			}
+			hasBareApplication = hasBareApplication || slices.Contains(app.Domains, cfztv1alpha1.AccessApplicationDomain(exposure.Spec.Hostname))
+			for _, policy := range app.Policies {
+				ref := policy.PolicyRef
+				if (ref.Name != "") == (ref.UUID != "") {
+					return profileValidationError(errors.New("profile requires exactly one policy name or UUID in each Access binding"))
+				}
+			}
+		}
+		if !hasBareApplication {
+			return profileValidationError(errors.New("profile requires an Access application with the bare hostname and at least one policy"))
+		}
 	}
 
 	// Resolve the same domains and policy references used for publication.
@@ -213,10 +270,21 @@ func validateRequiredProfileAccess(ctx context.Context, reader client.Reader, ex
 }
 
 func profileHealthCheck(exposure *cfztv1alpha1.CloudflareExposure, profile *cfztv1alpha1.CloudflareExposureProfile) (*cfztv1alpha1.HealthCheckSpec, error) {
-	if inline := exposure.Spec.HealthCheck; inline != nil {
+	check, err := mergeProfileHealthCheck(exposure.Spec.HealthCheck, profile)
+	if err != nil {
+		return nil, profileValidationError(fmt.Errorf("exposure healthCheck: %w", err))
+	}
+	if check == nil && geographicHealthConfigured(exposure) {
+		return nil, profileValidationError(errors.New("HealthAware and failover.health require an effective health check"))
+	}
+	return check, nil
+}
+
+func mergeProfileHealthCheck(inline *cfztv1alpha1.HealthCheckSpec, profile *cfztv1alpha1.CloudflareExposureProfile) (*cfztv1alpha1.HealthCheckSpec, error) {
+	if inline != nil {
 		check := inline.DeepCopy().Effective()
 		if err := health.ValidateCheck(check); err != nil {
-			return nil, profileValidationError(fmt.Errorf("exposure healthCheck: %w", err))
+			return nil, err
 		}
 		return &check, nil
 	}
@@ -224,9 +292,6 @@ func profileHealthCheck(exposure *cfztv1alpha1.CloudflareExposure, profile *cfzt
 		inherited := cfztv1alpha1.HealthCheckSpec(*profile.Spec.HealthCheck)
 		check := inherited.DeepCopy().Effective()
 		return &check, nil
-	}
-	if failover := exposure.Spec.Failover; failover != nil && (failover.Health != nil || failover.PromotionPolicy == cfztv1alpha1.PromotionHealthAware) {
-		return nil, profileValidationError(errors.New("HealthAware and failover.health require an effective health check"))
 	}
 	return nil, nil
 }

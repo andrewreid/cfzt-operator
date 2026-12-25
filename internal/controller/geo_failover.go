@@ -79,7 +79,7 @@ func (r *CloudflareExposureReconciler) prepareGeographicDecision(ctx context.Con
 		return errPromotionInputsChanged
 	}
 	if promotion.routeReady && !profiledExposure(current) {
-		err := verifyExpectedPromotionRoute(ctx, r.APIReader, r.GatewayAPI, current, currentTunnel, route)
+		err := r.verifyGeographicDecisionRoute(ctx, current, currentTunnel, route, promotion.pathPublicationPending)
 		if err != nil && !errors.Is(err, errPromotionInputsChanged) {
 			if (nativeGatewaySource(current) && errors.Is(err, origin.ErrInvalidOrigin)) ||
 				!r.isGeographicIncumbent(current, currentTunnel) || routeHashForExposure(currentTunnel, current) != route {
@@ -123,7 +123,7 @@ func (r *CloudflareExposureReconciler) geographicDecisionHealth(ctx context.Cont
 	effective := current
 	if profiledExposure(current) {
 		var err error
-		effective, err = r.currentPromotionRoute(ctx, current, tunnel, route)
+		effective, err = r.profiledGeographicDecisionRoute(ctx, current, tunnel, route, promotion.pathPublicationPending)
 		if err != nil {
 			return nil, err
 		}
@@ -142,13 +142,39 @@ func (r *CloudflareExposureReconciler) geographicDecisionHealth(ctx context.Cont
 		return nil, err
 	}
 	if profiledExposure(latest) {
-		latest, err = r.currentPromotionRoute(ctx, latest, tunnel, route)
+		latest, err = r.profiledGeographicDecisionRoute(ctx, latest, tunnel, route, promotion.pathPublicationPending)
 		if err != nil {
 			return nil, err
 		}
 	}
 	input.HealthState, promotion.geoHealthExpiry = geographicHealth(latest, route, r.promotionTime(latest))
 	return latest, nil
+}
+
+func (r *CloudflareExposureReconciler) verifyGeographicDecisionRoute(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, route string, pending bool) error {
+	if !pending {
+		return verifyExpectedPromotionRoute(ctx, r.APIReader, r.GatewayAPI, exposure, tunnel, route)
+	}
+	_, err := r.resolveProtectedPathDecisionRoute(ctx, exposure, tunnel, route)
+	return err
+}
+
+func (r *CloudflareExposureReconciler) profiledGeographicDecisionRoute(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, route string, pending bool) (*cfztv1alpha1.CloudflareExposure, error) {
+	if !pending {
+		return r.currentPromotionRoute(ctx, exposure, tunnel, route)
+	}
+	current, currentTunnel, err := r.geographicInputs(ctx, exposure, tunnel)
+	if err != nil {
+		return nil, err
+	}
+	return r.resolveProtectedPathDecisionRoute(ctx, current, currentTunnel, route)
+}
+
+func (r *CloudflareExposureReconciler) resolveProtectedPathDecisionRoute(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, route string) (*cfztv1alpha1.CloudflareExposure, error) {
+	if !acceptedProtectedPathRoute(tunnel, exposure, route) {
+		return nil, errPromotionInputsChanged
+	}
+	return resolveAcceptedPromotionRoute(ctx, r.APIReader, r.GatewayAPI, exposure, tunnel, route)
 }
 
 func validGeographicDecision(state *cloudflare.FailoverState) bool {
@@ -378,7 +404,8 @@ func geographicPublicationCurrent(exposure *cfztv1alpha1.CloudflareExposure, sta
 		exposure.Status.Failover.ObservedPrimaryTunnelID != state.TunnelID ||
 		previousRoute != exposure.Status.Cloudflare.PublicHostnameRouteHash || !state.DNSClaimed ||
 		(exposure.Spec.Access.Enabled && !state.AccessClaimed) ||
-		(!exposure.Spec.Access.Enabled && len(exposure.Status.Cloudflare.AccessApplications) > 0) {
+		(!exposure.Spec.Access.Enabled && len(exposure.Status.Cloudflare.AccessApplications) > 0) ||
+		(protectedPathExposure(exposure) && exposure.Status.Cloudflare.RoutesAccessLeaseGeneration != routedLeaseAcquisition(state)) {
 		return false
 	}
 	previous := exposure.Status.Promotion

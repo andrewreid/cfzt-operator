@@ -40,6 +40,10 @@ go test -race -count=1 ./internal/health
 
 The health transport tests need a non-loopback interface and TCP 2001. For deployment verification, send a fresh public request during CA and certificate rotation and check a sibling hostname on the same tunnel. [Upgrade and rotation](https-origins.md#upgrade-and-rotation)
 
+### Native path routing
+
+The default envtest suite covers CRD admission, ingress ordering, Access staging and per-path health. The isolated connector command above exercises exact and prefix matching and JWT enforcement with the pinned cloudflared version. The live lifecycle's `HostnamePathRouting` case uses real HTTP and private-CA HTTPS origins. It checks public responses and route health, then verifies Access challenges, audiences and ingress after changing and removing prefixes. Enable the case with `CF_SMOKE_FEATURES=1` as described below. [Path routing](path-routing.md)
+
 ## Live Cloudflare tests
 
 Live tests create real DNS and Zero Trust resources. Use a dedicated account, test zone and disposable cluster. Reserve unused private-route CIDRs and make sure the zone's edge certificate covers the generated public hostnames. The wildcard fixtures check DNS and ingress configuration. Their nested names require additional certificate coverage for an HTTPS probe.
@@ -62,7 +66,7 @@ hack/live-cloudflare-local.sh lifecycle
 hack/live-cloudflare-local.sh failover
 ```
 
-Set `CF_SMOKE_WILDCARD_ACCESS_OVERLAP=1` to test Access conflicts. To enable `CF_SMOKE_FEATURES=1`, use the helper's `up` command and install the Gateway API v1.5.1 standard CRDs before running `lifecycle`. The fixture supplies Gateway status and checks a private-CA origin, real connectors and a profile.
+Set `CF_SMOKE_WILDCARD_ACCESS_OVERLAP=1` to test Access conflicts. To enable `CF_SMOKE_FEATURES=1`, use the helper's `up` command and install the Gateway API v1.5.1 standard CRDs before running `lifecycle`. The feature cases cover Gateway sources, profiles and [native path routing](#native-path-routing).
 
 Load the test settings in Bash. This check verifies an HTTPS configuration write by reading it back from Cloudflare without Kubernetes.
 

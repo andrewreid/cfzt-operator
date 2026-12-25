@@ -170,7 +170,7 @@ func (r AccessPolicyRef) IsZero() bool {
 
 // AccessApplicationPolicyBinding references one policy attached to an Access
 // application. The policy ref shape stays shared with the legacy top-level
-// access.policyRef field, but only nested bindings are accepted in v1alpha1.
+// access.policyRef field. Supply policy references in a policies list.
 //
 // +kubebuilder:validation:XValidation:rule="(has(self.policyRef.uuid) && size(self.policyRef.uuid) > 0) != (has(self.policyRef.name) && size(self.policyRef.name) > 0)",message="policyRef requires exactly one of uuid or name"
 type AccessApplicationPolicyBinding struct {
@@ -224,6 +224,94 @@ type AccessSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	Applications []AccessApplicationTarget `json:"applications,omitempty"`
+
+	// Policies are the hostname's default Access policy bindings for native routes.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=3
+	// +optional
+	Policies []AccessApplicationPolicyBinding `json:"policies,omitempty"`
+}
+
+// RouteMatch selects an absolute literal path. Prefix matches include a path
+// and its descendants. An exact match selects only that path.
+type RouteMatch struct {
+	// PathPrefix matches on segment boundaries. The default origin handles
+	// paths outside all routes.
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^(/[A-Za-z0-9._~-]+)+$`
+	// +optional
+	PathPrefix string `json:"pathPrefix,omitempty"`
+
+	// ExactPath matches only the supplied path, including the root path "/".
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^(/|(/[A-Za-z0-9._~-]+)+)$`
+	// +optional
+	ExactPath string `json:"exactPath,omitempty"`
+}
+
+// RouteAccessSpec overrides the inherited Access rules for a path prefix.
+//
+// +kubebuilder:validation:XValidation:rule="(has(self.public) && self.public) != has(self.policies)",message="route access requires either public: true or policies"
+type RouteAccessSpec struct {
+	// Public allows unauthenticated requests to this prefix.
+	// +optional
+	Public bool `json:"public,omitempty"`
+
+	// Policies replace the inherited policy bindings for this prefix.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=3
+	// +optional
+	Policies []AccessApplicationPolicyBinding `json:"policies,omitempty"`
+}
+
+// ExposureRoute publishes requests for one path or path prefix to an origin.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.match.exactPath) || !has(self.access)",message="exactPath routes must inherit Access"
+type ExposureRoute struct {
+	// Name identifies this route across updates. The name "default" is reserved
+	// for the fallback origin.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:XValidation:rule="self != 'default'",message="route name default is reserved for the fallback origin"
+	// +required
+	Name string `json:"name"`
+
+	// +required
+	// +kubebuilder:validation:XValidation:rule="has(self.pathPrefix) != has(self.exactPath)",message="match requires exactly one of pathPrefix or exactPath"
+	// +kubebuilder:validation:XValidation:rule="!has(self.pathPrefix) || !(self.pathPrefix.endsWith('/.') || self.pathPrefix.endsWith('/..') || self.pathPrefix.contains('/./') || self.pathPrefix.contains('/../'))",message="pathPrefix must not contain dot segments"
+	// +kubebuilder:validation:XValidation:rule="!has(self.exactPath) || !(self.exactPath.endsWith('/.') || self.exactPath.endsWith('/..') || self.exactPath.contains('/./') || self.exactPath.contains('/../'))",message="exactPath must not contain dot segments"
+	Match RouteMatch `json:"match"`
+
+	// +required
+	// +kubebuilder:validation:XValidation:rule="!has(self.routingMode) && has(self.protocol) && has(self.host) && has(self.port)",message="route origin requires protocol, host, and port and forbids routingMode"
+	// +kubebuilder:validation:XValidation:rule="(has(self.protocol) && self.protocol == 'https') || (!has(self.tls) && (!has(self.http) || !has(self.http.http2) || !self.http.http2) && (!has(self.timeouts) || !has(self.timeouts.tlsHandshake)))",message="origin.tls, origin.http.http2, and origin.timeouts.tlsHandshake require HTTPS"
+	// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.verify) || self.tls.verify",message="origin.tls.caBundleRef requires TLS verification"
+	// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.serverName) || self.tls.serverName.matches('[a-zA-Z]')",message="origin.tls.serverName must be a DNS hostname"
+	// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.caBundleRef) || !has(self.tls.caBundleRef.key) || (self.tls.caBundleRef.key != '.' && !self.tls.caBundleRef.key.startsWith('..'))",message="origin.tls.caBundleRef.key must be a valid ConfigMap key"
+	// +kubebuilder:validation:XValidation:rule="!has(self.timeouts) || !has(self.timeouts.connect) || [duration(self.timeouts.connect)].all(d, d >= duration('1s') && d <= duration('1h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="origin.timeouts.connect must be a whole number of seconds between 1 and 3600"
+	// +kubebuilder:validation:XValidation:rule="!has(self.timeouts) || !has(self.timeouts.tlsHandshake) || [duration(self.timeouts.tlsHandshake)].all(d, d >= duration('1s') && d <= duration('1h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="origin.timeouts.tlsHandshake must be a whole number of seconds between 1 and 3600"
+	Origin OriginSpec `json:"origin"`
+
+	// Access inherits the closest enclosing prefix's policy or the hostname
+	// default when omitted.
+	// +optional
+	Access *RouteAccessSpec `json:"access,omitempty"`
+
+	// HealthCheck overrides the probe default from the exposure profile.
+	// +optional
+	HealthCheck *HealthCheckSpec `json:"healthCheck,omitempty"`
+
+	// RequiredForFailover includes this route's health check in failover
+	// evaluation. Defaults to true.
+	// +kubebuilder:default=true
+	// +optional
+	RequiredForFailover *bool `json:"requiredForFailover,omitempty"`
+}
+
+// EffectiveRequiredForFailover applies the default to a route that has not
+// passed through admission.
+func (r ExposureRoute) EffectiveRequiredForFailover() bool {
+	return r.RequiredForFailover == nil || *r.RequiredForFailover
 }
 
 // PromotionPolicy controls how a Standby is allowed to become Primary.
@@ -449,21 +537,32 @@ func (g ReadinessGate) EffectiveMaxAge() time.Duration {
 
 // CloudflareExposureSpec defines the desired state of CloudflareExposure.
 //
-// +kubebuilder:validation:XValidation:rule="(has(self.sourceRef) && self.sourceRef.kind == 'Service') || (has(self.origin) && (has(self.origin.routingMode) || (has(self.origin.protocol) && has(self.origin.host) && has(self.origin.port))))",message="origin protocol, host, and port are required unless sourceRef.kind is Service or origin.routingMode is set"
+// +kubebuilder:validation:XValidation:rule="(has(self.routes) && !has(self.origin)) || (has(self.sourceRef) && self.sourceRef.kind == 'Service') || (has(self.origin) && (has(self.origin.routingMode) || (has(self.origin.protocol) && has(self.origin.host) && has(self.origin.port))))",message="origin protocol, host, and port are required unless sourceRef.kind is Service or origin.routingMode is set"
 // +kubebuilder:validation:XValidation:rule="!has(self.origin) || !has(self.origin.routingMode) || (has(self.sourceRef) && self.sourceRef.kind in ['Gateway', 'HTTPRoute', 'TLSRoute'])",message="origin.routingMode requires a Gateway, HTTPRoute, or TLSRoute sourceRef"
 // +kubebuilder:validation:XValidation:rule="!has(self.sourceRef) || (!(self.sourceRef.kind in ['Gateway', 'TLSRoute']) && !has(self.sourceRef.sectionName)) || (has(self.origin) && has(self.origin.routingMode))",message="Gateway and TLSRoute sources and sourceRef.sectionName require origin.routingMode"
 // +kubebuilder:validation:XValidation:rule="!has(self.origin) || !has(self.origin.routingMode) || self.origin.routingMode != 'Backend' || (has(self.sourceRef) && self.sourceRef.kind in ['HTTPRoute', 'TLSRoute'])",message="origin.routingMode Backend requires an HTTPRoute or TLSRoute sourceRef"
 // +kubebuilder:validation:XValidation:rule="!has(self.sourceRef) || self.sourceRef.kind != 'TLSRoute' || (has(self.origin) && has(self.origin.protocol) && self.origin.protocol == 'https')",message="TLSRoute sources require origin.protocol https"
 // +kubebuilder:validation:XValidation:rule="has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind in ['Gateway', 'HTTPRoute', 'TLSRoute'] && (!has(self.access) || !self.access.enabled))",message="hostname is required unless sourceRef references a Gateway API resource and access is disabled"
 // +kubebuilder:validation:XValidation:rule="!has(self.origin) || !has(self.origin.routingMode) || !has(self.hostname) || !self.hostname.startsWith('*.')",message="origin.routingMode requires a concrete hostname"
-// +kubebuilder:validation:XValidation:rule="!has(self.access) || !self.access.enabled || (has(self.hostname) && size(self.hostname) > 0 && has(self.access.applications) && size(self.access.applications) > 0)",message="access.enabled=true requires spec.hostname and access.applications[]"
+// +kubebuilder:validation:XValidation:rule="has(self.routes) || !has(self.access) || !self.access.enabled || (has(self.hostname) && size(self.hostname) > 0 && has(self.access.applications) && size(self.access.applications) > 0)",message="access.enabled=true requires spec.hostname and access.applications[]"
 // +kubebuilder:validation:XValidation:rule="!has(self.access) || !has(self.access.policyRef)",message="access.policyRef was removed in v1alpha1; use access.applications[]"
-// +kubebuilder:validation:XValidation:rule="!has(self.access) || !self.access.enabled || self.access.applications.all(app, app.domains.all(domain, domain == self.hostname || domain.startsWith(self.hostname + '/')))",message="access.applications[].domains must equal spec.hostname or start with spec.hostname + \"/\""
+// +kubebuilder:validation:XValidation:rule="!has(self.access) || !self.access.enabled || !has(self.access.applications) || (has(self.hostname) && self.access.applications.all(app, app.domains.all(domain, domain == self.hostname || domain.startsWith(self.hostname + '/'))))",message="access.applications[].domains must equal spec.hostname or start with spec.hostname + \"/\""
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.hostname) ? (has(self.hostname) && self.hostname == oldSelf.hostname) : (!has(self.hostname) || (has(self.sourceRef) && self.sourceRef.kind in ['Gateway', 'HTTPRoute', 'TLSRoute']))",message="hostname is immutable except when initially derived from a Gateway API sourceRef"
 // +kubebuilder:validation:XValidation:rule="self.tunnelRef.name == oldSelf.tunnelRef.name",message="tunnelRef.name is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.sourceRef) == has(oldSelf.sourceRef) && (!has(self.sourceRef) || self.sourceRef == oldSelf.sourceRef)",message="sourceRef is immutable"
 // +kubebuilder:validation:XValidation:rule="has(self.failover) == has(oldSelf.failover) && (!has(self.failover) || self.failover.group == oldSelf.failover.group)",message="failover membership is immutable"
-// +kubebuilder:validation:XValidation:rule="has(self.healthCheck) || has(self.profileRef) || !has(self.failover) || (!has(self.failover.health) && (!has(self.failover.promotionPolicy) || self.failover.promotionPolicy != 'HealthAware'))",message="HealthAware and failover.health require spec.healthCheck or spec.profileRef"
+// +kubebuilder:validation:XValidation:rule="has(self.routes) == has(oldSelf.routes)",message="routes mode is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(self.routes) || (has(self.access) && self.access.enabled) == (has(oldSelf.access) && oldSelf.access.enabled)",message="access.enabled is immutable when routes are configured"
+// +kubebuilder:validation:XValidation:rule="has(self.routes) || has(self.healthCheck) || has(self.profileRef) || !has(self.failover) || (!has(self.failover.health) && (!has(self.failover.promotionPolicy) || self.failover.promotionPolicy != 'HealthAware'))",message="HealthAware and failover.health require spec.healthCheck or spec.profileRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.routes) || !has(self.failover) || (!has(self.failover.health) && (!has(self.failover.promotionPolicy) || self.failover.promotionPolicy != 'HealthAware')) || has(self.origin) || self.routes.exists(route, !has(route.requiredForFailover) || route.requiredForFailover)",message="HealthAware and failover.health require at least one participating route or a fallback origin"
+// +kubebuilder:validation:XValidation:rule="!has(self.routes) || !has(self.failover) || (!has(self.failover.health) && (!has(self.failover.promotionPolicy) || self.failover.promotionPolicy != 'HealthAware')) || has(self.profileRef) || ((!has(self.origin) || has(self.healthCheck)) && self.routes.all(route, (has(route.requiredForFailover) && !route.requiredForFailover) || has(route.healthCheck)))",message="HealthAware and failover.health require health checks for every participating route and the fallback origin, supplied inline or through spec.profileRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.routes) || !has(self.sourceRef)",message="routes and sourceRef are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!has(self.routes) || (has(self.hostname) && !self.hostname.startsWith('*.'))",message="routes require a concrete hostname"
+// +kubebuilder:validation:XValidation:rule="!has(self.routes) || !has(self.healthCheck) || has(self.origin)",message="spec.healthCheck requires the fallback origin when routes are configured"
+// +kubebuilder:validation:XValidation:rule="!has(self.routes) || !has(self.access) || !has(self.access.applications)",message="routes and access.applications are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!has(self.access) || !has(self.access.policies) || (has(self.routes) && self.access.enabled)",message="access.policies requires routes and access.enabled=true"
+// +kubebuilder:validation:XValidation:rule="!has(self.routes) || !has(self.access) || !self.access.enabled || has(self.access.policies)",message="access.enabled=true requires access.policies when routes are configured"
+// +kubebuilder:validation:XValidation:rule="!has(self.routes) || (has(self.access) && self.access.enabled) || self.routes.all(route, !has(route.access))",message="route access overrides require access.enabled=true"
 type CloudflareExposureSpec struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxLength=120
@@ -502,6 +601,16 @@ type CloudflareExposureSpec struct {
 	// +kubebuilder:validation:XValidation:rule="!has(self.timeouts) || !has(self.timeouts.tlsHandshake) || [duration(self.timeouts.tlsHandshake)].all(d, d >= duration('1s') && d <= duration('1h') && (d - duration('1ns')).getSeconds() < d.getSeconds())",message="origin.timeouts.tlsHandshake must be a whole number of seconds between 1 and 3600"
 	Origin *OriginSpec `json:"origin,omitempty"`
 
+	// Routes map URL paths to origins. Exact matches and longer matching
+	// prefixes take precedence. Origin is the fallback when no route matches.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=8
+	// +kubebuilder:validation:XValidation:rule="self.map(route, has(route.match.pathPrefix) ? route.match.pathPrefix : (has(route.match.exactPath) ? route.match.exactPath : '')).all(path, self.exists_one(route, (has(route.match.pathPrefix) && route.match.pathPrefix == path) || (has(route.match.exactPath) && route.match.exactPath == path)))",message="route match paths must be unique"
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Routes []ExposureRoute `json:"routes,omitempty"`
+
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:default={}
 	Access AccessSpec `json:"access,omitempty"`
@@ -522,6 +631,22 @@ type ExposureCloudflareStatus struct {
 	// +listMapKey=name
 	// +optional
 	AccessApplications []ExposureAccessApplicationStatus `json:"accessApplications,omitempty"`
+
+	// RoutesAccessHash identifies the last observed Access configuration for native routes.
+	// +optional
+	RoutesAccessHash string `json:"routesAccessHash,omitempty"`
+
+	// RoutesAccessReady reports whether the desired native route Access configuration is ready.
+	// +optional
+	RoutesAccessReady bool `json:"routesAccessReady,omitempty"`
+
+	// RoutesAccessTunnelID is the tunnel whose ingress publication was verified.
+	// +optional
+	RoutesAccessTunnelID string `json:"routesAccessTunnelId,omitempty"`
+
+	// RoutesAccessLeaseGeneration is the failover acquisition generation whose Access was verified.
+	// +optional
+	RoutesAccessLeaseGeneration int64 `json:"routesAccessLeaseGeneration,omitempty"`
 
 	PublicHostnameRouteHash string `json:"publicHostnameRouteHash,omitempty"`
 	DnsRecordId             string `json:"dnsRecordId,omitempty"`
@@ -645,10 +770,40 @@ type CloudflareExposureStatus struct {
 	// +optional
 	HealthCheck *HealthCheckStatus `json:"healthCheck,omitempty"`
 
+	// RouteHealth records the latest health evidence for each monitored route.
+	// The fallback origin, when monitored, is named "default".
+	// +kubebuilder:validation:MaxItems=9
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	RouteHealth []RouteHealthStatus `json:"routeHealth,omitempty"`
+
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// RouteHealthStatus records one native route's latest health evidence.
+type RouteHealthStatus struct {
+	// +required
+	Name string `json:"name"`
+
+	// +required
+	HealthCheck HealthCheckStatus `json:"healthCheck"`
+
+	// Status indicates whether the available probe evidence is healthy.
+	// +kubebuilder:validation:Enum=True;False;Unknown
+	// +optional
+	Status metav1.ConditionStatus `json:"status,omitempty"`
+
+	// Reason identifies the latest health assessment.
+	// +optional
+	Reason string `json:"reason,omitempty"`
+
+	// ExpiresAt is the freshness deadline for this route's last probe.
+	// +optional
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 }
 
 // +kubebuilder:object:root=true

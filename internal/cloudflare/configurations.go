@@ -12,8 +12,12 @@ import (
 const (
 	updateConfigurationOp   = "Configurations.Update"
 	updateConfigurationV2Op = "Configurations.UpdateV2"
+	updateConfigurationV3Op = "Configurations.UpdateV3"
 	catchAllService         = "http_status:404"
 	httpsScheme             = "https"
+	maxIngressPaths         = 8
+	maxIngressPathLength    = 128
+	ingressPrefixSuffix     = `(?:/[\s\S]*)?$`
 
 	// UnavailableService rejects new requests to an origin awaiting configuration.
 	UnavailableService = "http_status:503"
@@ -24,11 +28,14 @@ var (
 	originDNSLetter = regexp.MustCompile(`[a-zA-Z]`)
 	originPort      = regexp.MustCompile(`^[0-9]{1,5}$`)
 	originCAPath    = regexp.MustCompile(`^/etc/cfzt/ca/[0-9a-f]{64}\.pem$`)
+	ingressSegment  = regexp.MustCompile(`^[a-zA-Z0-9._~-]+$`)
 )
 
 type IngressRule struct {
 	Hostname      string
+	Path          string `json:",omitempty"`
 	Service       string
+	AccessAppID   string         `json:",omitempty"`
 	OriginRequest *OriginRequest `json:"OriginRequest,omitempty"`
 }
 
@@ -57,26 +64,121 @@ func (c TunnelConfiguration) validate() error {
 	}
 	last := len(c.Ingress) - 1
 	catchAll := c.Ingress[last]
-	if catchAll.Hostname != "" || catchAll.Service != catchAllService || catchAll.OriginRequest != nil {
+	if catchAll.Hostname != "" || catchAll.Path != "" || catchAll.Service != catchAllService ||
+		catchAll.OriginRequest != nil || catchAll.AccessAppID != "" {
 		return fmt.Errorf("ingress catch-all must be http_status:404 without origin options: %w", ErrInvalid)
 	}
-	hostnames := make(map[string]struct{}, last)
-	for index, rule := range c.Ingress[:last] {
+	return validateIngressHostRules(c.Ingress[:last])
+}
+
+type ingressPathGroup struct {
+	hostname      string
+	previous      string
+	previousExact bool
+	count         int
+}
+
+func validateIngressHostRules(rules []IngressRule) error {
+	closed := make(map[string]struct{}, len(rules))
+	var group ingressPathGroup
+	for index, rule := range rules {
 		hostname := strings.TrimSuffix(rule.Hostname, ".")
 		domain := strings.TrimPrefix(hostname, "*.")
 		if len(hostname) > 253 || !strings.Contains(domain, ".") || !validDNSName(domain) {
 			return fmt.Errorf("ingress rule %d has an invalid hostname: %w", index, ErrInvalid)
 		}
 		hostname = strings.ToLower(hostname)
-		if _, duplicate := hostnames[hostname]; duplicate {
+		if _, duplicate := closed[hostname]; duplicate {
 			return fmt.Errorf("ingress rule %d repeats a hostname: %w", index, ErrInvalid)
 		}
-		hostnames[hostname] = struct{}{}
-		if !rule.validService() {
+		if group.hostname != "" && group.hostname != hostname {
+			return fmt.Errorf("ingress rule %d interrupts the path group for %s: %w", index, group.hostname, ErrInvalid)
+		}
+		if rule.Path != "" {
+			if !group.addPath(hostname, rule.Path) {
+				return fmt.Errorf("ingress rule %d has an invalid, repeated, or out-of-order path: %w", index, ErrInvalid)
+			}
+		}
+		if !rule.validAccessApplication(group.count > 0) {
+			return fmt.Errorf("ingress rule %d has an invalid Access application: %w", index, ErrInvalid)
+		}
+		notFoundFallback := rule.Path == "" && group.count > 0 && rule.Service == catchAllService && rule.OriginRequest == nil
+		if !notFoundFallback && !rule.validService() {
 			return fmt.Errorf("ingress rule %d has an invalid service or origin options: %w", index, ErrInvalid)
 		}
+		if rule.Path == "" {
+			closed[hostname] = struct{}{}
+			group = ingressPathGroup{}
+		}
+	}
+	if group.hostname != "" {
+		return fmt.Errorf("ingress path group for %s requires a fallback: %w", group.hostname, ErrInvalid)
 	}
 	return nil
+}
+
+func (group *ingressPathGroup) addPath(hostname, path string) bool {
+	literal, exact, valid := ingressPathLiteral(path)
+	if !valid || strings.HasPrefix(hostname, "*.") || group.count == maxIngressPaths ||
+		(group.count > 0 && !ingressPathFollows(literal, exact, group.previous, group.previousExact)) {
+		return false
+	}
+	group.hostname, group.previous, group.previousExact = hostname, literal, exact
+	group.count++
+	return true
+}
+
+func (rule IngressRule) validAccessApplication(routed bool) bool {
+	return rule.AccessAppID == "" || (routed && coordinatorIdentifier.MatchString(rule.AccessAppID) &&
+		rule.Service != catchAllService && rule.Service != UnavailableService)
+}
+
+// IngressPath builds the canonical cloudflared match for a literal HTTP path.
+// A prefix covers the base and descendants starting with a slash. Invalid paths
+// return an empty string.
+func IngressPath(path string, exact bool) string {
+	if !strings.HasPrefix(path, "/") || len(path) > maxIngressPathLength {
+		return ""
+	}
+	if path == "/" {
+		if !exact {
+			return ""
+		}
+	} else {
+		for part := range strings.SplitSeq(path[1:], "/") {
+			if part == "." || part == ".." || !ingressSegment.MatchString(part) {
+				return ""
+			}
+		}
+	}
+	suffix := "$"
+	if !exact {
+		suffix = ingressPrefixSuffix
+	}
+	return "^" + regexp.QuoteMeta(path) + suffix
+}
+
+func ingressPathLiteral(path string) (string, bool, bool) {
+	body, anchored := strings.CutPrefix(path, "^")
+	if !anchored {
+		return "", false, false
+	}
+	literal, prefix := strings.CutSuffix(body, ingressPrefixSuffix)
+	if !prefix {
+		literal, _ = strings.CutSuffix(body, "$")
+	}
+	literal = strings.ReplaceAll(literal, `\.`, ".")
+	return literal, !prefix, IngressPath(literal, !prefix) == path
+}
+
+func ingressPathFollows(path string, exact bool, previous string, previousExact bool) bool {
+	if len(path) != len(previous) {
+		return len(path) < len(previous)
+	}
+	if path != previous {
+		return path > previous
+	}
+	return previousExact && !exact
 }
 
 func canonicalIngressHostname(hostname string) string {

@@ -1,8 +1,12 @@
 import { Fault } from "./fault.js";
-import { authorizesHostname, canonicalHostname, isObject } from "./validation.js";
+import { authorizesHostname, canonicalHostname, isID, isObject } from "./validation.js";
 
 const legacyFields = ["Hostname", "Service"];
 const v2Fields = [...legacyFields, "OriginRequest"];
+const v3Fields = [...v2Fields, "Path", "AccessAppID"];
+const ingressPrefixSuffix = String.raw`(?:/[\s\S]*)?$`;
+const maxIngressPaths = 8;
+const maxIngressPathLength = 128;
 const tlsFields = ["OriginServerName", "CAPool", "NoTLSVerify", "HTTP2Origin", "TLSTimeout"];
 const originFields = [...tlsFields, "HTTPHostHeader", "ConnectTimeout"];
 const dnsLabel = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$(?![\s\S])/;
@@ -63,28 +67,74 @@ function originRequest(options, scheme) {
   return nativeOptions;
 }
 
-export function configurationIngress(input, site, allowOriginRequest) {
+export function validIngressLiteral(literal, exact) {
+  return literal.startsWith("/") && literal.length <= maxIngressPathLength && (literal === "/" ? exact :
+    literal.slice(1).split("/").every((part) => part && !/[^a-zA-Z0-9._~-]/.test(part) && part !== "." && part !== ".."));
+}
+
+export function ingressPathLiteral(path) {
+  if (typeof path !== "string" || !path.startsWith("^/") || !path.endsWith("$")) throw new Fault("Invalid");
+  const exact = !path.endsWith(ingressPrefixSuffix);
+  const suffix = exact ? "$" : ingressPrefixSuffix;
+  const literal = path.slice(1, -suffix.length).replaceAll(String.raw`\.`, ".");
+  if (!validIngressLiteral(literal, exact) ||
+    path !== `^${literal.replaceAll(".", String.raw`\.`)}${suffix}`) throw new Fault("Invalid");
+  return {literal, exact};
+}
+
+function ingressPathFollows({literal, exact}, previous) {
+  if (literal.length !== previous.literal.length) return literal.length < previous.literal.length;
+  if (literal !== previous.literal) return literal > previous.literal;
+  return previous.exact && !exact;
+}
+
+export function configurationIngress(input, site, operation) {
   if (!isObject(input) || Object.keys(input).some((field) => field !== "Ingress") ||
       !Array.isArray(input.Ingress) || !input.Ingress.length) throw new Fault("Invalid");
   const rules = input.Ingress;
-  const fields = allowOriginRequest ? v2Fields : legacyFields;
-  const hostnames = new Set();
+  const fields = operation === "Configurations.UpdateV3" ? v3Fields : operation === "Configurations.UpdateV2" ? v2Fields : legacyFields;
+  const closed = new Set();
+  let activeHostname;
+  let previous;
+  let pathCount = 0;
   return rules.map((rule, index) => {
     if (!isObject(rule) || Object.keys(rule).some((field) => !fields.includes(field)) || typeof rule.Service !== "string") {
       throw new Fault("Invalid");
     }
     const hasOptions = Object.hasOwn(rule, "OriginRequest");
+    const hasPath = Object.hasOwn(rule, "Path");
+    const hasAccess = Object.hasOwn(rule, "AccessAppID");
     if (index === rules.length - 1) {
-      if ((Object.hasOwn(rule, "Hostname") && rule.Hostname !== "") || rule.Service !== "http_status:404" || hasOptions) {
+      if (activeHostname || (Object.hasOwn(rule, "Hostname") && rule.Hostname !== "") ||
+          rule.Service !== "http_status:404" || hasOptions || hasPath || hasAccess) {
         throw new Fault("Invalid");
       }
       return {service: rule.Service};
     }
     const hostname = canonicalHostname(rule.Hostname);
-    if (hostnames.has(hostname)) throw new Fault("Invalid");
+    if (closed.has(hostname) || activeHostname && activeHostname !== hostname) throw new Fault("Invalid");
     if (!authorizesHostname(site, hostname)) throw new Fault("Forbidden");
-    hostnames.add(hostname);
     const result = {hostname, service: rule.Service};
+    if (hasAccess) {
+      if ((!hasPath && !pathCount) || !isID(rule.AccessAppID) ||
+          ["http_status:404", "http_status:503"].includes(rule.Service)) throw new Fault("Invalid");
+      result.AccessAppID = rule.AccessAppID;
+    }
+    if (hasPath) {
+      if (hostname.startsWith("*.") || pathCount === maxIngressPaths) throw new Fault("Invalid");
+      const path = ingressPathLiteral(rule.Path);
+      if (pathCount && !ingressPathFollows(path, previous)) throw new Fault("Invalid");
+      activeHostname = hostname;
+      previous = path;
+      pathCount++;
+      result.path = rule.Path;
+    } else {
+      const notFoundFallback = pathCount && rule.Service === "http_status:404" && !hasOptions;
+      closed.add(hostname);
+      activeHostname = undefined;
+      pathCount = 0;
+      if (notFoundFallback) return result;
+    }
     if (rule.Service === "http_status:503" && !hasOptions) return result;
     const match = /^(https?):\/\//.exec(rule.Service);
     if (!match || !validAuthority(rule.Service.slice(match[0].length))) throw new Fault("Invalid");

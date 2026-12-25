@@ -293,9 +293,12 @@ func (c coordinatorConfigurations) Update(ctx context.Context, tunnelID string, 
 	}
 	op := updateConfigurationOp
 	for _, rule := range config.Ingress {
+		if rule.Path != "" {
+			op = updateConfigurationV3Op
+			break
+		}
 		if rule.OriginRequest != nil {
 			op = updateConfigurationV2Op
-			break
 		}
 	}
 	return c.client.execute(ctx, coordinatorRequest{Op: op, ID: tunnelID, Input: config}, nil)
@@ -389,6 +392,10 @@ func (a coordinatorAccessApplications) Update(ctx context.Context, id string, in
 
 func (a coordinatorAccessApplications) Delete(ctx context.Context, id string) error {
 	return a.client.execute(ctx, coordinatorRequest{Op: "AccessApplications.Delete", ID: id}, nil)
+}
+
+func (a coordinatorAccessApplications) Verify(ctx context.Context, in AccessApplicationVerification) error {
+	return a.client.execute(ctx, coordinatorRequest{Op: "AccessApplications.Verify", Input: in}, nil)
 }
 
 type coordinatorAccessTags struct{ client *coordinatorClient }

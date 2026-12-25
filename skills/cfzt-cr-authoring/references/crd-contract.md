@@ -29,6 +29,8 @@ The coordinator verifies ownership before mutating Cloudflare resources.
 
 The tunnel controller owns and writes the full ingress document. It tracks accepted routes in `CloudflareTunnel.status.routes`.
 
+In v0.6, a routed Exposure owns the whole hostname and all its Access applications. Inspect the Tunnel entry's `pathOrigins` for individual route issues and `accessBlocked` for a staged publication. Inspect `CloudflareExposure.status.routeHealth` for per-origin checks.
+
 For an Exposure with `spec.failover`, shared Access apps and the DNS CNAME carry the failover-group ID as their `source-uid`. The coordinator authorizes writes for the site holding the current group lease and matching ownership generation.
 
 ## Conditions
@@ -74,4 +76,4 @@ For cleanup plans, delete Exposures and TunnelRoutes before deleting their Tunne
 
 ## Upgrade the CRDs
 
-Deploy the matching coordinator before upgrading the operator. Apply the CRDs explicitly on upgrades. Helm installs CRDs from `charts/cfzt-operator/crds/` and skips updates during `helm upgrade`. For migration from DNS leases, keep existing CRs, UIDs and status and follow the repository's coordinator migration procedure.
+Deploy the matching coordinator first, then apply the CRDs before upgrading the operator. Path routing requires updated Exposure and Tunnel CRDs. Helm installs CRDs from `charts/cfzt-operator/crds/` and skips updates during `helm upgrade`. For migration from DNS leases, keep existing CRs, UIDs and status and follow the repository's coordinator migration procedure. [Upgrade procedure](../../../docs/install.md#upgrade)
