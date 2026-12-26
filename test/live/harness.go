@@ -115,13 +115,14 @@ type smokeConfig struct {
 }
 
 type smokeHarness struct {
-	t               *testing.T
-	ctx             context.Context
-	cfg             smokeConfig
-	cf              cloudflare.Client
-	k8s             client.Client
-	foreignRecordID string
-	foreignRouteID  string
+	t                *testing.T
+	ctx              context.Context
+	cfg              smokeConfig
+	cf               cloudflare.Client
+	k8s              client.Client
+	foreignRecordID  string
+	foreignRouteID   string
+	createdTunnelUID types.UID
 	// failoverPolicy is stamped onto the failover Exposure spec by
 	// failoverExposureObject so it survives the repeated noop spec updates the
 	// failover phases use to trigger reconciles. Empty => Automatic (default).
@@ -375,9 +376,13 @@ func (h *smokeHarness) accessPolicyObject() *cfztv1alpha1.CloudflareAccessPolicy
 
 func (h *smokeHarness) createTunnel() {
 	tunnel := h.tunnelObject()
-	if err := h.k8s.Create(h.ctx, tunnel); err != nil && !apierrors.IsAlreadyExists(err) {
-		h.t.Fatalf("create CloudflareTunnel: %v", err)
+	if err := h.k8s.Create(h.ctx, tunnel); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			h.t.Fatalf("create CloudflareTunnel: %v", err)
+		}
+		return
 	}
+	h.createdTunnelUID = tunnel.UID
 }
 
 func (h *smokeHarness) updateTunnelNoop() {
@@ -1119,7 +1124,9 @@ func (h *smokeHarness) cleanup() {
 	h.waitObjectAbsent(cleanupCtx, &cfztv1alpha1.CloudflareAccessPolicy{}, types.NamespacedName{Name: h.cfg.accessPolicy}, cleanupWaitTimeout)
 
 	h.t.Log("cleanup: deleting CloudflareTunnel")
-	h.deleteObject(cleanupCtx, &cfztv1alpha1.CloudflareTunnel{ObjectMeta: metav1.ObjectMeta{Name: h.cfg.tunnelName}})
+	if h.createdTunnelUID != "" {
+		h.deleteObject(cleanupCtx, h.tunnelObject(), client.Preconditions{UID: &h.createdTunnelUID})
+	}
 	h.waitTunnelResourceAbsent(cleanupCtx)
 
 	h.waitDNSAbsent(cleanupCtx, "public DNS record", h.cfg.publicHostname, cleanupWaitTimeout)
@@ -1132,7 +1139,6 @@ func (h *smokeHarness) cleanup() {
 	h.waitTunnelRouteAbsent(cleanupCtx, "tunnel route", h.cfg.tunnelRouteCIDR, cleanupWaitTimeout)
 	h.waitAccessApplicationsAbsent(cleanupCtx, cleanupWaitTimeout)
 	h.waitAccessPolicyAbsent(cleanupCtx, cleanupWaitTimeout)
-	h.deleteTunnelsByNamePrefix(cleanupCtx, h.cfg.tunnelName+"-cfzt-")
 	h.waitTunnelAbsent(cleanupCtx, cleanupWaitTimeout)
 }
 
@@ -1236,31 +1242,18 @@ func (h *smokeHarness) deleteAccessPoliciesByName(ctx context.Context, name stri
 	}
 }
 
-func (h *smokeHarness) deleteTunnelsByNamePrefix(ctx context.Context, prefix string) {
-	tunnels, err := h.cf.Tunnels().List(ctx, "")
-	if err != nil {
-		h.t.Errorf("cleanup: list tunnels for direct generated-name cleanup: %v", err)
-		return
-	}
-	for _, tunnel := range tunnels {
-		if !strings.HasPrefix(tunnel.Name, prefix) {
-			continue
-		}
-		h.t.Logf("cleanup: deleting lingering generated tunnel %s (%s)", tunnel.Name, tunnel.ID)
-		if err := h.cf.Tunnels().Delete(ctx, tunnel.ID); err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
-			h.t.Errorf("cleanup: delete lingering generated tunnel %s: %v", tunnel.ID, err)
-		}
-	}
-}
-
 func (h *smokeHarness) waitTunnelResourceAbsent(ctx context.Context) {
 	h.t.Helper()
 	key := types.NamespacedName{Name: h.cfg.tunnelName}
+	var connectors smokeConnectorCleanup
 	err := wait.PollUntilContextTimeout(ctx, 5*time.Second, cleanupTunnelWaitTimeout, true, func(pollCtx context.Context) (bool, error) {
 		var tunnel cfztv1alpha1.CloudflareTunnel
 		err := h.k8s.Get(pollCtx, key, &tunnel)
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			return true, nil
+		}
+		if err == nil {
+			h.cleanupStoppedTunnelConnectors(pollCtx, &tunnel, &connectors)
 		}
 		return false, err
 	})
@@ -1333,8 +1326,8 @@ func (h *smokeHarness) createOrUpdate(obj client.Object, mutate func()) {
 	must(h.t, h.k8s.Update(h.ctx, obj), "update "+key.String())
 }
 
-func (h *smokeHarness) deleteObject(ctx context.Context, obj client.Object) {
-	if err := h.k8s.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
+func (h *smokeHarness) deleteObject(ctx context.Context, obj client.Object, opts ...client.DeleteOption) {
+	if err := h.k8s.Delete(ctx, obj, opts...); err != nil && !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
 		h.t.Errorf("delete %T %s/%s: %v", obj, obj.GetNamespace(), obj.GetName(), err)
 	}
 }
