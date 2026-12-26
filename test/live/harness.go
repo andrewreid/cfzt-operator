@@ -71,8 +71,11 @@ const (
 	echoReadyTimeout     = 2 * time.Minute
 	hostnameHTTPTimeout  = 2 * time.Minute
 	accessHTTPTimeout    = 5 * time.Minute
-	cleanupTimeout       = 4 * time.Minute
 	cleanupWaitTimeout   = 2 * time.Minute
+
+	// Cloudflare can retain connector registrations after the cloudflared Pods exit.
+	cleanupTunnelWaitTimeout = 6 * time.Minute
+	cleanupTimeout           = cleanupTunnelWaitTimeout + 4*time.Minute
 )
 
 type smokeConfig struct {
@@ -1077,9 +1080,16 @@ func (h *smokeHarness) cleanup() {
 	h.deleteObject(cleanupCtx, &cfztv1alpha1.CloudflareExposure{ObjectMeta: metav1.ObjectMeta{Name: publicExposure, Namespace: h.cfg.smokeNamespace}})
 	h.deleteObject(cleanupCtx, &cfztv1alpha1.CloudflareExposure{ObjectMeta: metav1.ObjectMeta{Name: accessExposure, Namespace: h.cfg.smokeNamespace}})
 	h.deleteObject(cleanupCtx, &cfztv1alpha1.CloudflareExposure{ObjectMeta: metav1.ObjectMeta{Name: conflictExposure, Namespace: h.cfg.smokeNamespace}})
+	h.waitObjectAbsent(cleanupCtx, &cfztv1alpha1.CloudflareExposure{}, types.NamespacedName{Name: conflictExposure, Namespace: h.cfg.smokeNamespace}, cleanupWaitTimeout)
+	if h.foreignRecordID != "" {
+		h.t.Log("cleanup: deleting foreign conflict DNS record")
+		if err := h.cf.DNSRecords().Delete(cleanupCtx, h.cfg.zoneID, h.foreignRecordID); err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
+			h.t.Errorf("delete foreign DNS record: %v", err)
+		}
+		h.waitDNSAbsent(cleanupCtx, "foreign conflict DNS record", h.cfg.conflictHostname, cleanupWaitTimeout)
+	}
 	h.waitObjectAbsent(cleanupCtx, &cfztv1alpha1.CloudflareExposure{}, types.NamespacedName{Name: publicExposure, Namespace: h.cfg.smokeNamespace}, cleanupWaitTimeout)
 	h.waitObjectAbsent(cleanupCtx, &cfztv1alpha1.CloudflareExposure{}, types.NamespacedName{Name: accessExposure, Namespace: h.cfg.smokeNamespace}, cleanupWaitTimeout)
-	h.waitObjectAbsent(cleanupCtx, &cfztv1alpha1.CloudflareExposure{}, types.NamespacedName{Name: conflictExposure, Namespace: h.cfg.smokeNamespace}, cleanupWaitTimeout)
 
 	h.t.Log("cleanup: deleting wildcard CloudflareExposure resources")
 	for _, name := range []string{wildcardDNSExposure, wildcardAccExposure, overlapConcreteExp, overlapWildcardExp} {
@@ -1110,14 +1120,8 @@ func (h *smokeHarness) cleanup() {
 
 	h.t.Log("cleanup: deleting CloudflareTunnel")
 	h.deleteObject(cleanupCtx, &cfztv1alpha1.CloudflareTunnel{ObjectMeta: metav1.ObjectMeta{Name: h.cfg.tunnelName}})
-	h.waitObjectAbsent(cleanupCtx, &cfztv1alpha1.CloudflareTunnel{}, types.NamespacedName{Name: h.cfg.tunnelName}, cleanupWaitTimeout)
+	h.waitTunnelResourceAbsent(cleanupCtx)
 
-	if h.foreignRecordID != "" {
-		h.t.Log("cleanup: deleting foreign conflict DNS record")
-		if err := h.cf.DNSRecords().Delete(cleanupCtx, h.cfg.zoneID, h.foreignRecordID); err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
-			h.t.Errorf("delete foreign DNS record: %v", err)
-		}
-	}
 	h.waitDNSAbsent(cleanupCtx, "public DNS record", h.cfg.publicHostname, cleanupWaitTimeout)
 	h.waitDNSAbsent(cleanupCtx, "access DNS record", h.cfg.accessHostname, cleanupWaitTimeout)
 	h.waitDNSAbsent(cleanupCtx, "wildcard DNS record", h.cfg.wildcardDNSHostname, cleanupWaitTimeout)
@@ -1249,18 +1253,47 @@ func (h *smokeHarness) deleteTunnelsByNamePrefix(ctx context.Context, prefix str
 	}
 }
 
+func (h *smokeHarness) waitTunnelResourceAbsent(ctx context.Context) {
+	h.t.Helper()
+	key := types.NamespacedName{Name: h.cfg.tunnelName}
+	err := wait.PollUntilContextTimeout(ctx, 5*time.Second, cleanupTunnelWaitTimeout, true, func(pollCtx context.Context) (bool, error) {
+		var tunnel cfztv1alpha1.CloudflareTunnel
+		err := h.k8s.Get(pollCtx, key, &tunnel)
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return true, nil
+		}
+		return false, err
+	})
+	if err != nil {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		absent, probeErr := h.cloudflareTunnelAbsent(probeCtx)
+		cancel()
+		if probeErr != nil {
+			h.t.Log("cleanup: could not verify tunnel presence in Cloudflare")
+		} else {
+			h.t.Logf("cleanup: matching tunnel still listed by Cloudflare: %t", !absent)
+		}
+		h.dumpDiagnostics("CloudflareTunnel " + key.String() + " absent")
+		h.t.Fatalf("wait for CloudflareTunnel %s deletion: %v", key, err)
+	}
+}
+
+func (h *smokeHarness) cloudflareTunnelAbsent(ctx context.Context) (bool, error) {
+	tunnels, err := h.cf.Tunnels().List(ctx, "")
+	if err != nil {
+		return false, err
+	}
+	for _, tunnel := range tunnels {
+		if tunnel.Name == h.cfg.tunnelName || strings.HasPrefix(tunnel.Name, h.cfg.tunnelName+"-cfzt-") {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (h *smokeHarness) waitTunnelAbsent(ctx context.Context, timeout time.Duration) {
 	h.waitForContext(ctx, "Cloudflare tunnel absent", timeout, func() (bool, error) {
-		tunnels, err := h.cf.Tunnels().List(ctx, "")
-		if err != nil {
-			return false, err
-		}
-		for _, tunnel := range tunnels {
-			if tunnel.Name == h.cfg.tunnelName || strings.HasPrefix(tunnel.Name, h.cfg.tunnelName+"-cfzt-") {
-				return false, nil
-			}
-		}
-		return true, nil
+		return h.cloudflareTunnelAbsent(ctx)
 	})
 	h.t.Log("Cloudflare tunnel absent")
 }

@@ -34,10 +34,11 @@ type fingerprintConfiguration struct {
 }
 
 type fingerprintAccessApplication struct {
-	PrimaryDomain   string
-	CoverageDomains []string
-	PolicyUUIDs     []string
-	Public          bool `json:",omitempty"`
+	PrimaryDomain     string
+	CoverageDomains   []string
+	PolicyUUIDs       []string
+	Public            bool     `json:",omitempty"`
+	BypassPolicyUUIDs []string `json:",omitempty"`
 }
 
 type fingerprintOriginTLS struct {
@@ -256,10 +257,11 @@ func fingerprintApplications(enabled bool, apps []desiredAccessApplication) ([]f
 		slices.Sort(coverage)
 		canonical = append(canonical, fingerprintAccessApplication{
 			// Publication sends the first target as the primary domain.
-			PrimaryDomain:   normalizeFingerprintDomain(primary),
-			CoverageDomains: coverage,
-			PolicyUUIDs:     app.input.PolicyUUIDs,
-			Public:          app.input.Public,
+			PrimaryDomain:     normalizeFingerprintDomain(primary),
+			CoverageDomains:   coverage,
+			PolicyUUIDs:       app.input.PolicyUUIDs,
+			Public:            app.input.Public,
+			BypassPolicyUUIDs: app.bypassPolicyUUIDs,
 		})
 	}
 	// Validated applications cannot share coverage, so the primary domains

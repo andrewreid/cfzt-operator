@@ -30,7 +30,7 @@ jobs:
   release-gates:
     name: release gates
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     concurrency: live-cloudflare-smoke
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -237,7 +237,7 @@ jobs:
           CHART_REF: ./dist/${{ steps.version.outputs.chart_package_name }}
           IMAGE_REPOSITORY: ${{ env.CANDIDATE_IMAGE_REPOSITORY }}
           IMAGE_TAG: ${{ env.CANDIDATE_IMAGE_TAG }}
-        run: go test -tags=live ./test/live -run '^Test(CloudflareLifecycle|FailoverLifecycle)$' -count=1 -timeout=30m -v
+        run: go test -tags=live ./test/live -run '^Test(CloudflareLifecycle|FailoverLifecycle)$' -count=1 -timeout=40m -v
 
       - name: delete disposable Cloudflare coordinator
         if: ${{ always() && steps.version.outcome == 'success' }}

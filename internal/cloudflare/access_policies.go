@@ -1,6 +1,11 @@
 package cloudflare
 
-import "context"
+import (
+	"context"
+	"slices"
+)
+
+const AccessDecisionBypass = "bypass"
 
 // AccessPolicy is the package-local mirror of a Cloudflare Access reusable
 // policy. It is intentionally decoupled from api/v1alpha1.AccessRule so
@@ -40,6 +45,24 @@ type AccessRule struct {
 	Everyone       bool
 	ServiceToken   string
 	GeoCountryCode string
+}
+
+// ConditionalBypassRules checks the supported non-identity rules in a typed
+// reusable policy. The coordinator also validates the full live rule shape.
+func ConditionalBypassRules(include, exclude, require []AccessRule) bool {
+	invalid := func(rule AccessRule) bool {
+		if rule.Email != "" || rule.EmailDomain != "" || rule.ServiceToken != "" {
+			return true
+		}
+		return (rule.IP != "" && (rule.GeoCountryCode != "" || rule.Everyone)) ||
+			(rule.GeoCountryCode != "" && rule.Everyone) ||
+			(rule.IP == "" && rule.GeoCountryCode == "" && !rule.Everyone)
+	}
+	if len(include) == 0 || slices.ContainsFunc(include, invalid) || slices.ContainsFunc(exclude, invalid) || slices.ContainsFunc(require, invalid) {
+		return false
+	}
+	return len(exclude) != 0 || slices.ContainsFunc(require, func(rule AccessRule) bool { return !rule.Everyone }) ||
+		!slices.ContainsFunc(include, func(rule AccessRule) bool { return rule.Everyone })
 }
 
 // AccessPolicies is the sub-interface for Cloudflare Access reusable policies.

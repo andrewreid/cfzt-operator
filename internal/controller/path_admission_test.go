@@ -54,6 +54,24 @@ var _ = Describe("Native path admission", func() {
 		Expect(exposure.Spec.Routes[0].Origin.TLS.CABundleRef.Key).To(Equal(testProfileCAKey))
 	})
 
+	It("admits Bypass bindings in routed defaults and prefix policy lists", func() {
+		exposure := pathAdmissionExposure("native-path-bypass")
+		exposure.Spec.Access = pathAdmissionAccess()
+		exposure.Spec.Access.Policies = append(exposure.Spec.Access.Policies, cfztv1alpha1.AccessApplicationPolicyBinding{
+			PolicyRef: cfztv1alpha1.AccessPolicyRef{Name: "australia"}, Bypass: true,
+		})
+		exposure.Spec.Routes[0].Access = &cfztv1alpha1.RouteAccessSpec{Policies: exposure.Spec.Access.Policies}
+		Expect(k8sClient.Create(ctx, exposure, client.DryRunAll)).To(Succeed())
+		Expect(exposure.Spec.Access.Policies[1].Bypass).To(BeTrue())
+		Expect(exposure.Spec.Routes[0].Access.Policies[1].Bypass).To(BeTrue())
+	})
+
+	It("rejects Bypass bindings on legacy applications", func() {
+		exposure := validAdmissionExposure("legacy-bypass")
+		exposure.Spec.Access.Applications[0].Policies[0].Bypass = true
+		expectInvalidPathAdmission(exposure, "bypass is only supported in routed Access policies")
+	})
+
 	DescribeTable("rejects nonliteral or noncanonical paths", func(match cfztv1alpha1.RouteMatch, want string) {
 		exposure := pathAdmissionExposure("invalid-path")
 		exposure.Spec.Routes[0].Match = match
@@ -137,6 +155,10 @@ var _ = Describe("Native path admission", func() {
 			spec.Routes[0].Match = cfztv1alpha1.RouteMatch{ExactPath: testNativePathAPIMatch}
 			spec.Routes[0].Access = &cfztv1alpha1.RouteAccessSpec{Policies: spec.Access.Policies}
 		}, "exactPath routes must inherit Access"),
+		Entry("Bypass binding without a policy reference", func(spec *cfztv1alpha1.CloudflareExposureSpec) {
+			spec.Access = pathAdmissionAccess()
+			spec.Routes[0].Access = &cfztv1alpha1.RouteAccessSpec{Policies: []cfztv1alpha1.AccessApplicationPolicyBinding{{Bypass: true}}}
+		}, "policyRef requires exactly one"),
 		Entry("empty Access override", func(spec *cfztv1alpha1.CloudflareExposureSpec) {
 			spec.Access = pathAdmissionAccess()
 			spec.Routes[0].Access = &cfztv1alpha1.RouteAccessSpec{}

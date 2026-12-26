@@ -1221,12 +1221,17 @@ spec:
                     for one CloudflareExposure.
                   properties:
                     accessAppId:
-                      description: AccessAppID identifies the application whose token
-                        the fallback rule verifies.
+                      description: AccessAppID identifies the verified application
+                        for the fallback rule.
                       type: string
                     accessBlocked:
                       description: AccessBlocked indicates that ingress returns 503
                         pending Access verification.
+                      type: boolean
+                    accessBypass:
+                      description: |-
+                        AccessBypass indicates that the verified application has an explicit
+                        Bypass binding and cloudflared omits JWT validation for the fallback.
                       type: boolean
                     caHash:
                       description: CAHash is the lowercase SHA-256 hex digest of the
@@ -1349,9 +1354,14 @@ spec:
                           route.
                         properties:
                           accessAppId:
-                            description: AccessAppID identifies the application whose
-                              token this path rule verifies.
+                            description: AccessAppID identifies the verified application
+                              for this path rule.
                             type: string
+                          accessBypass:
+                            description: |-
+                              AccessBypass indicates that the verified application has an explicit
+                              Bypass binding and cloudflared omits JWT validation for this path.
+                            type: boolean
                           caHash:
                             description: CAHash is the SHA-256 hex digest of the CA
                               bundle bytes for this path.

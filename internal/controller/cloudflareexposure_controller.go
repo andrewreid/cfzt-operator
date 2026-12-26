@@ -566,9 +566,10 @@ var (
 )
 
 type desiredAccessApplication struct {
-	spec             cfztv1alpha1.AccessApplicationTarget
-	input            cloudflare.AccessApplicationInput
-	canonicalDomains []string
+	spec              cfztv1alpha1.AccessApplicationTarget
+	input             cloudflare.AccessApplicationInput
+	canonicalDomains  []string
+	bypassPolicyUUIDs []string
 }
 
 type ownedAccessApplication struct {
@@ -597,7 +598,11 @@ func buildAccessApplications(exposure *cfztv1alpha1.CloudflareExposure, targets 
 	sort.Slice(apps, func(i, j int) bool { return apps[i].Name < apps[j].Name })
 	seenCoverage := make(map[string]string, len(apps))
 	desired := make([]desiredAccessApplication, 0, len(apps))
+	routed := protectedPathExposure(exposure)
 	for _, appSpec := range apps {
+		if !routed && hasAccessBypass(appSpec.Policies) {
+			return nil, fmt.Errorf("%w: bypass bindings require routed Access", errAccessApplicationsUnsupported)
+		}
 		policyUUIDs, err := resolve(appSpec.Policies)
 		if err != nil {
 			return nil, err
@@ -606,6 +611,12 @@ func buildAccessApplications(exposure *cfztv1alpha1.CloudflareExposure, targets 
 		if err != nil {
 			return nil, err
 		}
+		var bypassPolicyUUIDs []string
+		for i, binding := range appSpec.Policies {
+			if binding.Bypass {
+				bypassPolicyUUIDs = append(bypassPolicyUUIDs, policyUUIDs[i])
+			}
+		}
 		desired = append(desired, desiredAccessApplication{
 			spec: appSpec,
 			input: cloudflare.AccessApplicationInput{
@@ -613,9 +624,10 @@ func buildAccessApplications(exposure *cfztv1alpha1.CloudflareExposure, targets 
 				Domains:     domains,
 				PolicyUUIDs: policyUUIDs,
 				Tags:        exposureOwner(exposure).Tags(),
-				Public:      protectedPathExposure(exposure) && len(appSpec.Policies) == 0,
+				Public:      routed && len(appSpec.Policies) == 0,
 			},
-			canonicalDomains: coverage,
+			canonicalDomains:  coverage,
+			bypassPolicyUUIDs: bypassPolicyUUIDs,
 		})
 	}
 	return desired, nil

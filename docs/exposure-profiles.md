@@ -42,7 +42,7 @@ profileRef:
 | `origin.tls` | Requires an HTTPS origin with certificate verification. Set `caBundleRef` to require a ConfigMap name and key in the same namespace. An inline CA reference must match both. The default key is `ca.crt`. [HTTPS origins](https-origins.md) |
 | `healthCheck` | Supplies the entire check when the Exposure omits it. A check on the Exposure replaces the entire profile check, including timings and thresholds. [Health checks](health-checks.md) |
 
-For [routed Exposures](path-routing.md), the profile applies origin settings and check defaults to each path origin and to an explicit fallback origin. An inline check replaces the default for that origin. With `requireAccess: true`, the Exposure must bind hostname default policies and every route must stay protected. The profile rejects `public: true` overrides.
+For routed Exposures, the profile applies origin settings and check defaults to each path origin and to an explicit fallback origin. An inline check replaces the default for that origin. With `requireAccess: true`, the Exposure must bind hostname default policies and every route must stay protected. The profile rejects `public: true` on prefixes and `bypass: true` in hostname or prefix bindings. [Path routing](path-routing.md#control-access)
 
 ## Verify and change a profile
 

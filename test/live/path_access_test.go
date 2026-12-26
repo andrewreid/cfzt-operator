@@ -29,6 +29,11 @@ type pathAccessApp struct {
 	id, audience string
 }
 
+type pathAccessAppExpectation struct {
+	policies         []string
+	audienceOptional bool
+}
+
 type pathChallenge struct {
 	path, appPrefix string
 }
@@ -36,7 +41,7 @@ type pathChallenge struct {
 func verifyProtectedPaths(h *smokeHarness, reader *zero_trust.TunnelCloudflaredConfigurationService,
 	tunnelID string, version int64, name, hostname, defaultPolicyID string, test, poop cfztv1alpha1.ExposureRoute,
 	plainIngress, tlsIngress pathIngressRule, wantIngress map[string][]pathIngressRule,
-) {
+) int64 {
 	h.t.Helper()
 	testPolicyID := createPathAllowPolicy(h, name+"-test")
 	poopPolicyID := createPathAllowPolicy(h, name+"-poop")
@@ -93,10 +98,13 @@ func verifyProtectedPaths(h *smokeHarness, reader *zero_trust.TunnelCloudflaredC
 		}
 		assertEqual(h.t, "active CNAME ID across protected path changes", dnsID, record.ID)
 
-		policies := map[string]string{"": defaultPolicyID, poopPrefix: poopPolicyID}
+		policies := map[string]pathAccessAppExpectation{
+			"":         {policies: []string{defaultPolicyID}},
+			poopPrefix: {policies: []string{poopPolicyID}},
+		}
 		challenges := []pathChallenge{{"/", ""}, {poopPrefix, poopPrefix}, {poopPrefix + "/child", poopPrefix}}
 		if phase.testPath != "" {
-			policies[phase.testPath] = testPolicyID
+			policies[phase.testPath] = pathAccessAppExpectation{policies: []string{testPolicyID}}
 			challenges = append(challenges, pathChallenge{phase.testPath, phase.testPath},
 				pathChallenge{phase.testPath + "/child", phase.testPath},
 				pathChallenge{phase.testPath + protectedReport, phase.testPath})
@@ -114,6 +122,7 @@ func verifyProtectedPaths(h *smokeHarness, reader *zero_trust.TunnelCloudflaredC
 		wantIngress[hostname] = protectedPathIngress(phase.testPath, team, apps, plainIngress, tlsIngress)
 		version = waitPathIngress(h, reader, tunnelID, version, wantIngress)
 	}
+	return version
 }
 
 func protectedPathIngress(testPath, team string, apps map[string]pathAccessApp,
@@ -144,48 +153,53 @@ func pathPolicyBinding(id string) []cfztv1alpha1.AccessApplicationPolicyBinding 
 
 func createPathAllowPolicy(h *smokeHarness, name string) string {
 	h.t.Helper()
-	policy, err := h.cf.AccessPolicies().Create(h.ctx, cloudflare.AccessPolicyInput{
+	return createPathPolicy(h, cloudflare.AccessPolicyInput{
 		Name: name, Decision: "allow", SessionDuration: "24h",
 		Include: []cloudflare.AccessRule{{Email: name + "@" + h.cfg.testZone}},
 	})
-	must(h.t, err, "create reusable path Allow policy")
+}
+
+func createPathPolicy(h *smokeHarness, input cloudflare.AccessPolicyInput) string {
+	h.t.Helper()
+	policy, err := h.cf.AccessPolicies().Create(h.ctx, input)
+	must(h.t, err, "create reusable path policy "+input.Name)
 	if policy == nil || policy.ID == "" {
-		h.t.Fatal("Cloudflare did not return the path Allow policy ID")
+		h.t.Fatalf("Cloudflare did not return the path policy ID for %s", input.Name)
 	}
 	h.t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), cleanupWaitTimeout)
 		defer cancel()
 		if err := h.cf.AccessPolicies().Delete(ctx, policy.ID); err != nil && !errors.Is(err, cloudflare.ErrNotFound) {
-			h.t.Errorf("delete reusable path Allow policy %s: %v", name, err)
+			h.t.Errorf("delete reusable path policy %s: %v", input.Name, err)
 		}
 	})
 	return policy.ID
 }
 
 func readPathAccessApps(h *smokeHarness, reader *zero_trust.AccessApplicationService,
-	hostname string, policyByPrefix map[string]string, statuses []cfztv1alpha1.ExposureAccessApplicationStatus,
+	hostname string, expected map[string]pathAccessAppExpectation, statuses []cfztv1alpha1.ExposureAccessApplicationStatus,
 ) map[string]pathAccessApp {
 	h.t.Helper()
 	tracked := make(map[string]bool, len(statuses))
 	for _, status := range statuses {
 		tracked[status.AppID] = status.PolicyHash != "" && status.CanonicalDomainHash != ""
 	}
-	if len(tracked) != len(policyByPrefix) {
-		h.t.Fatalf("expected %d tracked path Access applications, got %+v", len(policyByPrefix), statuses)
+	if len(tracked) != len(expected) {
+		h.t.Fatalf("expected %d tracked path Access applications, got %+v", len(expected), statuses)
 	}
 	var observed []cloudflare.AccessApplication
 	h.waitFor("Access app domains and policy bindings for "+hostname, resourceReadyTimeout, func() (bool, error) {
 		var err error
 		observed, err = h.cf.AccessApplications().List(h.ctx, hostname)
-		if err != nil || len(observed) != len(policyByPrefix) {
+		if err != nil || len(observed) != len(expected) {
 			return false, err
 		}
 		seen := make(map[string]bool, len(observed))
 		for _, app := range observed {
 			prefix, ok := strings.CutPrefix(app.Domain, hostname)
-			policyID := policyByPrefix[prefix]
-			if !ok || policyID == "" || seen[prefix] || !tracked[app.ID] ||
-				!slices.Equal(app.Domains, []string{app.Domain}) || !slices.Equal(app.PolicyUUIDs, []string{policyID}) {
+			want, exists := expected[prefix]
+			if !ok || !exists || seen[prefix] || !tracked[app.ID] ||
+				!slices.Equal(app.Domains, []string{app.Domain}) || !slices.Equal(app.PolicyUUIDs, want.policies) {
 				return false, nil
 			}
 			seen[prefix] = true
@@ -200,11 +214,13 @@ func readPathAccessApps(h *smokeHarness, reader *zero_trust.AccessApplicationSer
 		if err != nil {
 			h.t.Fatalf("independent Cloudflare Access read failed for %s", app.Domain)
 		}
-		if actual.ID != app.ID || len(actual.AUD) != 64 || audiences[actual.AUD] {
+		prefix := strings.TrimPrefix(app.Domain, hostname)
+		optionalAudience := expected[prefix].audienceOptional && actual.AUD == ""
+		if actual.ID != app.ID || (!optionalAudience && (len(actual.AUD) != 64 || audiences[actual.AUD])) {
 			h.t.Fatalf("expected a unique Access audience for %s", app.Domain)
 		}
 		audiences[actual.AUD] = true
-		apps[strings.TrimPrefix(app.Domain, hostname)] = pathAccessApp{id: app.ID, audience: actual.AUD}
+		apps[prefix] = pathAccessApp{id: app.ID, audience: actual.AUD}
 	}
 	return apps
 }

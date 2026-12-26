@@ -25,7 +25,7 @@ jobs:
        github.event.pull_request.user.login != 'dependabot[bot]' &&
        github.actor != 'dependabot[bot]')
     runs-on: ubuntu-latest
-    timeout-minutes: 85
+    timeout-minutes: 145
     concurrency:
       group: live-cloudflare-smoke
       cancel-in-progress: false
@@ -95,7 +95,8 @@ jobs:
         run: bash hack/live-ci-worker.sh setup
 
       - name: live smoke against Cloudflare
-        timeout-minutes: 60
+        # The seven serial Go test timeouts add up to 115 minutes.
+        timeout-minutes: 120
         shell: bash
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -131,7 +132,7 @@ jobs:
           }
 
           run_test TestCloudflarePreflight 5m
-          run_test TestCloudflareLifecycle 30m
+          run_test TestCloudflareLifecycle 40m
           run_test TestFailoverLifecycle 20m
           run_test TestCloudflareHTTPSOriginConfiguration 5m
           CF_EVIDENCE_GROUP="$CF_CI_EVIDENCE_GROUP" \

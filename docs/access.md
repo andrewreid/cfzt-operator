@@ -2,7 +2,7 @@
 
 For one origin, set `spec.access.enabled: true`, set `spec.hostname` explicitly, and declare the applications and policy bindings in `spec.access.applications`. The [first publication example](publish.md) uses one application to cover the whole hostname.
 
-For [multiple origins on one hostname](path-routing.md), use `spec.access.policies` and overrides on route prefixes. The operator derives the Access applications from your routes.
+For multiple origins on one hostname, use `spec.access.policies` and `spec.routes[].access.policies` for prefix overrides. The operator derives the Access applications from your routes. Conditional Bypass uses an explicit `bypass: true` binding on a routed application. [Path routing](path-routing.md#control-access) · [Conditional Bypass example](path-routing.md#allow-anonymous-access-from-australia)
 
 ## Protect individual paths
 

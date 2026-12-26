@@ -38,12 +38,29 @@ func TestRoutedConfigurationValidation(t *testing.T) {
 	regex.Path = `^/.*$`
 	wildcard := parent
 	wildcard.Hostname = "*.example.com"
+	bypassPath := nested
+	bypassPath.AccessBypass = true
+	bypassFallback := IngressRule{Hostname: testFailoverHostname, Service: "http://other:8080", AccessAppID: testWireAppID, AccessBypass: true}
+	bypassWithoutApp := bypassPath
+	bypassWithoutApp.AccessAppID = ""
+	bypassUnavailable := bypassPath
+	bypassUnavailable.Service = UnavailableService
+	bypassNotFound := bypassFallback
+	bypassNotFound.Service = catchAllService
+	bypassGlobal := global
+	bypassGlobal.AccessBypass = true
 	for _, tc := range []struct {
 		name  string
 		rules []IngressRule
 		valid bool
 	}{
 		{"valid", []IngressRule{other, nested, parent, fallback, global}, true},
+		{"valid Bypass", []IngressRule{other, bypassPath, parent, bypassFallback, global}, true},
+		{"Bypass without application", []IngressRule{bypassWithoutApp, fallback, global}, false},
+		{"Bypass on 503", []IngressRule{bypassUnavailable, fallback, global}, false},
+		{"Bypass on hostname 404", []IngressRule{nested, bypassNotFound, global}, false},
+		{"Bypass on catch-all 404", []IngressRule{nested, fallback, bypassGlobal}, false},
+		{"Bypass in single origin mode", []IngressRule{bypassFallback, global}, false},
 		{"missing fallback", []IngressRule{parent, global}, false},
 		{"extra fallback", []IngressRule{parent, fallback, fallback, global}, false},
 		{"legacy host status 404", []IngressRule{fallback, global}, false},

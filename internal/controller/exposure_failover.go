@@ -188,6 +188,11 @@ func (r *CloudflareExposureReconciler) waitForIngress(ctx context.Context, expos
 	if exposure.Spec.Failover == nil {
 		return r.setExposureStatusAndRequeue(ctx, exposure, exposure.Status.Cloudflare, ReasonTunnelNotReady, message)
 	}
+	if err := r.verifyPendingPathBypassLease(ctx, exposure, tunnel, cfClient); errors.Is(err, errPromotionInputsChanged) {
+		return r.blockRoutedAccess(ctx, exposure, exposure.Status.Cloudflare, "The lease no longer authorizes conditional Bypass. Waiting for blocked ingress before verifying Access again")
+	} else if err != nil {
+		return ctrl.Result{}, fmt.Errorf("inspect conditional Bypass lease while waiting for ingress: %w", err)
+	}
 	promotion := r.evaluatePromotion(ctx, exposure, tunnel, false)
 	if profiledExposure(exposure) {
 		status := r.failoverStatus(exposure, roleUnknown, nil)
@@ -242,6 +247,13 @@ func (r *CloudflareExposureReconciler) waitForIngress(ctx context.Context, expos
 		r.recordStandbyTransition(exposure)
 	}
 	return requeue, r.setFailoverStatusAndReady(ctx, exposure, r.failoverStatus(exposure, role, state), false, ReasonTunnelNotReady, message, &promotion)
+}
+
+func (r *CloudflareExposureReconciler) verifyPendingPathBypassLease(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client) error {
+	if r.SiteID == "" || !exposure.Status.Cloudflare.RoutesAccessReady || len(pathOriginAccessBypass(exposure)) == 0 {
+		return nil
+	}
+	return inspectBypassLease(ctx, cfClient, tunnel, exposure, r.SiteID)
 }
 
 func failoverStateError(state *cloudflare.FailoverState, err error) error {

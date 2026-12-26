@@ -155,9 +155,14 @@ type RouteStatus struct {
 	// +optional
 	RoutesAccessHash string `json:"routesAccessHash,omitempty"`
 
-	// AccessAppID identifies the application whose token the fallback rule verifies.
+	// AccessAppID identifies the verified application for the fallback rule.
 	// +optional
 	AccessAppID string `json:"accessAppId,omitempty"`
+
+	// AccessBypass indicates that the verified application has an explicit
+	// Bypass binding and cloudflared omits JWT validation for the fallback.
+	// +optional
+	AccessBypass bool `json:"accessBypass,omitempty"`
 }
 
 // PathOriginStatus records the last accepted native route.
@@ -177,9 +182,14 @@ type PathOriginStatus struct {
 	// +optional
 	CAHash string `json:"caHash,omitempty"`
 
-	// AccessAppID identifies the application whose token this path rule verifies.
+	// AccessAppID identifies the verified application for this path rule.
 	// +optional
 	AccessAppID string `json:"accessAppId,omitempty"`
+
+	// AccessBypass indicates that the verified application has an explicit
+	// Bypass binding and cloudflared omits JWT validation for this path.
+	// +optional
+	AccessBypass bool `json:"accessBypass,omitempty"`
 
 	// LastAppliedOrigin is the origin resolved at the last successful ingress write.
 	// +optional

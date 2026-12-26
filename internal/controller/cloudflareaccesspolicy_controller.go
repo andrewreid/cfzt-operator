@@ -20,11 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -43,9 +45,11 @@ import (
 // CloudflareAccessPolicyReconciler reconciles a CloudflareAccessPolicy object.
 type CloudflareAccessPolicyReconciler struct {
 	Base
+	APIReader client.Reader
 }
 
 const reasonPolicyCleanupPending = "PolicyCleanupPending"
+const reasonConditionalBypassReference = "ConditionalBypassReference"
 
 // +kubebuilder:rbac:groups=cfzt.reid.ee,resources=cloudflareaccesspolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cfzt.reid.ee,resources=cloudflareaccesspolicies/status,verbs=get;update;patch
@@ -121,7 +125,18 @@ func (r *CloudflareAccessPolicyReconciler) Reconcile(ctx context.Context, req ct
 	}
 
 	if policy.Status.ObservedRulesHash != desiredHash || !accessPolicyMatches(cfPolicy, &policy, policyName) {
+		message, err := r.unsafeManagedBypassUpdate(ctx, &policy, cfPolicy.Decision)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if message != "" {
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, reasonConditionalBypassReference, message)
+		}
 		updated, err := cfClient.AccessPolicies().Update(ctx, policy.Status.PolicyId, buildAccessPolicyInput(&policy, policyName))
+		if errors.Is(err, cloudflare.ErrAccessPending) {
+			message := "Waiting for the policy to be detached from shared conditional Bypass applications. Remove or replace the binding across sites and wait for the primary to detach the policy"
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, reasonConditionalBypassReference, message)
+		}
 		if errors.Is(err, cloudflare.ErrConflict) {
 			return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonForeignPolicy, err.Error())
 		}
@@ -135,6 +150,181 @@ func (r *CloudflareAccessPolicyReconciler) Reconcile(ctx context.Context, req ct
 
 	log.V(1).Info("CloudflareAccessPolicy reconciled", "policyID", policy.Status.PolicyId)
 	return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, desiredHash, references, true, ReasonReconciled, "Cloudflare Access policy reconciled")
+}
+
+func (r *CloudflareAccessPolicyReconciler) unsafeManagedBypassUpdate(ctx context.Context, policy *cfztv1alpha1.CloudflareAccessPolicy, liveDecision string) (string, error) {
+	if policy.Spec.Decision != cloudflare.AccessDecisionBypass {
+		return "", nil
+	}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	var exposures cfztv1alpha1.CloudflareExposureList
+	if err := reader.List(ctx, &exposures); err != nil {
+		return "", err
+	}
+	conditional := conditionalManagedBypass(policy)
+	for i := range exposures.Items {
+		exposure := &exposures.Items[i]
+		if !protectedPathExposure(exposure) || !incompatibleBypassReference(exposure, policy, conditional) {
+			continue
+		}
+		key := client.ObjectKeyFromObject(exposure)
+		if conditional {
+			if exposure.Spec.Failover != nil {
+				return fmt.Sprintf("CloudflareExposure %s uses this policy in an unmarked binding on a shared conditional Bypass application. Remove or replace the binding across sites and wait for the primary to detach the policy before changing the decision to Bypass", key), nil
+			}
+			return fmt.Sprintf("CloudflareExposure %s uses this policy in an unmarked binding on an application with conditional Bypass. Mark the binding with bypass: true or remove the reference before changing the decision to Bypass", key), nil
+		}
+		return fmt.Sprintf("CloudflareExposure %s uses this policy in an application with conditional Bypass. The policy must be conditional Bypass to keep it attached with this decision", key), nil
+	}
+	return r.checkServingBypassReferences(ctx, reader, exposures.Items, policy, conditional, liveDecision)
+}
+
+func incompatibleBypassReference(exposure *cfztv1alpha1.CloudflareExposure, policy *cfztv1alpha1.CloudflareAccessPolicy, conditional bool) bool {
+	for _, app := range effectiveAccessTargets(exposure) {
+		if hasAccessBypass(app.Policies) && slices.ContainsFunc(app.Policies, func(binding cfztv1alpha1.AccessApplicationPolicyBinding) bool {
+			return (!conditional || !binding.Bypass) && bindingReferencesPolicy(binding, policy)
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
+func bindingReferencesPolicy(binding cfztv1alpha1.AccessApplicationPolicyBinding, policy *cfztv1alpha1.CloudflareAccessPolicy) bool {
+	return binding.PolicyRef.Name == policy.Name || binding.PolicyRef.UUID == policy.Status.PolicyId
+}
+
+// Check the applied ingress as well as current bindings. A spec edit can
+// remove a policy before cloudflared has confirmed a blocked replacement.
+func (r *CloudflareAccessPolicyReconciler) checkServingBypassReferences(ctx context.Context, reader client.Reader, exposures []cfztv1alpha1.CloudflareExposure, policy *cfztv1alpha1.CloudflareAccessPolicy, conditional bool, liveDecision string) (string, error) {
+	tunnels := make(map[string]*cfztv1alpha1.CloudflareTunnel)
+	retainsConditional := conditional && liveDecision == cloudflare.AccessDecisionBypass
+	for i := range exposures {
+		exposure := &exposures[i]
+		if !protectedPathExposure(exposure) {
+			continue
+		}
+		name := exposure.Spec.TunnelRef.Name
+		tunnel, found := tunnels[name]
+		if !found {
+			tunnel = new(cfztv1alpha1.CloudflareTunnel)
+			if err := reader.Get(ctx, client.ObjectKey{Name: name}, tunnel); err != nil && !apierrors.IsNotFound(err) {
+				return "", err
+			}
+			tunnels[name] = tunnel
+		}
+		// Confirmed 503 on this tunnel leaves the shared application and the
+		// peer tunnel unaffected. An unrestricted Bypass edit needs the policy
+		// detached from shared applications even when this site is standby.
+		shared := exposure.Spec.Failover != nil && !conditional && tunnel.Name != ""
+		var ids map[string]bool
+		if !shared {
+			ids = possiblyServingBypassApps(ctx, reader, exposure, tunnel)
+			if len(ids) == 0 {
+				continue
+			}
+		}
+		pending, err := r.liveBypassReference(ctx, reader, tunnel, exposure, ids, policy, shared, retainsConditional)
+		if err != nil {
+			return "", err
+		}
+		if pending {
+			if shared {
+				return fmt.Sprintf("Waiting for the policy to be detached from the shared Access applications for CloudflareExposure %s before updating it to unrestricted Bypass", client.ObjectKeyFromObject(exposure)), nil
+			}
+			return fmt.Sprintf("Waiting for CloudflareExposure %s to confirm the ingress and Access application changes before updating the Bypass policy", client.ObjectKeyFromObject(exposure)), nil
+		}
+	}
+	return "", nil
+}
+
+func possiblyServingBypassApps(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel) map[string]bool {
+	if tunnel.Status.TunnelId == "" {
+		return nil
+	}
+	status := exposure.Status.Cloudflare
+	route := tunnelRouteForExposure(tunnel, exposure)
+	ids := make(map[string]bool)
+	if route != nil && !route.AccessBlocked {
+		if route.AccessBypass && route.AccessAppID != "" {
+			ids[route.AccessAppID] = true
+		}
+		for _, path := range route.PathOrigins {
+			if path.AccessBypass && path.AccessAppID != "" {
+				ids[path.AccessAppID] = true
+			}
+		}
+	}
+	if tunnel.Status.PendingIngressDocHash != "" {
+		// A pending write may already have opened an application even when the
+		// accepted tunnel status still reports blocked ingress.
+		for _, app := range status.AccessApplications {
+			if app.AppID != "" {
+				ids[app.AppID] = true
+			}
+		}
+	}
+	if len(ids) != 0 && route != nil && route.RoutesAccessHash != "" && status.RoutesAccessReady &&
+		status.RoutesAccessTunnelID == tunnel.Status.TunnelId && status.RoutesAccessHash == route.RoutesAccessHash {
+		if hash, err := routedAccessHash(ctx, reader, exposure); err == nil && hash == route.RoutesAccessHash {
+			// Stable applications are covered by the current binding check.
+			return nil
+		}
+	}
+	return ids
+}
+
+func (r *CloudflareAccessPolicyReconciler) liveBypassReference(ctx context.Context, reader client.Reader, tunnel *cfztv1alpha1.CloudflareTunnel, exposure *cfztv1alpha1.CloudflareExposure, ids map[string]bool, policy *cfztv1alpha1.CloudflareAccessPolicy, shared, retainsConditional bool) (bool, error) {
+	ref := credentialsRefFromTunnel(tunnel)
+	if policyRef := credentialsRefFromAccessPolicy(policy); ref != policyRef {
+		policyAccount, _, err := cloudflare.Load(ctx, reader, policyRef)
+		if err != nil {
+			return false, err
+		}
+		tunnelAccount, _, err := cloudflare.Load(ctx, reader, ref)
+		if err != nil || tunnelAccount != policyAccount {
+			return false, err
+		}
+	}
+	ctx = cloudflare.WithScope(ctx, exposureScope(exposure, tunnel.Status.TunnelId))
+	cfClient, err := r.CloudflareClient(ctx, ref)
+	if err != nil {
+		return false, err
+	}
+	apps, err := cfClient.AccessApplications().List(ctx, exposure.Spec.Hostname)
+	if err != nil {
+		return false, err
+	}
+	owner := exposureOwner(exposure)
+	for _, app := range apps {
+		if !shared && !ids[app.ID] {
+			continue
+		}
+		if !owner.MatchesTags(app.Tags) || len(app.PolicyUUIDs) == 0 {
+			// The coordinator omits live policy details when ownership cannot be confirmed.
+			return true, nil
+		}
+		if slices.Contains(app.PolicyUUIDs, policy.Status.PolicyId) &&
+			(!retainsConditional || !currentBypassBinding(exposure, app, policy)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func currentBypassBinding(exposure *cfztv1alpha1.CloudflareExposure, app cloudflare.AccessApplication, policy *cfztv1alpha1.CloudflareAccessPolicy) bool {
+	for _, target := range effectiveAccessTargets(exposure) {
+		if len(target.Domains) == 1 && len(app.Domains) == 1 && string(target.Domains[0]) == app.Domains[0] &&
+			slices.ContainsFunc(target.Policies, func(binding cfztv1alpha1.AccessApplicationPolicyBinding) bool {
+				return binding.Bypass && bindingReferencesPolicy(binding, policy)
+			}) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *CloudflareAccessPolicyReconciler) reconcileUntrackedPolicy(ctx context.Context, policy *cfztv1alpha1.CloudflareAccessPolicy, policies cloudflare.AccessPolicies, name, desiredHash string, references []cfztv1alpha1.ReferencedExposure) error {

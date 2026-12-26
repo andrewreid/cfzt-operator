@@ -36,6 +36,7 @@ type IngressRule struct {
 	Path          string `json:",omitempty"`
 	Service       string
 	AccessAppID   string         `json:",omitempty"`
+	AccessBypass  bool           `json:",omitempty"`
 	OriginRequest *OriginRequest `json:"OriginRequest,omitempty"`
 }
 
@@ -65,7 +66,7 @@ func (c TunnelConfiguration) validate() error {
 	last := len(c.Ingress) - 1
 	catchAll := c.Ingress[last]
 	if catchAll.Hostname != "" || catchAll.Path != "" || catchAll.Service != catchAllService ||
-		catchAll.OriginRequest != nil || catchAll.AccessAppID != "" {
+		catchAll.OriginRequest != nil || catchAll.AccessAppID != "" || catchAll.AccessBypass {
 		return fmt.Errorf("ingress catch-all must be http_status:404 without origin options: %w", ErrInvalid)
 	}
 	return validateIngressHostRules(c.Ingress[:last])
@@ -129,8 +130,11 @@ func (group *ingressPathGroup) addPath(hostname, path string) bool {
 }
 
 func (rule IngressRule) validAccessApplication(routed bool) bool {
-	return rule.AccessAppID == "" || (routed && coordinatorIdentifier.MatchString(rule.AccessAppID) &&
-		rule.Service != catchAllService && rule.Service != UnavailableService)
+	if rule.AccessAppID == "" {
+		return !rule.AccessBypass
+	}
+	return routed && coordinatorIdentifier.MatchString(rule.AccessAppID) &&
+		rule.Service != catchAllService && rule.Service != UnavailableService
 }
 
 // IngressPath builds the canonical cloudflared match for a literal HTTP path.

@@ -51,6 +51,44 @@ const (
 	testWireDNSComment  = "owner"
 )
 
+func TestCoordinatorRoutedAccessVerificationWire(t *testing.T) {
+	const appID = "path-app"
+	const expectedBase = `{"Applications":[{"ID":"path-app","Domains":["path.example.com/api"],"PolicyUUIDs":["allow-id","bypass-id"]}]}`
+	const expectedRecheck = `{"Applications":[{"ID":"path-app","Domains":["path.example.com/api"],"PolicyUUIDs":["allow-id","bypass-id"],"BypassPolicyUUIDs":["bypass-id"]}],"RecheckBypass":true}`
+	requests := make(chan json.RawMessage, 2)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Op    string
+			Input json.RawMessage
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Op != "AccessApplications.Verify" {
+			t.Errorf("verification request = %#v, %v", request, err)
+		}
+		requests <- request.Input
+		_, _ = io.WriteString(w, `{"Result":null}`)
+	}))
+	t.Cleanup(server.Close)
+	client := coordinatorForTest(t, server, "account", testSiteHome, wireTestCredential)
+	ctx := WithScope(t.Context(), Scope{Kind: scopeKindExposure, UID: testHomeExposureUID, Hostname: "path.example.com", TunnelID: testWireTunnelID})
+	request := AccessApplicationVerification{Applications: []AccessApplicationExpectation{{
+		ID: appID, Domains: []string{"path.example.com/api"}, PolicyUUIDs: []string{"allow-id", "bypass-id"},
+	}}}
+	if err := client.AccessApplications().Verify(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	if wire := string(<-requests); wire != expectedBase {
+		t.Fatalf("unmarked verification = %s, want %s", wire, expectedBase)
+	}
+	request.Applications[0].BypassPolicyUUIDs = []string{"bypass-id"}
+	request.RecheckBypass = true
+	if err := client.AccessApplications().Verify(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	if wire := string(<-requests); wire != expectedRecheck {
+		t.Fatalf("conditional recheck = %s, want %s", wire, expectedRecheck)
+	}
+}
+
 func TestCoordinatorOriginRequestRequiresVersionedOperation(t *testing.T) {
 	var calls atomic.Int64
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -87,6 +125,39 @@ func TestCoordinatorOriginRequestRequiresVersionedOperation(t *testing.T) {
 	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("requests = %d, want 1 versioned request", got)
+	}
+}
+
+func TestCoordinatorAccessBypassUsesRoutedOperation(t *testing.T) {
+	var calls atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var request struct {
+			Op    string
+			Input TunnelConfiguration
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		} else if request.Op != updateConfigurationV3Op || len(request.Input.Ingress) != 3 ||
+			!request.Input.Ingress[0].AccessBypass || request.Input.Ingress[0].AccessAppID != testWireAppID {
+			t.Errorf("request lost verified Bypass application: %#v", request)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"Result":null}`)
+	}))
+	t.Cleanup(server.Close)
+	client := coordinatorForTest(t, server, "account", testSiteHome, wireTestCredential)
+	ctx := WithScope(t.Context(), Scope{Kind: scopeKindTunnel, UID: testTunnelUID})
+	config := TunnelConfiguration{Ingress: []IngressRule{
+		{Hostname: testFailoverHostname, Path: IngressPath("/api", false), Service: "http://origin:80", AccessAppID: testWireAppID, AccessBypass: true},
+		{Hostname: testFailoverHostname, Service: catchAllService},
+		{Service: catchAllService},
+	}}
+	if err := client.Configurations().Update(ctx, testWireTunnelID, config); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("requests = %d, want 1 routed request", got)
 	}
 }
 

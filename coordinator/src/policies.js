@@ -1,4 +1,5 @@
 import { api, list } from "./api.js";
+import { conditionalBypassRules, sharedBypassPolicyPrefix } from "./bypass-policy.js";
 import { Fault } from "./fault.js";
 import { isID, isObject } from "./validation.js";
 
@@ -123,7 +124,7 @@ async function ownedPolicy(storage, env, path, id, site, uid) {
   const saved = await storage.get(policyKey(id));
   const binding = saved ?? configuredImport(env, id);
   if (!sameOwner(binding, site, uid)) throw new Fault("Conflict");
-  const policy = await policyOrMissing(env, `${path}/${id}`);
+  const policy = await readOrMissing(env, `${path}/${id}`);
   if (!policy) {
     if (saved) await forgetOwner(storage, site, uid, saved.name, id);
     throw new Fault("NotFound");
@@ -209,14 +210,35 @@ async function createPolicy(storage, env, path, body, site, uid) {
   return policyResult(result);
 }
 
-async function policyOrMissing(env, path) {
+async function readOrMissing(env, path) {
   try {
-    const policy = await api(env, path);
-    if (!isObject(policy)) throw new Fault("Unavailable");
-    return policy;
+    const result = await api(env, path);
+    if (!isObject(result)) throw new Fault("Unavailable");
+    return result;
   } catch (err) {
     if (err instanceof Fault && err.code === "NotFound") return null;
     throw err;
+  }
+}
+
+async function guardSharedBypassUpdate(storage, env, current, body) {
+  if (body.decision !== "bypass") return;
+  const conditional = conditionalBypassRules(body);
+  const prefix = sharedBypassPolicyPrefix(current.id);
+  for (const [key, decision] of await storage.list({prefix})) {
+    if (conditional && decision === "bypass") continue;
+    const appID = key.slice(prefix.length);
+    if (!isID(appID) || !decisions.has(decision)) throw new Fault("Unavailable");
+    // A peer may still be serving this Access application. Keep the dependency
+    // even when an app mutation revokes its approval before the result is known.
+    const app = await readOrMissing(env, `/accounts/${env.ACCOUNT_ID}/access/apps/${appID}`);
+    if (app) {
+      if (app.id !== appID || !Array.isArray(app.policies) || app.policies.some((policy) => !isID(policy?.id))) {
+        throw new Fault("Unavailable");
+      }
+      if (app.policies.some((policy) => policy.id === current.id)) throw new Fault("AccessPending");
+    }
+    await storage.delete(key);
   }
 }
 
@@ -264,7 +286,7 @@ async function cleanupPending(storage, env, path, site, uid) {
     const binding = await storage.get(policyKey(id));
     if (!sameOwner(binding, site, uid) || binding.name !== pointer.name) throw new Fault("Conflict");
     const url = `${path}/${id}`;
-    const live = await policyOrMissing(env, url);
+    const live = await readOrMissing(env, url);
     if (live) {
       const name = pending?.id === id && live.name === pending.temporary ? pending.temporary : pointer.name;
       verifyLive(live, id, name);
@@ -297,6 +319,7 @@ export async function policies(storage, env, req, site) {
       const body = policyBody(req.Input);
       if (body.name !== current.name) throw new Fault("Conflict");
       policyResult(current);
+      await guardSharedBypassUpdate(storage, env, current, body);
       const result = await api(env, url, "PUT", body);
       verifyLive(result, req.ID, body.name);
       return policyResult(result);

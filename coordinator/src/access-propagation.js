@@ -6,6 +6,8 @@ const accessIssuer = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cloudflareaccess\.c
 const probeBudgetMs = 6000;
 const probeConcurrency = 3;
 
+export const validAccessDecision = (decision) => policyDecisions.has(decision);
+
 async function policyDecision(env, reads, policy) {
   if (!isID(policy?.id)) return undefined;
   if (Object.hasOwn(policy, "decision")) return policy.decision;
@@ -59,10 +61,10 @@ export async function accessChallengesReady(env, hostname, apps, authorizeProbes
       const decisions = new Set();
       for (const policy of app.policies) {
         const decision = await policyDecision(policyEnv, reads, policy);
-        if (!policyDecisions.has(decision)) return false;
+        if (!validAccessDecision(decision)) return false;
         decisions.add(decision);
       }
-      if (rejectUnmanagedBypass && decisions.has("bypass") && !app.public) return false;
+      if (rejectUnmanagedBypass && decisions.has("bypass") && !app.public && !app.verifiedBypass) return false;
       // Bypass and Service Auth precede Allow. This anonymous request can match
       // those policies, and a deny-only app has no browser login to prove.
       const needsLogin = decisions.has("allow") && !decisions.has("bypass") && !decisions.has("non_identity");

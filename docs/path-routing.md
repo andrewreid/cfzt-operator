@@ -54,7 +54,7 @@ spec:
 | `/poop`, `/poop/logs` | Administrators | `another-backend-service:4040` |
 | `/`, `/testing`, any other path | Deny everyone | No origin. The tunnel fallback returns 404 if reached. |
 
-The original path goes to the backend. Configure each application to serve its prefix, including redirects and asset links. For rewrites, filters or weighted backends, use a [Gateway listener](gateway-api.md) instead.
+The original path goes to the backend. Configure each application to serve its prefix, including redirects and asset links. A Gateway listener can [strip a prefix](gateway-api.md#strip-a-path-prefix) before forwarding to the backend.
 
 ## Choose matches and defaults
 
@@ -66,13 +66,64 @@ The original path goes to the backend. Configure each application to serve its p
 
 ## Control access
 
-Set `spec.access.enabled: true` and use `spec.access.policies` for hostname defaults. A prefix with its own policy list replaces the inherited bindings. A route without an override inherits the closest enclosing prefix's policy, then the hostname default. Each list takes one to three named policies or UUIDs. The operator derives the application domains from the matches. Keep `access.applications` for single-origin Exposures.
+Set `spec.access.enabled: true` and use `spec.access.policies` for hostname defaults. A prefix override in `spec.routes[].access.policies` replaces the inherited list. A route without an override inherits the closest enclosing prefix's Access settings or the hostname defaults if none apply. Each application accepts one to three distinct reusable policies in list order. The operator derives the application domains from the matches. Use `spec.access.applications` for single-origin Exposures.
 
 Cloudflare Access applies a [path policy](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/app-paths/) to descendants too. An exact route therefore always inherits. For example, an exact route for `/test/report` can select a different backend while remaining under the family policy.
 
-To intentionally expose a prefix anonymously, use `access: {public: true}` on that route in place of its policy list. The Worker requires an explicitly configured `PUBLIC_BYPASS_POLICY_ID` and checks that the policy is Bypass with Everyone as its sole Include rule, no Exclude or Require rules and no approval requirement. Bypass in ordinary policy bindings blocks verification. A [profile](exposure-profiles.md#set-defaults-and-requirements) with `spec.requireAccess: true` rejects `public: true`. [Worker settings](../coordinator/README.md#configure-access-for-path-routing)
+For unrestricted anonymous access to a prefix, set only `access: {public: true}` on that route. This uses the Worker's `PUBLIC_BYPASS_POLICY_ID`, a reusable policy the Worker verifies has the Bypass decision, Everyone as its sole Include selector, empty Exclude and Require groups, and approval disabled. [Worker settings](../coordinator/README.md#configure-access-for-path-routing)
 
-Protected routes require `spec.dns.manage: true` on the tunnel. New DNS starts on the disconnected CNAME target. The operator installs a hostname-wide HTTP 503 ingress rule before publishing new or changed Access bindings. It restores the path rules after the Worker verifies the owned applications, policy bindings and managed CNAME. For browser login applications, the Worker also checks the Access challenge for each prefix and a descendant. The connector validates the Access JWT for the effective application before forwarding a protected request. If deny-only or Service Auth applications provide no login redirect from which to learn the team name, configure `ACCESS_TEAM_NAME` on the Worker. [Publication checks](coordinator.md#protected-path-publication)
+Protected routes require `spec.dns.manage: true` on the tunnel. New DNS starts on the disconnected CNAME target. The operator installs a hostname-wide HTTP 503 ingress rule before publishing new or changed Access bindings. It restores the path rules after the Worker verifies the owned applications, policy bindings and managed CNAME. For browser login applications, the Worker also checks the Access challenge for each prefix and a descendant. The connector validates the Access JWT for applications with neither public access nor conditional Bypass. If deny-only or Service Auth applications provide no login redirect from which to learn the team name, configure `ACCESS_TEAM_NAME` on the Worker. [Publication checks](coordinator.md#protected-path-publication)
+
+### Allow anonymous access from Australia
+
+Conditional Bypass is planned for v0.6.1, which has yet to be published. Before using `bypass: true`, deploy the matching Worker first, apply both the `CloudflareExposure` and `CloudflareTunnel` CRDs, then upgrade the operator. Conditional Bypass needs no `PUBLIC_BYPASS_POLICY_ID` setting. [Upgrade procedure](install.md#upgrade)
+
+To allow anonymous requests from Australian source IPs on `/test`, create this reusable policy in the tunnel's Cloudflare account. Use the [managed policy credentials and permissions](access.md#bind-a-reusable-policy) and wait for `cfap/australia-anonymous` to be Ready.
+
+```yaml
+apiVersion: cfzt.reid.ee/v1alpha1
+kind: CloudflareAccessPolicy
+metadata:
+  name: australia-anonymous
+spec:
+  credentialsSecretRef:
+    namespace: cfzt-system
+    name: cloudflare-credentials
+  decision: bypass
+  rules:
+    include:
+      - geoCountryCode: AU
+```
+
+Replace only the `/test` route's `access` block in the example above with the following. Requests matching the `/test` prefix reach its origin anonymously when Cloudflare geolocates the source IP to Australia. Access denies requests from other countries by default.
+
+```yaml
+access:
+  policies:
+    - policyRef:
+        name: australia-anonymous
+      bypass: true
+```
+
+To also let family members from other countries sign in, use this list for the same prefix. The second policy must be an Allow policy for the intended identities.
+
+```yaml
+access:
+  policies:
+    - policyRef:
+        name: australia-anonymous
+      bypass: true
+    - policyRef:
+        name: family
+```
+
+The Worker verifies binding order and checks that each `bypass: true` entry points to a reusable policy with a conditional Bypass decision. Cloudflare evaluates Bypass and Service Auth in list order first, then Block and Allow in list order. For a managed Bypass policy use `geoCountryCode`, `ip`, or `everyone: true` in `include`, `exclude` and `require`. `include` must have at least one rule. An Everyone Include needs an Exclude rule or a restrictive Require rule. The Worker also accepts IP list, device posture, common name and certificate selectors on reusable policies referenced by UUID. Identity and service token selectors, approval, purpose justification and isolation are unsupported on the Bypass policy itself. [Cloudflare Access policy order and selectors](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/)
+
+Cloudflare Access enforces all policies for an opted-in application at the edge. Cloudflared skips JWT validation for the whole application, including requests admitted by its Allow policy. This applies to exact routes and descendants that inherit the application. A sibling with its own protected bindings still requires the JWT for its own application. Use an explicit prefix override to limit where Bypass is inherited. A profile with [`requireAccess: true`](exposure-profiles.md#set-defaults-and-requirements) disallows conditional Bypass and `public: true` on routed Exposures.
+
+The operator rechecks active conditional Bypass during reconciliation. Dashboard or API edits can change edge enforcement before reconciliation detects the drift and blocks ingress. Use a dedicated managed policy where possible. For an externally managed policy referenced by UUID, coordinate edits with its owner and take the affected route out of service before broadening or replacing the policy. Verify the expected response from inside and outside Australia with no Access cookies, and verify the protected sibling's sign-in separately. [Publication checks](coordinator.md#protected-path-publication)
+
+For failover, remove or replace the binding across sites before converting an unmarked policy on a shared application to conditional Bypass or changing a conditional policy to unrestricted Bypass. Wait for the primary to detach the policy from the shared Access applications. You can restore a previously verified conditional Bypass decision while its marked binding stays attached. If the `CloudflareAccessPolicy` reports `ConditionalBypassReference`, check the route bindings and the policies still attached to the applications in Cloudflare.
 
 ## Check health and configure failover
 

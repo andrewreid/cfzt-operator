@@ -47,7 +47,9 @@ func (plan ExposurePlan) WithAcceptedCAs(accepted map[string]bool) ExposurePlan 
 		}
 		rule := &plan.Ingress[i]
 		rule.Service, rule.OriginRequest = cloudflare.UnavailableService, nil
+		rule.AccessAppID, rule.AccessBypass = "", false
 		path.CAHash, path.LastAppliedOrigin, path.Reason, path.Hash = "", nil, PathPendingCA, HashRule(*rule)
+		path.AccessAppID, path.AccessBypass = "", false
 		plan.PathOrigins[i] = path
 	}
 	if plan.CAHash != "" && !accepted[plan.CAHash] {
@@ -59,17 +61,19 @@ func (plan ExposurePlan) WithAcceptedCAs(accepted map[string]bool) ExposurePlan 
 	return plan
 }
 
-func (plan ExposurePlan) withAccessApps(applications map[string]string) ExposurePlan {
+func (plan ExposurePlan) withAccessApps(applications map[string]string, bypass map[string]bool) ExposurePlan {
 	plan.Ingress = slices.Clone(plan.Ingress)
 	plan.PathOrigins = slices.Clone(plan.PathOrigins)
 	for i, path := range plan.PathOrigins {
 		if path.LastAppliedOrigin != nil {
-			plan.Ingress[i].AccessAppID = applications[path.Name]
-			plan.PathOrigins[i].AccessAppID = applications[path.Name]
+			id, allowBypass := applications[path.Name], bypass[path.Name]
+			plan.Ingress[i].AccessAppID, plan.Ingress[i].AccessBypass = id, allowBypass
+			plan.PathOrigins[i].AccessAppID, plan.PathOrigins[i].AccessBypass = id, allowBypass
 		}
 	}
 	if plan.LastAppliedOrigin != nil {
-		plan.Ingress[len(plan.Ingress)-1].AccessAppID = applications["default"]
+		fallback := &plan.Ingress[len(plan.Ingress)-1]
+		fallback.AccessAppID, fallback.AccessBypass = applications["default"], bypass["default"]
 	}
 	return plan
 }
@@ -171,9 +175,18 @@ func restorePathPlan(status cfztv1alpha1.RouteStatus) (ExposurePlan, error) {
 		return ExposurePlan{}, fmt.Errorf("cannot reconstruct the accepted path routes for %s/%s at %q", status.Namespace, status.Name, status.Hostname)
 	}
 	appIDs := make(map[string]string, len(status.PathOrigins)+1)
-	appIDs["default"] = status.AccessAppID
-	for _, path := range status.PathOrigins {
-		appIDs[path.Name] = path.AccessAppID
+	appBypass := make(map[string]bool, len(status.PathOrigins)+1)
+	if status.AccessBypass && (status.AccessAppID == "" || status.LastAppliedOrigin == nil) {
+		return ExposurePlan{}, fmt.Errorf("cannot reconstruct the accepted Access Bypass for %s/%s at %q", status.Namespace, status.Name, status.Hostname)
 	}
-	return plan.withAccessApps(appIDs), nil
+	appIDs["default"] = status.AccessAppID
+	appBypass["default"] = status.AccessBypass
+	for _, path := range status.PathOrigins {
+		if path.AccessBypass && (path.AccessAppID == "" || path.LastAppliedOrigin == nil) {
+			return ExposurePlan{}, fmt.Errorf("cannot reconstruct the accepted Access Bypass for %s/%s path %q", status.Namespace, status.Name, path.Name)
+		}
+		appIDs[path.Name] = path.AccessAppID
+		appBypass[path.Name] = path.AccessBypass
+	}
+	return plan.withAccessApps(appIDs, appBypass), nil
 }

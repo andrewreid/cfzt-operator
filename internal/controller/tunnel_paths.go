@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
@@ -43,7 +45,7 @@ func (r *CloudflareTunnelReconciler) verifyTunnelPathRoute(ctx context.Context, 
 		// Exposure still advertises an approval for an expired lease.
 		access = plannedAccess
 	}
-	if !equality.Semantic.DeepEqual(access, plannedAccess) {
+	if !equality.Semantic.DeepEqual(access, plannedAccess) || !pathAccessPlanMatches(route, access) {
 		if access.Blocked {
 			options.PathAccess[route.ExposureUID] = access
 		}
@@ -85,17 +87,87 @@ func (r *CloudflareTunnelReconciler) verifyTunnelPathRoute(ctx context.Context, 
 	return nil
 }
 
+func pathAccessPlanMatches(route tunnelconfig.Route, access tunnelconfig.PathAccess) bool {
+	if route.AccessBlocked != access.Blocked || route.RoutesAccessHash != access.Hash {
+		return false
+	}
+	matches := func(name, id string, bypass, serving bool) bool {
+		if !serving || access.Blocked {
+			return id == "" && !bypass
+		}
+		return id == access.ApplicationIDs[name] && bypass == access.ApplicationBypass[name]
+	}
+	if !matches(fallbackHealthName, route.AccessAppID, route.AccessBypass, route.LastAppliedOrigin != nil) {
+		return false
+	}
+	for _, path := range route.PathOrigins {
+		if !matches(path.Name, path.AccessAppID, path.AccessBypass, path.LastAppliedOrigin != nil) {
+			return false
+		}
+	}
+	return true
+}
+
 func verifyOpeningPathLease(ctx context.Context, cfClient cloudflare.Client, tunnel *cfztv1alpha1.CloudflareTunnel, exposure *cfztv1alpha1.CloudflareExposure, access tunnelconfig.PathAccess) error {
 	if !protectedPathExposure(exposure) || exposure.Spec.Failover == nil || access.Blocked {
 		return nil
 	}
 	previous := tunnelRouteForExposure(tunnel, exposure)
-	if previous != nil && !previous.AccessBlocked && previous.RoutesAccessHash == access.Hash {
+	if previous != nil && !previous.AccessBlocked && previous.RoutesAccessHash == access.Hash && pathApplicationAssignmentsMatch(previous, exposure) {
 		return nil
 	}
-	leaseCtx := cloudflare.WithScope(ctx, exposureScope(exposure, tunnel.Status.TunnelId))
-	return verifyRoutedLease(leaseCtx, cfClient, exposure.Status.Failover.SiteID, tunnel.Status.TunnelId,
+	ctx = cloudflare.WithScope(ctx, exposureScope(exposure, tunnel.Status.TunnelId))
+	return verifyRoutedLease(ctx, cfClient, exposure.Status.Failover.SiteID, tunnel.Status.TunnelId,
 		exposure.Status.Cloudflare.RoutesAccessLeaseGeneration, time.Now())
+}
+
+func inspectBypassLease(ctx context.Context, cfClient cloudflare.Client, tunnel *cfztv1alpha1.CloudflareTunnel, exposure *cfztv1alpha1.CloudflareExposure, siteID string) error {
+	status := exposure.Status.Cloudflare
+	if !status.RoutesAccessReady || status.RoutesAccessLeaseGeneration <= 0 || status.RoutesAccessTunnelID != tunnel.Status.TunnelId {
+		return errPromotionInputsChanged
+	}
+	ctx = cloudflare.WithScope(ctx, exposureScope(exposure, tunnel.Status.TunnelId))
+	lease, err := cfClient.Failover().Inspect(ctx, cloudflare.FailoverInput{SiteID: siteID})
+	if err := failoverStateError(lease, err); err != nil {
+		return err
+	}
+	if lease.Action != cloudflare.FailoverHold || !matchesFailoverLease(lease, siteID, tunnel.Status.TunnelId) ||
+		routedLeaseAcquisition(lease) != status.RoutesAccessLeaseGeneration || lease.ExpiresAt <= time.Now().Unix() {
+		return errPromotionInputsChanged
+	}
+	return nil
+}
+
+// An old primary can replay an unchanged Bypass proof. On rejection, withdraw
+// only the hosts whose lease demonstrably no longer authorizes the approval.
+func blockRejectedBypassRoutes(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, exposures []cfztv1alpha1.CloudflareExposure, routes []tunnelconfig.Route, options tunnelconfig.PlanOptions) (bool, error) {
+	failover := make(map[types.UID]*cfztv1alpha1.CloudflareExposure)
+	for i := range exposures {
+		exposure := &exposures[i]
+		if exposure.Spec.Failover != nil {
+			failover[exposure.UID] = exposure
+		}
+	}
+	var blocked bool
+	var verifyErr error
+	for _, route := range routes {
+		exposure := failover[route.ExposureUID]
+		if exposure == nil || !routeUsesBypass(route) || options.PathAccess[route.ExposureUID].Blocked {
+			continue
+		}
+		err := inspectBypassLease(ctx, cfClient, tunnel, exposure, exposure.Status.Failover.SiteID)
+		if errors.Is(err, errPromotionInputsChanged) {
+			options.PathAccess[route.ExposureUID] = tunnelconfig.PathAccess{Hash: route.RoutesAccessHash, Blocked: true}
+			blocked = true
+		} else if err != nil {
+			verifyErr = errors.Join(verifyErr, fmt.Errorf("inspect conditional Bypass lease for %s: %w", client.ObjectKeyFromObject(exposure), err))
+		}
+	}
+	return blocked, verifyErr
+}
+
+func routeUsesBypass(route tunnelconfig.Route) bool {
+	return route.AccessBypass || slices.ContainsFunc(route.PathOrigins, func(path cfztv1alpha1.PathOriginStatus) bool { return path.AccessBypass })
 }
 
 // resolveExposurePathPlan expects an Exposure with effective profile settings.
@@ -157,7 +229,10 @@ func currentPathAccess(ctx context.Context, reader client.Reader, exposure *cfzt
 		return tunnelconfig.PathAccess{Hash: hash, Blocked: true}, nil
 	}
 	appIDs, err := pathOriginAccessAppIDs(exposure)
-	return tunnelconfig.PathAccess{Hash: hash, Blocked: err != nil, ApplicationIDs: appIDs}, err
+	if err != nil {
+		return tunnelconfig.PathAccess{Hash: hash, Blocked: true}, err
+	}
+	return tunnelconfig.PathAccess{Hash: hash, ApplicationIDs: appIDs, ApplicationBypass: pathOriginAccessBypass(exposure)}, nil
 }
 
 func pathOriginAccessAppIDs(exposure *cfztv1alpha1.CloudflareExposure) (map[string]string, error) {
@@ -185,6 +260,31 @@ func pathOriginAccessAppIDs(exposure *cfztv1alpha1.CloudflareExposure) (map[stri
 		routeIDs[route.Name] = appIDs[app]
 	}
 	return routeIDs, nil
+}
+
+func pathOriginAccessBypass(exposure *cfztv1alpha1.CloudflareExposure) map[string]bool {
+	if !protectedPathExposure(exposure) {
+		return nil
+	}
+	applications := make(map[string]bool)
+	for _, target := range effectiveAccessTargets(exposure) {
+		if hasAccessBypass(target.Policies) {
+			applications[target.Name] = true
+		}
+	}
+	if len(applications) == 0 {
+		return nil
+	}
+	routes := make(map[string]bool)
+	if applications[fallbackHealthName] {
+		routes[fallbackHealthName] = true
+	}
+	for _, route := range exposure.Spec.Routes {
+		if applications[effectivePathApplication(route, exposure.Spec.Routes)] {
+			routes[route.Name] = true
+		}
+	}
+	return routes
 }
 
 func effectivePathApplication(route cfztv1alpha1.ExposureRoute, routes []cfztv1alpha1.ExposureRoute) string {

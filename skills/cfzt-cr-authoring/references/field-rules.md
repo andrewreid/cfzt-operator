@@ -33,7 +33,8 @@ Native path routing (v0.6)
 
 - Use one Exposure per hostname. Choose `spec.routes` at creation. Omit `sourceRef`. Supply one to eight routes with unique names (`default` is reserved), explicit `origin` and one of `match.pathPrefix` or `match.exactPath`. The optional `spec.origin` handles unmatched requests. Without it the tunnel returns 404.
 - Select unique absolute paths up to 128 characters. Segments allow ASCII letters, digits, dots, underscores, tildes and hyphens. Reject empty segments and dot segments. Use `exactPath: /` for the root. The longest matching literal wins. A prefix covers itself and descendants. Prefixes remain on the forwarded request.
-- For Access, require managed DNS, `spec.access.enabled: true` and one to three bindings in `spec.access.policies`. Omit `applications`. Prefix overrides use `routes[].access.policies`. Omitted overrides inherit the nearest enclosing prefix override or the hostname defaults. Exact matches always inherit. `access.public: true` on a prefix requires the Worker's configured `PUBLIC_BYPASS_POLICY_ID` and is incompatible with a profile's `requireAccess: true`. [Worker settings](../../../coordinator/README.md#configure-access-for-path-routing)
+- For Access, require managed DNS, `spec.access.enabled: true` and one to three distinct, ordered bindings in `spec.access.policies`. Omit `applications`. Prefix overrides use `spec.routes[].access.policies`. Omitted overrides inherit the nearest enclosing prefix override or the hostname defaults. Exact matches always inherit.
+- With matching v0.6.1 components, mark a reusable conditional Bypass policy with `bypass: true` alongside `policyRef` in a routed policy list. Cloudflare enforces the whole application's policies at the edge. Cloudflared skips JWT checks for that application even when it also has an Allow policy. Check other applications and all inherited routes. `access.public: true` on a prefix instead uses the Worker's configured Bypass Everyone policy for unrestricted access. Both options are incompatible with `requireAccess: true`. [Conditional Bypass example](../../../docs/path-routing.md#allow-anonymous-access-from-australia) · [Worker settings](../../../coordinator/README.md#configure-access-for-path-routing)
 - Set `healthCheck` on the route whose origin serves the check. A top-level check needs a fallback origin. `HealthAware` and `failover.health` require effective checks on each participating path and any explicit fallback. `requiredForFailover` defaults to true on routes. At least one required check must remain. Failover moves the whole hostname.
 
 Origin trust and HTTP options
@@ -55,7 +56,7 @@ Access and sources
 - For single-origin Access, declare an explicit hostname and one to three `spec.access.applications` entries keyed by `name`. Each has one to three ordered `domains` under the Exposure hostname and one to three ordered `policies`. The first domain is the primary domain. A bare hostname and `hostname/*` count as duplicate coverage.
 - Each `policies[]` entry uses `policyRef.uuid` for an existing Cloudflare policy or `policyRef.name` for a managed `CloudflareAccessPolicy`. Use exactly one of these fields per binding.
 - Use same-namespace sources. A `Service` source with `apiVersion: v1` defaults the protocol to HTTP and the host to the Service DNS name. It fills in `origin.port` for a single-port Service. Use the Service port for an explicit setting.
-- A `Gateway`, `HTTPRoute`, or `TLSRoute` source uses `apiVersion: gateway.networking.k8s.io/v1`. Install the applicable Gateway API CRDs before starting the operator. Use `origin.routingMode: Gateway` to select a listener. An `HTTPRoute` or `TLSRoute` can use `Backend` to resolve a Service backend directly. This bypasses Gateway routing, filters and authorization.
+- A `Gateway`, `HTTPRoute`, or `TLSRoute` source uses `apiVersion: gateway.networking.k8s.io/v1`. Install the applicable Gateway API CRDs before starting the operator. Use `origin.routingMode: Gateway` to select a listener, including for supported `HTTPRoute` rewrite filters. An `HTTPRoute` or `TLSRoute` can use `Backend` to resolve a Service backend directly. This bypasses Gateway routing, filters and authorization. [Gateway prefix rewrite](../../../docs/gateway-api.md#strip-a-path-prefix)
 - Native modes require `origin.protocol`. Use HTTPS for TLSRoute. Use `sourceRef.sectionName` to disambiguate the listener. For `Backend`, an explicit destination requires both `origin.host` and `origin.port`. For `Gateway`, any explicit port must match the listener. With mode omitted, an HTTPRoute source can derive the hostname but needs a fully explicit origin and skips attachment checks.
 - The operator sets an owner reference on the Exposure, so deleting the source can trigger Exposure cleanup.
 
@@ -122,6 +123,8 @@ Set exactly one of these selectors in each rule item.
 - `geoCountryCode`
 
 `CloudflareAccessPolicy` is cluster-scoped. Set the credentials namespace in `spec.credentialsSecretRef`.
+
+For a managed policy used as conditional Bypass, set `decision: bypass`, use `geoCountryCode`, `ip` or `everyone: true`, and include at least one rule. An Everyone Include needs an Exclude rule or a restrictive Require rule. Keep purpose justification disabled. [Conditional Bypass selectors and limits](../../../docs/path-routing.md#allow-anonymous-access-from-australia)
 
 ## CloudflareTunnelRoute
 

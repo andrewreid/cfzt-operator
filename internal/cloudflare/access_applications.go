@@ -24,14 +24,16 @@ type AccessApplicationInput struct {
 }
 
 type AccessApplicationExpectation struct {
-	ID          string
-	Domains     []string
-	PolicyUUIDs []string
-	Public      bool `json:",omitempty"`
+	ID                string
+	Domains           []string
+	PolicyUUIDs       []string
+	Public            bool     `json:",omitempty"`
+	BypassPolicyUUIDs []string `json:",omitempty"`
 }
 
 type AccessApplicationVerification struct {
-	Applications []AccessApplicationExpectation
+	Applications  []AccessApplicationExpectation
+	RecheckBypass bool `json:",omitempty"`
 }
 
 type AccessApplications interface {

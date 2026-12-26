@@ -35,6 +35,7 @@ type Route struct {
 	AccessBlocked     bool
 	RoutesAccessHash  string
 	AccessAppID       string
+	AccessBypass      bool
 }
 
 type Result struct {
@@ -54,9 +55,10 @@ type PlanOptions struct {
 // PathAccess distinguishes the desired path snapshot from the ingress that
 // may serve traffic while the Access controller reconciles authorization.
 type PathAccess struct {
-	Blocked        bool
-	Hash           string
-	ApplicationIDs map[string]string
+	Blocked           bool
+	Hash              string
+	ApplicationIDs    map[string]string
+	ApplicationBypass map[string]bool
 }
 
 type HostnameConflictError struct {
@@ -217,19 +219,21 @@ func Plan(exposures []cfztv1alpha1.CloudflareExposure, previous []cfztv1alpha1.R
 }
 
 func (r *Result) addPathPlan(exposure cfztv1alpha1.CloudflareExposure, plan ExposurePlan, sourceHash string, access PathAccess) {
-	if access.ApplicationIDs != nil {
-		plan = plan.withAccessApps(access.ApplicationIDs)
-	}
 	if access.Blocked {
+		plan = plan.withAccessApps(nil, nil)
 		r.Config.Ingress = append(r.Config.Ingress, unavailableHost(exposure.Spec.Hostname))
 	} else {
+		if access.ApplicationIDs != nil || access.ApplicationBypass != nil {
+			plan = plan.withAccessApps(access.ApplicationIDs, access.ApplicationBypass)
+		}
 		r.Config.Ingress = append(r.Config.Ingress, plan.Ingress...)
 	}
+	fallback := plan.Ingress[len(plan.Ingress)-1]
 	r.Routes = append(r.Routes, Route{
 		ExposureUID: exposure.UID, Namespace: exposure.Namespace, Name: exposure.Name, Hostname: exposure.Spec.Hostname,
 		Hash: plan.Hash, SourceHash: sourceHash, LastAppliedOrigin: plan.LastAppliedOrigin, CAHash: plan.CAHash,
 		FallbackReason: plan.FallbackReason, PathOrigins: plan.PathOrigins, AccessBlocked: access.Blocked, RoutesAccessHash: access.Hash,
-		AccessAppID: plan.Ingress[len(plan.Ingress)-1].AccessAppID,
+		AccessAppID: fallback.AccessAppID, AccessBypass: fallback.AccessBypass,
 	})
 }
 
