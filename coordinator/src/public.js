@@ -664,7 +664,8 @@ function applicationBody(input, owner, publicPolicyID) {
   return {
     name: input.Name, domain: input.Domains[0], type: "self_hosted", tags,
     destinations: input.Domains.map((uri) => ({ type: "public", uri })),
-    policies: policyIDs.map((id, precedence) => ({ id, precedence })),
+    // Cloudflare expects one-based precedence for reusable policy links.
+    policies: policyIDs.map((id, index) => ({ id, precedence: index + 1 })),
   };
 }
 

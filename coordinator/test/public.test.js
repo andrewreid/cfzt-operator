@@ -206,7 +206,7 @@ test("explicit public Access paths use only the configured Bypass Everyone polic
   assert.equal(result.Public, true);
   assert.deepEqual(result.PolicyUUIDs, [policy.id]);
   const live = apps.get(result.ID);
-  assert.deepEqual(live.policies, [{id: policy.id, precedence: 0}]);
+  assert.deepEqual(live.policies, [{id: policy.id, precedence: 1}]);
   live.updated_at = timestamp;
   records.set("current", stagedRecord({content: dnsInput.Content}));
   const verify = () => call("AccessApplications.Verify", {Input: {Applications: [{ID: result.ID, Domains: result.Domains, Public: true}]}});
@@ -275,6 +275,23 @@ test("conditional Bypass keeps Cloudflare policy order and preserves the other a
   assert.deepEqual(bypass.excludedDomains, [nested.domain]);
   assert.deepEqual(await storage.get(`route-access:tunnel-one:${hostname}:${nested.id}`), {aud: nested.aud, domains: [nested.domain], teamName: "team"});
   assert.equal(requests.some(({method}) => method !== "GET"), false);
+});
+
+test("updating an AU-only Bypass application sends one-based mixed policy precedence", async (t) => {
+  const {call, apps, requests} = fixture(t);
+  const app = protectedApp("australia-app", `${hostname}/australia`, {policies: [{id: "au-bypass", precedence: 0}]});
+  apps.set(app.id, app);
+  const PolicyUUIDs = ["country-bypass", "staff-allow"];
+  const result = await call("AccessApplications.Update", {ID: app.id, Input: {
+    Name: "australia-cfzt", Domains: [app.domain], Tags: tags, PolicyUUIDs,
+  }});
+  assert.equal(result.ID, app.id);
+  assert.deepEqual(result.PolicyUUIDs, PolicyUUIDs);
+  const update = requests.find(({method, path}) => method === "PUT" && path === `/access/apps/${app.id}`);
+  assert.deepEqual(update.body.policies, [{id: "country-bypass", precedence: 1}, {id: "staff-allow", precedence: 2}]);
+  apps.get(app.id).policies.reverse();
+  const [live] = await call("AccessApplications.List", {Hostname: hostname});
+  assert.deepEqual(live.PolicyUUIDs, PolicyUUIDs);
 });
 
 test("conditional Bypass verifies native rule shapes and rejects malformed, unconditional, or unmarked policies", async (t) => {
@@ -730,7 +747,7 @@ test("Access serializes public destinations and precedence and restricts tag cle
   assert.deepEqual(requests.find(({ method, path }) => method === "POST" && path === "/access/apps").body, {
     name: appInput.Name, domain: appInput.Domains[0], type: "self_hosted", tags,
     destinations: appInput.Domains.map((uri) => ({ type: "public", uri })),
-    policies: [{ id: "external-policy", precedence: 0 }, { id: "other-policy", precedence: 1 }],
+    policies: [{ id: "external-policy", precedence: 1 }, { id: "other-policy", precedence: 2 }],
   });
   apps.get(app.ID).policies.reverse();
   const [live] = await call("AccessApplications.List", { Hostname: hostname });

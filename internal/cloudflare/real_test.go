@@ -264,11 +264,11 @@ func TestFromAccessRulesRejectsUnsupportedVariants(t *testing.T) {
 	}
 }
 
-func TestAccessBodiesSendPublicDestinations(t *testing.T) {
+func TestAccessBodiesSendPublicDestinationsAndPolicyOrder(t *testing.T) {
 	in := AccessApplicationInput{
 		Name:        testAppName,
 		Domains:     []string{testHostname, testAdminDomain},
-		PolicyUUIDs: []string{testPolicy1ID},
+		PolicyUUIDs: []string{testPolicy1ID, testPolicy2ID},
 	}
 	bodies := map[string]any{
 		"new":    accessNewBody(in),
@@ -284,6 +284,10 @@ func TestAccessBodiesSendPublicDestinations(t *testing.T) {
 				Domain       string              `json:"domain"`
 				Destinations []map[string]string `json:"destinations"`
 				Legacy       []string            `json:"self_hosted_domains"`
+				Policies     []struct {
+					ID         string `json:"id"`
+					Precedence int    `json:"precedence"`
+				} `json:"policies"`
 			}
 			if err := json.Unmarshal(raw, &got); err != nil {
 				t.Fatal(err)
@@ -300,6 +304,14 @@ func TestAccessBodiesSendPublicDestinations(t *testing.T) {
 			}
 			if got.Domain != testHostname {
 				t.Fatalf("domain = %q, want %q", got.Domain, testHostname)
+			}
+			if len(got.Policies) != len(in.PolicyUUIDs) {
+				t.Fatalf("policies = %#v, want %d links", got.Policies, len(in.PolicyUUIDs))
+			}
+			for i, want := range in.PolicyUUIDs {
+				if got.Policies[i].ID != want || got.Policies[i].Precedence != i+1 {
+					t.Fatalf("policy link at index %d = %#v, want ID %q and precedence %d", i, got.Policies[i], want, i+1)
+				}
 			}
 		})
 	}
