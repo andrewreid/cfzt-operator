@@ -15,39 +15,96 @@ import (
 	"github.com/andrewreid/cfzt-operator/internal/workload"
 )
 
+const testNativePathReadyName = "ready"
+
 func TestRoutedOriginAccessApplications(t *testing.T) {
 	const (
-		apiAppID         = "api-app"
-		defaultAppID     = "default-app"
-		publicPrefixName = "public-prefix"
+		apiAppID          = "api-app"
+		defaultAppID      = "default-app"
+		privateAppID      = "private-app"
+		privatePrefixName = "private-prefix"
+		publicPrefixName  = "public-prefix"
 	)
 	exposure := &cfztv1alpha1.CloudflareExposure{}
-	exposure.Spec.Access.Enabled = true
+	exposure.Spec.Access = pathAdmissionAccess()
+	exposure.Spec.Access.Policies[0].Bypass = true
+	apiAccess := &cfztv1alpha1.RouteAccessSpec{Policies: []cfztv1alpha1.AccessApplicationPolicyBinding{
+		{PolicyRef: cfztv1alpha1.AccessPolicyRef{Name: "australia"}, Bypass: true},
+		{PolicyRef: cfztv1alpha1.AccessPolicyRef{Name: "trusted-users"}},
+	}}
+	privateAccess := &cfztv1alpha1.RouteAccessSpec{Policies: pathAdmissionAccess().Policies}
 	exposure.Spec.Routes = []cfztv1alpha1.ExposureRoute{
-		{Name: testNativePathAPIName, Match: cfztv1alpha1.RouteMatch{PathPrefix: testNativePathAPIMatch}, Access: &cfztv1alpha1.RouteAccessSpec{}},
+		{Name: testNativePathAPIName, Match: cfztv1alpha1.RouteMatch{PathPrefix: testNativePathAPIMatch}, Access: apiAccess},
 		{Name: "asset", Match: cfztv1alpha1.RouteMatch{ExactPath: "/api/read.json"}},
+		{Name: privatePrefixName, Match: cfztv1alpha1.RouteMatch{PathPrefix: "/api/private"}, Access: privateAccess},
+		{Name: "private-index", Match: cfztv1alpha1.RouteMatch{ExactPath: "/api/private/index"}},
 		{Name: publicPrefixName, Match: cfztv1alpha1.RouteMatch{PathPrefix: "/api/public"}, Access: &cfztv1alpha1.RouteAccessSpec{Public: true}},
 		{Name: "public-index", Match: cfztv1alpha1.RouteMatch{ExactPath: "/api/public/index"}},
 		{Name: "separate-prefix", Match: cfztv1alpha1.RouteMatch{PathPrefix: "/apis"}},
 	}
 	exposure.Status.Cloudflare.AccessApplications = []cfztv1alpha1.ExposureAccessApplicationStatus{
 		{Name: fallbackHealthName, AppID: defaultAppID}, {Name: testNativePathAPIName, AppID: apiAppID},
-		{Name: publicPrefixName, AppID: "public-app"},
+		{Name: publicPrefixName, AppID: "public-app"}, {Name: privatePrefixName, AppID: privateAppID},
 	}
 	appIDs, err := pathOriginAccessAppIDs(exposure)
 	if err != nil {
 		t.Fatal(err)
 	}
+	bypass := pathOriginAccessBypass(exposure)
 	for name, expected := range map[string]string{
-		fallbackHealthName: defaultAppID, testNativePathAPIName: apiAppID, "asset": apiAppID, publicPrefixName: "", "public-index": "", "separate-prefix": defaultAppID,
+		fallbackHealthName: defaultAppID, testNativePathAPIName: apiAppID, "asset": apiAppID,
+		publicPrefixName: "", "public-index": "", "separate-prefix": defaultAppID,
+		privatePrefixName: privateAppID, "private-index": privateAppID,
 	} {
 		if appIDs[name] != expected {
 			t.Errorf("route %s app ID = %q, want %q", name, appIDs[name], expected)
+		}
+		if want := expected == defaultAppID || expected == apiAppID; bypass[name] != want {
+			t.Errorf("route %s bypass = %t, want %t", name, bypass[name], want)
 		}
 	}
 	exposure.Status.Cloudflare.AccessApplications = exposure.Status.Cloudflare.AccessApplications[:1]
 	if _, err := pathOriginAccessAppIDs(exposure); err == nil {
 		t.Fatal("expected an error when the inherited application is missing")
+	}
+}
+
+func TestRoutedAccessBypassBindsPlanAndDocumentDigest(t *testing.T) {
+	const appID = "api-app"
+	exposure := nativePathExposure("native-path-bypass", testTunnelName)
+	exposure.UID = "path-exposure"
+	exposure.Spec.Access = pathAdmissionAccess()
+	access := tunnelconfig.PathAccess{
+		Hash:              "bypass-intent",
+		ApplicationIDs:    map[string]string{testNativePathAPIName: appID, testNativePathReadyName: appID, fallbackHealthName: "default-app"},
+		ApplicationBypass: map[string]bool{testNativePathAPIName: true, testNativePathReadyName: true, fallbackHealthName: true},
+	}
+	options := tunnelconfig.PlanOptions{PathAccess: map[types.UID]tunnelconfig.PathAccess{exposure.UID: access}}
+	plan, err := tunnelconfig.Plan([]cfztv1alpha1.CloudflareExposure{*exposure}, nil, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pathAccessPlanMatches(plan.Routes[0], access) {
+		t.Fatal("planned Access application assignments do not match the current authorization")
+	}
+	if plan.Routes[0].AccessBypass || plan.Config.Ingress[2].AccessBypass {
+		t.Fatal("the 404 fallback must not include the Bypass assignment")
+	}
+	plan.Routes[0].PathOrigins[0].AccessBypass = false
+	if pathAccessPlanMatches(plan.Routes[0], access) {
+		t.Fatal("prewrite validation accepted a path with a dropped Bypass assignment")
+	}
+	bypassDigest, err := tunnelConfigurationHash(plan.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.Config.Ingress[0].AccessBypass = false
+	changedDigest, err := tunnelConfigurationHash(plan.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bypassDigest == changedDigest {
+		t.Fatal("the ingress acknowledgement digest must cover the Bypass assignment")
 	}
 }
 
@@ -90,7 +147,7 @@ var _ = Describe("Native path ingress", func() {
 		Expect(status.Routes).To(HaveLen(2))
 		route := status.Routes[0]
 		Expect(route.PathOrigins).To(HaveLen(2))
-		Expect(route.PathOrigins[0].Name).To(Equal("ready"))
+		Expect(route.PathOrigins[0].Name).To(Equal(testNativePathReadyName))
 		desired, err := resolvedExposureRouteHash(ctx, k8sClient, exposure, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(route.Hash).To(Equal(desired))
@@ -183,7 +240,7 @@ func nativePathExposure(name, tunnel string) *cfztv1alpha1.CloudflareExposure {
 			Hostname: name + ".example.com", TunnelRef: cfztv1alpha1.TunnelRef{Name: tunnel},
 			Routes: []cfztv1alpha1.ExposureRoute{
 				{Name: testNativePathAPIName, Match: cfztv1alpha1.RouteMatch{PathPrefix: testNativePathAPIMatch}, Origin: cfztv1alpha1.OriginSpec{Protocol: testProtocolHTTP, Host: "api.svc", Port: 80}},
-				{Name: "ready", Match: cfztv1alpha1.RouteMatch{ExactPath: "/api/ready.json"}, Origin: cfztv1alpha1.OriginSpec{Protocol: testProtocolHTTP, Host: "ready.svc", Port: 8080}},
+				{Name: testNativePathReadyName, Match: cfztv1alpha1.RouteMatch{ExactPath: "/api/ready.json"}, Origin: cfztv1alpha1.OriginSpec{Protocol: testProtocolHTTP, Host: "ready.svc", Port: 8080}},
 			},
 		},
 	}

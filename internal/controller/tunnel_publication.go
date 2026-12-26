@@ -149,6 +149,16 @@ func (r *CloudflareTunnelReconciler) finishTunnelPublication(ctx context.Context
 // Remove confirmed-invalid routes even when an unrelated CA rollout blocks
 // the new desired document. Keep only verified accepted routes.
 func (r *CloudflareTunnelReconciler) publishRouteWithdrawals(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, exposures []cfztv1alpha1.CloudflareExposure, desired tunnelconfig.PlanOptions) error {
+	fallback, err := planRouteWithdrawals(tunnel, exposures, desired)
+	if err != nil {
+		return err
+	}
+	err = r.publishTunnelPlan(ctx, tunnel, cfClient, fallback, false, nil)
+	_, err = r.recoverRejectedBypassRoutes(ctx, tunnel, cfClient, exposures, desired, fallback.Routes, err)
+	return err
+}
+
+func planRouteWithdrawals(tunnel *cfztv1alpha1.CloudflareTunnel, exposures []cfztv1alpha1.CloudflareExposure, desired tunnelconfig.PlanOptions) (*tunnelconfig.Result, error) {
 	replay := make(map[types.UID]bool, len(exposures))
 	acceptedCAs := make(map[string]bool)
 	for _, route := range tunnel.Status.Routes {
@@ -174,13 +184,9 @@ func (r *CloudflareTunnelReconciler) publishRouteWithdrawals(ctx context.Context
 		paths[uid] = plan
 		replay[uid] = false
 	}
-	fallback, err := tunnelconfig.Plan(exposures, tunnel.Status.Routes, tunnelconfig.PlanOptions{
+	return tunnelconfig.Plan(exposures, tunnel.Status.Routes, tunnelconfig.PlanOptions{
 		Invalid: replay, Withdrawn: desired.Withdrawn, PathPlans: paths, PathAccess: desired.PathAccess, SourceHashes: desired.SourceHashes,
 	})
-	if err != nil {
-		return err
-	}
-	return r.publishTunnelPlan(ctx, tunnel, cfClient, fallback, false, nil)
 }
 
 func (r *CloudflareTunnelReconciler) publishCurrentTunnelPlan(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, exposures []cfztv1alpha1.CloudflareExposure, origins tunnelOriginResolution, plan *tunnelconfig.Result, forceWrite bool) error {
@@ -193,7 +199,30 @@ func (r *CloudflareTunnelReconciler) publishCurrentTunnelPlan(ctx context.Contex
 		}
 		return err
 	}
-	return r.publishTunnelPlan(ctx, tunnel, cfClient, plan, forceWrite, check)
+	err := r.publishTunnelPlan(ctx, tunnel, cfClient, plan, forceWrite, check)
+	recovered, err := r.recoverRejectedBypassRoutes(ctx, tunnel, cfClient, exposures, origins.options, plan.Routes, err)
+	if recovered && err == nil {
+		return errTunnelPlanChanged
+	}
+	return err
+}
+
+func (r *CloudflareTunnelReconciler) recoverRejectedBypassRoutes(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, exposures []cfztv1alpha1.CloudflareExposure, options tunnelconfig.PlanOptions, routes []tunnelconfig.Route, publishErr error) (bool, error) {
+	if !errors.Is(publishErr, cloudflare.ErrAccessPending) {
+		return false, publishErr
+	}
+	blocked, verifyErr := blockRejectedBypassRoutes(ctx, tunnel, cfClient, exposures, routes, options)
+	if !blocked {
+		return false, errors.Join(publishErr, verifyErr)
+	}
+	fallback, err := planRouteWithdrawals(tunnel, exposures, options)
+	if err != nil {
+		return false, errors.Join(publishErr, verifyErr, err)
+	}
+	if err := r.publishTunnelPlan(ctx, tunnel, cfClient, fallback, false, nil); err != nil {
+		return false, errors.Join(publishErr, verifyErr, err)
+	}
+	return true, verifyErr
 }
 
 func (r *CloudflareTunnelReconciler) publishTunnelPlan(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, plan *tunnelconfig.Result, forceWrite bool, check func(bool) error) error {
@@ -587,6 +616,7 @@ func (r *CloudflareTunnelReconciler) setTunnelConfigStatus(ctx context.Context, 
 			AccessBlocked:     route.AccessBlocked,
 			RoutesAccessHash:  route.RoutesAccessHash,
 			AccessAppID:       route.AccessAppID,
+			AccessBypass:      route.AccessBypass,
 		})
 	}
 

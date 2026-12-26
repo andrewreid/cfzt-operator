@@ -189,7 +189,7 @@ run_go_test() {
   require_cmd go
   (
     cd "${repo_root}"
-    go test -tags=live ./test/live -run "$1" -count=1 -timeout=30m -v
+    go test -tags=live ./test/live -run "$1" -count=1 -timeout="${2:-30m}" -v
   )
 }
 
@@ -214,7 +214,7 @@ case "${cmd}" in
     export GITHUB_REF_NAME="${GITHUB_REF_NAME:-v0.1.0-alpha-local}"
     export GITHUB_RUN_ID="${GITHUB_RUN_ID:-$(date +%s)}"
     export GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}"
-    run_go_test '^TestCloudflareLifecycle$'
+    run_go_test '^TestCloudflareLifecycle$' 40m
     ;;
   failover)
     load_env

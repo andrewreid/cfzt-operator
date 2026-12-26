@@ -1,12 +1,42 @@
 package controller
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
 )
+
+func TestRoutedAccessBypassIntent(t *testing.T) {
+	exposure := pathAdmissionExposure("routed-bypass-intent")
+	exposure.Spec.Access = cfztv1alpha1.AccessSpec{Enabled: true, Policies: pathBindings(testUUID1)}
+	bindings := []cfztv1alpha1.AccessApplicationPolicyBinding{
+		{PolicyRef: cfztv1alpha1.AccessPolicyRef{UUID: testUUID1}},
+		{PolicyRef: cfztv1alpha1.AccessPolicyRef{UUID: testUUID2}},
+	}
+	exposure.Spec.Routes[0].Access = &cfztv1alpha1.RouteAccessSpec{Policies: bindings}
+	before, err := routedAccessHash(t.Context(), nil, exposure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings[1].Bypass = true
+	desired, after, err := routedAccessIntent(t.Context(), nil, exposure)
+	if err != nil || before == after {
+		t.Fatalf("marking the same binding as bypass produced %q, %v (original %q)", after, err, before)
+	}
+	for _, app := range desired {
+		if app.spec.Name == exposure.Spec.Routes[0].Name &&
+			(!slices.Equal(app.input.PolicyUUIDs, []string{testUUID1, testUUID2}) || !slices.Equal(app.bypassPolicyUUIDs, []string{testUUID2})) {
+			t.Fatalf("ordered policies = %v, bypass policies = %v", app.input.PolicyUUIDs, app.bypassPolicyUUIDs)
+		}
+	}
+	bindings[1].PolicyRef.UUID = testUUID1
+	if _, err := routedAccessHash(t.Context(), nil, exposure); !errors.Is(err, errAccessApplicationsUnsupported) {
+		t.Fatalf("routed access with a duplicate policy = %v", err)
+	}
+}
 
 func TestRoutedFingerprint(t *testing.T) {
 	exposure := pathAdmissionExposure("routed-fingerprint")
@@ -74,6 +104,9 @@ func TestRoutedFingerprint(t *testing.T) {
 		}},
 		{"default policies", func(_ *cfztv1alpha1.CloudflareExposureSpec, targets []desiredAccessApplication) {
 			targets[0].input.PolicyUUIDs = []string{testUUID2}
+		}},
+		{"same default policy marked for Bypass", func(_ *cfztv1alpha1.CloudflareExposureSpec, targets []desiredAccessApplication) {
+			targets[0].bypassPolicyUUIDs = []string{testUUID1}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

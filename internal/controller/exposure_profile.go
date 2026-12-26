@@ -232,8 +232,11 @@ func validateRequiredProfileAccess(ctx context.Context, reader client.Reader, ex
 		return profileValidationError(errors.New("profile requires Access enabled with an explicit hostname"))
 	}
 	if len(exposure.Spec.Routes) != 0 {
+		if hasAccessBypass(exposure.Spec.Access.Policies) {
+			return profileValidationError(errors.New("profile requires Access without Bypass in the default policies"))
+		}
 		for _, route := range exposure.Spec.Routes {
-			if route.Access != nil && route.Access.Public {
+			if route.Access != nil && (route.Access.Public || hasAccessBypass(route.Access.Policies)) {
 				return profileValidationError(fmt.Errorf("profile requires Access for route %q", route.Name))
 			}
 		}

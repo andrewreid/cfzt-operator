@@ -176,6 +176,13 @@ func (r AccessPolicyRef) IsZero() bool {
 type AccessApplicationPolicyBinding struct {
 	// +kubebuilder:validation:Required
 	PolicyRef AccessPolicyRef `json:"policyRef"`
+
+	// Bypass declares that the referenced policy must use Cloudflare's Bypass
+	// decision. It is supported for routed hostname defaults and prefixes.
+	// If verified, Cloudflare Access enforces the policy at the edge and
+	// cloudflared does not require a JWT for routes using that application.
+	// +optional
+	Bypass bool `json:"bypass,omitempty"`
 }
 
 // AccessApplicationDomain is one canonical self-hosted domain target for an
@@ -206,6 +213,7 @@ type AccessApplicationTarget struct {
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=3
+	// +kubebuilder:validation:XValidation:rule="self.all(binding, !has(binding.bypass) || !binding.bypass)",message="bypass is only supported in routed Access policies"
 	Policies []AccessApplicationPolicyBinding `json:"policies"`
 }
 

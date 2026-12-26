@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"sort"
 	"sync"
@@ -25,6 +27,7 @@ type FakeClient struct {
 	configurations            map[string]TunnelConfiguration
 	configurationUpdateCalls  map[string]int
 	accessApps                map[string]*AccessApplication
+	verifiedBypassPolicies    map[string][]AccessPolicy
 	publicBypassPolicyID      string
 	accessTags                map[string]bool
 	accessPolicies            map[string]*AccessPolicy
@@ -55,6 +58,7 @@ func NewFake() *FakeClient {
 		configurations:            make(map[string]TunnelConfiguration),
 		configurationUpdateCalls:  make(map[string]int),
 		accessApps:                make(map[string]*AccessApplication),
+		verifiedBypassPolicies:    make(map[string][]AccessPolicy),
 		publicBypassPolicyID:      fakePublicBypassPolicyID,
 		accessTags:                make(map[string]bool),
 		accessPolicies:            make(map[string]*AccessPolicy),
@@ -334,43 +338,119 @@ func (a *fakeAccessApplications) Verify(ctx context.Context, in AccessApplicatio
 		return err
 	}
 	hostname := canonicalFakeHostname(scope.Hostname)
-	var nameRecords int
-	for _, record := range a.fc.dnsRecords {
-		if canonicalFakeHostname(record.Name) == hostname && record.Type == dnsTypeCNAME {
-			nameRecords++
-			if !owner.MatchesComment(record.Comment) || !record.Proxied || record.Content != scope.TunnelID+".cfargotunnel.com" {
-				return ErrConflict
-			}
-		}
+	missingResource := ErrAccessPending
+	if in.RecheckBypass {
+		missingResource = ErrConflict
 	}
-	if nameRecords == 0 {
-		return ErrAccessPending
+	if err := a.fc.verifyRoutedAccessDNS(hostname, scope.TunnelID, owner, missingResource); err != nil {
+		return err
 	}
-	if nameRecords != 1 {
-		return ErrConflict
+	expected, err := fakeRoutedAccessExpectations(in)
+	if err != nil {
+		return err
 	}
-	expected := make(map[string]AccessApplicationExpectation, len(in.Applications))
-	for _, app := range in.Applications {
-		if _, exists := expected[app.ID]; app.ID == "" || exists || len(app.Domains) == 0 || app.Public == (len(app.PolicyUUIDs) > 0) {
-			return ErrInvalid
-		}
-		expected[app.ID] = app
-	}
+	approved := make(map[string][]AccessPolicy)
 	for id, live := range a.fc.accessApps {
 		if !accessApplicationMatchesHostname(*live, hostname) {
 			continue
 		}
 		app, present := expected[id]
-		if !present || !owner.MatchesTags(live.Tags) || !slices.Equal(live.Domains, app.Domains) ||
-			!a.fc.matchesRoutedAccessPolicies(live, app) {
+		if !present || !owner.MatchesTags(live.Tags) || !slices.Equal(live.Domains, app.Domains) {
+			return ErrConflict
+		}
+		if len(app.BypassPolicyUUIDs) > 0 {
+			snapshot, ok := a.fc.routedBypassPolicySnapshot(live, app)
+			if !ok || (in.RecheckBypass && !reflect.DeepEqual(snapshot, a.fc.verifiedBypassPolicies[id])) {
+				return ErrConflict
+			}
+			approved[id] = snapshot
+		} else if !in.RecheckBypass && !a.fc.matchesRoutedAccessPolicies(live, app) {
 			return ErrConflict
 		}
 		delete(expected, id)
 	}
 	if len(expected) != 0 {
-		return ErrAccessPending
+		return missingResource
+	}
+	if !in.RecheckBypass {
+		maps.Copy(a.fc.verifiedBypassPolicies, approved)
 	}
 	return nil
+}
+
+func (f *FakeClient) verifyRoutedAccessDNS(hostname, tunnelID string, owner ownership.Owner, missingResource error) error {
+	var nameRecords int
+	for _, record := range f.dnsRecords {
+		if canonicalFakeHostname(record.Name) == hostname && record.Type == dnsTypeCNAME {
+			nameRecords++
+			if !owner.MatchesComment(record.Comment) || !record.Proxied || record.Content != tunnelID+".cfargotunnel.com" {
+				return ErrConflict
+			}
+		}
+	}
+	if nameRecords == 0 {
+		return missingResource
+	}
+	if nameRecords != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
+func fakeRoutedAccessExpectations(in AccessApplicationVerification) (map[string]AccessApplicationExpectation, error) {
+	expected := make(map[string]AccessApplicationExpectation, len(in.Applications))
+	hasBypass := false
+	for _, app := range in.Applications {
+		if _, exists := expected[app.ID]; app.ID == "" || exists || len(app.Domains) == 0 || app.Public == (len(app.PolicyUUIDs) > 0) ||
+			!validExpectedBypassPolicies(app) {
+			return nil, ErrInvalid
+		}
+		hasBypass = hasBypass || len(app.BypassPolicyUUIDs) != 0
+		expected[app.ID] = app
+	}
+	if in.RecheckBypass && !hasBypass {
+		return nil, ErrInvalid
+	}
+	return expected, nil
+}
+
+func validExpectedBypassPolicies(want AccessApplicationExpectation) bool {
+	seen := make(map[string]bool, len(want.PolicyUUIDs))
+	for _, id := range want.PolicyUUIDs {
+		if id == "" || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	for _, id := range want.BypassPolicyUUIDs {
+		if !seen[id] {
+			return false
+		}
+		delete(seen, id)
+	}
+	return true
+}
+
+func (f *FakeClient) routedBypassPolicySnapshot(live *AccessApplication, want AccessApplicationExpectation) ([]AccessPolicy, bool) {
+	if !slices.Equal(live.PolicyUUIDs, want.PolicyUUIDs) {
+		return nil, false
+	}
+	policies := make([]AccessPolicy, 0, len(want.PolicyUUIDs))
+	for _, id := range want.PolicyUUIDs {
+		policy := f.accessPolicies[id]
+		if policy == nil || id == f.publicBypassPolicyID || (policy.Decision == AccessDecisionBypass) != slices.Contains(want.BypassPolicyUUIDs, id) {
+			return nil, false
+		}
+		if policy.Decision != AccessDecisionBypass {
+			policies = append(policies, AccessPolicy{ID: id, Decision: policy.Decision})
+			continue
+		}
+		if f.unsupportedAccessPolicies[id] || policy.PurposeJustificationRequired || !ConditionalBypassRules(policy.Include, policy.Exclude, policy.Require) {
+			return nil, false
+		}
+		policies = append(policies, copyAccessPolicy(policy))
+	}
+	return policies, true
 }
 
 func (f *FakeClient) matchesRoutedAccessPolicies(live *AccessApplication, want AccessApplicationExpectation) bool {
@@ -379,7 +459,7 @@ func (f *FakeClient) matchesRoutedAccessPolicies(live *AccessApplication, want A
 	}
 	return slices.Equal(live.PolicyUUIDs, want.PolicyUUIDs) && !slices.ContainsFunc(live.PolicyUUIDs, func(id string) bool {
 		policy := f.accessPolicies[id]
-		return id == f.publicBypassPolicyID || (policy != nil && policy.Decision == "bypass")
+		return id == f.publicBypassPolicyID || (policy != nil && policy.Decision == AccessDecisionBypass)
 	})
 }
 
@@ -434,6 +514,7 @@ func (a *fakeAccessApplications) Delete(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	delete(a.fc.accessApps, id)
+	delete(a.fc.verifiedBypassPolicies, id)
 	return nil
 }
 

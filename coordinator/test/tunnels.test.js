@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { routeAccessKey, routeBypassKey, routeBypassStateKey } from "../src/route-access.js";
 import { requireTunnel, tunnels } from "../src/tunnels.js";
 
 const home = {id: "home", suffixes: ["example.com"]};
@@ -183,6 +184,60 @@ test("V3 sends canonical ingress paths and applies verified Access only on the o
   await assert.rejects(update(paths, "Configurations.UpdateV3", "other-id"), {code: "AccessPending"});
   assert.equal(await update(paths), null);
   assert.equal(fetch.mock.calls.filter(({arguments: [, options]}) => options.method === "PUT").length, 1);
+});
+
+test("V3 omits connector JWT enforcement only for an explicitly marked app with a matching Bypass proof", async (t) => {
+  const env = {ACCOUNT_ID: "bypass-ingress", CF_API_TOKEN: "secret"};
+  const db = storage();
+  const hostname = "app.example.com";
+  const aud = "b".repeat(64);
+  await db.put("tunnel:owned-id", {site: "home", uid: "owner", name: "my-tunnel"});
+  await db.put("tunnel:other-id", {site: "home", uid: "owner", name: "my-tunnel"});
+  const bypass = {Hostname: hostname, Path: String.raw`^/au(?:/[\s\S]*)?$`, Service: "https://regional:443",
+    AccessAppID: "au-app", AccessBypass: true, OriginRequest: {OriginServerName: "regional.example.com"}};
+  const sibling = {Hostname: hostname, Path: "^/eu$", Service: "http://private:80", AccessAppID: "other-app"};
+  const fallback = {Hostname: hostname, Service: "http_status:404"};
+  const last = {Service: "http_status:404"};
+  const update = (rule, ID = "owned-id", op = "Configurations.UpdateV3") => run(db, env, op,
+    {ID, Input: {Ingress: [rule, sibling, fallback, last]}});
+  const written = [];
+  const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options.method === "GET") return ok(tunnelRecord(url.pathname.split("/").at(-1), "my-tunnel"));
+    assert.equal(options.method, "PUT");
+    written.push(JSON.parse(options.body).config.ingress);
+    return ok({});
+  });
+  const {AccessAppID, ...missingApp} = bypass;
+  const {AccessBypass, ...unmarked} = bypass;
+  await assert.rejects(update(missingApp), {code: "Invalid"});
+  await assert.rejects(update({...bypass, AccessBypass: false}), {code: "Invalid"});
+  await assert.rejects(update(bypass, "owned-id", "Configurations.UpdateV2"), {code: "Invalid"});
+  assert.equal(fetch.mock.callCount(), 0);
+  await db.put(routeAccessKey("owned-id", hostname, "au-app"), {aud, teamName: "team", domains: [`${hostname}/au`]});
+  await db.put(routeAccessKey("owned-id", hostname, "other-app"), {aud, teamName: "team", domains: [hostname]});
+  const stateKey = routeBypassStateKey(hostname, "au-app");
+  const approvalKey = routeBypassKey("owned-id", hostname, "au-app");
+  const scope = {domains: [`${hostname}/au`], excludedDomains: [`${hostname}/au/private`]};
+  await db.put(stateKey, {...scope, bypass: true, tunnelID: "other-id"});
+  await assert.rejects(update(bypass), {code: "AccessPending"});
+  assert.equal(await update(unmarked), null);
+  await db.put(stateKey, {...scope, epoch: "current"});
+  await db.put(approvalKey, "stale");
+  await assert.rejects(update(bypass), {code: "AccessPending"});
+  assert.equal(await update(unmarked), null);
+  await db.put(approvalKey, "current");
+  await assert.rejects(update({...bypass, Path: "^/aus$"}), {code: "AccessPending"});
+  await assert.rejects(update({...bypass, Path: "^/au/private$"}), {code: "AccessPending"});
+  await assert.rejects(update(bypass, "other-id"), {code: "AccessPending"});
+  assert.equal(await update(bypass), null);
+  const access = {required: true, teamName: "team", audTag: [aud]};
+  const forwarded = {hostname, path: bypass.Path, service: bypass.Service, originRequest: {originServerName: "regional.example.com"}};
+  const protectedRule = {...forwarded, originRequest: {...forwarded.originRequest, access}};
+  const otherRules = [
+    {hostname, path: sibling.Path, service: sibling.Service, originRequest: {access}},
+    {hostname, service: fallback.Service}, {service: last.Service},
+  ];
+  assert.deepEqual(written, [[protectedRule, ...otherRules], [protectedRule, ...otherRules], [forwarded, ...otherRules]]);
 });
 
 test("tunnel ingress validates the entire document before reading or mutating upstream state", async (t) => {

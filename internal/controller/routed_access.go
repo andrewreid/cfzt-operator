@@ -23,9 +23,11 @@ import (
 const reasonRoutedAccessRequiresManagedDNS = "RoutedAccessRequiresManagedDNS"
 
 type resolvedAccessPolicy struct {
-	ID         string
-	UID        types.UID
-	Generation int64
+	ID                string
+	UID               types.UID
+	Generation        int64
+	decision          string
+	conditionalBypass bool
 }
 
 func resolveAccessPolicy(ctx context.Context, reader client.Reader, ref cfztv1alpha1.AccessPolicyRef) (resolvedAccessPolicy, error) {
@@ -46,7 +48,20 @@ func resolveAccessPolicy(ctx context.Context, reader client.Reader, ref cfztv1al
 	if !policy.DeletionTimestamp.IsZero() || policy.Status.PolicyId == "" || ready == nil || ready.Status != metav1.ConditionTrue || ready.ObservedGeneration != policy.Generation {
 		return resolvedAccessPolicy{}, fmt.Errorf("%w: CloudflareAccessPolicy %q is not ready", errPolicyNotReady, ref.Name)
 	}
-	return resolvedAccessPolicy{ID: policy.Status.PolicyId, UID: policy.UID, Generation: policy.Generation}, nil
+	return resolvedAccessPolicy{
+		ID: policy.Status.PolicyId, UID: policy.UID, Generation: policy.Generation,
+		decision: policy.Spec.Decision, conditionalBypass: conditionalManagedBypass(&policy),
+	}, nil
+}
+
+func conditionalManagedBypass(policy *cfztv1alpha1.CloudflareAccessPolicy) bool {
+	rules := policy.Spec.Rules
+	return policy.Spec.Decision == cloudflare.AccessDecisionBypass && !policy.Spec.PurposeJustification.Required &&
+		cloudflare.ConditionalBypassRules(translateRules(rules.Include), translateRules(rules.Exclude), translateRules(rules.Require))
+}
+
+func hasAccessBypass(bindings []cfztv1alpha1.AccessApplicationPolicyBinding) bool {
+	return slices.ContainsFunc(bindings, func(binding cfztv1alpha1.AccessApplicationPolicyBinding) bool { return binding.Bypass })
 }
 
 func protectedPathExposure(exposure *cfztv1alpha1.CloudflareExposure) bool {
@@ -115,6 +130,9 @@ func routedAccessIntent(ctx context.Context, reader client.Reader, exposure *cfz
 	desired, err := buildAccessApplications(exposure, effectiveAccessTargets(exposure), func(bindings []cfztv1alpha1.AccessApplicationPolicyBinding) ([]string, error) {
 		var ids []string
 		for _, binding := range bindings {
+			if (binding.PolicyRef.Name != "") == (binding.PolicyRef.UUID != "") {
+				return nil, fmt.Errorf("%w: each Access binding requires exactly one policy name or UUID", errAccessApplicationsUnsupported)
+			}
 			policy, ok := policies[binding.PolicyRef]
 			if !ok {
 				resolved, err := resolveAccessPolicy(ctx, reader, binding.PolicyRef)
@@ -123,6 +141,17 @@ func routedAccessIntent(ctx context.Context, reader client.Reader, exposure *cfz
 				}
 				policy = resolved
 				policies[binding.PolicyRef] = policy
+			}
+			if binding.PolicyRef.Name != "" {
+				switch {
+				case binding.Bypass && !policy.conditionalBypass:
+					return nil, fmt.Errorf("%w: bypass binding for CloudflareAccessPolicy %q requires a conditional Bypass policy", errAccessApplicationsUnsupported, binding.PolicyRef.Name)
+				case !binding.Bypass && policy.decision == cloudflare.AccessDecisionBypass:
+					return nil, fmt.Errorf("%w: CloudflareAccessPolicy %q has decision Bypass and requires bypass: true", errAccessApplicationsUnsupported, binding.PolicyRef.Name)
+				}
+			}
+			if slices.Contains(ids, policy.ID) {
+				return nil, fmt.Errorf("%w: duplicate Access policy ID %q in one application", errAccessApplicationsUnsupported, policy.ID)
 			}
 			ids = append(ids, policy.ID)
 		}
@@ -303,11 +332,15 @@ func (r *CloudflareExposureReconciler) verifyPathPublication(ctx context.Context
 
 func pathApplicationAssignmentsMatch(route *cfztv1alpha1.RouteStatus, exposure *cfztv1alpha1.CloudflareExposure) bool {
 	apps, err := pathOriginAccessAppIDs(exposure)
-	if err != nil || route.LastAppliedOrigin != nil && route.AccessAppID != apps[fallbackHealthName] {
+	if err != nil {
+		return false
+	}
+	bypass := pathOriginAccessBypass(exposure)
+	if route.LastAppliedOrigin != nil && (route.AccessAppID != apps[fallbackHealthName] || route.AccessBypass != bypass[fallbackHealthName]) {
 		return false
 	}
 	for _, path := range route.PathOrigins {
-		if path.LastAppliedOrigin != nil && path.AccessAppID != apps[path.Name] {
+		if path.LastAppliedOrigin != nil && (path.AccessAppID != apps[path.Name] || path.AccessBypass != bypass[path.Name]) {
 			return false
 		}
 	}
@@ -384,6 +417,19 @@ func (r *CloudflareExposureReconciler) reconcileVerifiedPathPublication(ctx cont
 	status := exposure.Status.Cloudflare
 	if !routedAccessApplicationsMatch(desired, owned, status.AccessApplications) {
 		return r.blockRoutedAccess(ctx, exposure, status, "Waiting for blocked ingress before repairing the managed path Access applications")
+	}
+	if slices.ContainsFunc(desired, func(app desiredAccessApplication) bool { return len(app.bypassPolicyUUIDs) != 0 }) {
+		expected, err := exactRoutedAccessExpectations(desired, status.AccessApplications)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		expected.RecheckBypass = true
+		if err := cfClient.AccessApplications().Verify(ctx, expected); err != nil {
+			if errors.Is(err, cloudflare.ErrConflict) || errors.Is(err, cloudflare.ErrNotFound) {
+				return r.blockRoutedAccess(ctx, exposure, status, "Cloudflare could not confirm the active conditional Bypass policies. Waiting for blocked ingress before verifying Access again")
+			}
+			return ctrl.Result{}, err
+		}
 	}
 	wantDNS, record, err := desiredExposureDNS(ctx, exposure, tunnel, cfClient)
 	if err != nil {
@@ -496,15 +542,24 @@ func exactRoutedAccessExpectations(desired []desiredAccessApplication, status []
 	var expected cloudflare.AccessApplicationVerification
 	byName := make(map[string]string, len(status))
 	for _, app := range status {
+		if _, exists := byName[app.Name]; exists {
+			return cloudflare.AccessApplicationVerification{}, fmt.Errorf("access application %q has duplicate status entries", app.Name)
+		}
 		byName[app.Name] = app.AppID
 	}
+	seenIDs := make(map[string]bool, len(desired))
 	for _, want := range desired {
 		id := byName[want.spec.Name]
 		if id == "" {
 			return cloudflare.AccessApplicationVerification{}, fmt.Errorf("access application %q has no confirmed ID", want.spec.Name)
 		}
+		if seenIDs[id] {
+			return cloudflare.AccessApplicationVerification{}, fmt.Errorf("access application %q shares the confirmed ID %q with another application", want.spec.Name, id)
+		}
+		seenIDs[id] = true
 		expected.Applications = append(expected.Applications, cloudflare.AccessApplicationExpectation{
 			ID: id, Domains: want.input.Domains, PolicyUUIDs: want.input.PolicyUUIDs, Public: want.input.Public,
+			BypassPolicyUUIDs: want.bypassPolicyUUIDs,
 		})
 	}
 	return expected, nil

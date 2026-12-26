@@ -43,6 +43,78 @@ Place the Exposure with its source. Routes can attach across namespaces if the l
 
 Gateway mode uses the listener port. It requires one live, non-ExternalName Service in the Gateway namespace with that TCP port and a matching Gateway owner reference or `gateway.networking.k8s.io/gateway-name` label. To override discovery, set `origin.host` to a trusted Gateway address reachable from the connectors. Explicit ports must match the listener and explicit SNI or HTTP Host overrides must use the public hostname. Gateways that allow or have attached ListenerSets are unsupported in this mode.
 
+## Strip a path prefix
+
+Cloudflared forwards the full request path. To serve a root-based backend such as Stalwart under `/mail`, use an `HTTPRoute` with a `URLRewrite` filter and a Gateway controller that supports `HTTPRoutePathRewrite`. This example assumes the `edge` Gateway in `network` has an HTTP listener named `web` that accepts Routes from `mail` for `tools.example.com`. Adjust `backendRefs.port` to the Stalwart Service's HTTP port. [Cloudflared path forwarding](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/configuration-file/#path-forwarding) · [Gateway API rewrites](https://gateway-api.sigs.k8s.io/guides/http-redirect-rewrite/)
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: stalwart
+  namespace: mail
+spec:
+  parentRefs:
+    - name: edge
+      namespace: network
+      sectionName: web
+  hostnames:
+    - tools.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /mail
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+      backendRefs:
+        - name: stalwart
+          port: 8080
+```
+
+Use an Exposure like the following with ready `deny-everyone` and `family-only` reusable policies. Cloudflared uses `tools.example.com` as the HTTP Host so the listener can match the Route. Keep Access domains on the external hostname and paths because the Gateway rewrites after Access enforcement. [Reusable policies](access.md#bind-a-reusable-policy)
+
+```yaml
+apiVersion: cfzt.reid.ee/v1alpha1
+kind: CloudflareExposure
+metadata:
+  name: stalwart
+  namespace: mail
+spec:
+  hostname: tools.example.com
+  tunnelRef:
+    name: homelab
+  sourceRef:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: HTTPRoute
+    name: stalwart
+    sectionName: web
+  origin:
+    routingMode: Gateway
+    protocol: http
+  access:
+    enabled: true
+    applications:
+      - name: root
+        domains:
+          - tools.example.com
+        policies:
+          - policyRef:
+              name: deny-everyone
+      - name: mail
+        domains:
+          - tools.example.com/mail
+        policies:
+          - policyRef:
+              name: family-only
+```
+
+The Gateway sends `/mail` to `/` and `/mail/login` to `/login` upstream. This example covers inbound routing. Verify Stalwart's absolute redirects, cookie scope, discovery endpoints and root-relative assets separately for your deployment because the request rewrite leaves those behaviors unchanged. Backend mode sends traffic directly to Stalwart and can expose paths outside the intended `/mail` match. Keep `routingMode: Gateway` for this setup. `sourceRef` is incompatible with native `spec.routes`, which has no rewrite field.
+
 ## Send requests directly to a backend
 
 Set these fields for an HTTPRoute named `jellyfin` in `media` that is accepted on listener `web` for `jellyfin.example.com`. Keep the `access` block from the [Jellyfin example](publish.md) to require sign-in.

@@ -52,6 +52,9 @@ jobs:
       - name: unit + envtest
         run: make test
 
+      - name: live harness unit tests
+        run: go test -tags=live -mod=readonly ./test/live -run '^Test(AccessChallenge|SmokeConnectorCleanup)$'
+
       - name: connector HTTPS transport tests
         working-directory: test/connector
         run: go test -mod=readonly -count=1 ./...

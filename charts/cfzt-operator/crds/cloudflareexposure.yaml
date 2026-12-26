@@ -98,6 +98,13 @@ spec:
                               application. The policy ref shape stays shared with the legacy top-level
                               access.policyRef field. Supply policy references in a policies list.
                             properties:
+                              bypass:
+                                description: |-
+                                  Bypass declares that the referenced policy must use Cloudflare's Bypass
+                                  decision. It is supported for routed hostname defaults and prefixes.
+                                  If verified, Cloudflare Access enforces the policy at the edge and
+                                  cloudflared does not require a JWT for routes using that application.
+                                type: boolean
                               policyRef:
                                 description: AccessPolicyRef points at an existing
                                   Cloudflare Access policy.
@@ -121,6 +128,9 @@ spec:
                           maxItems: 3
                           minItems: 1
                           type: array
+                          x-kubernetes-validations:
+                          - message: bypass is only supported in routed Access policies
+                            rule: self.all(binding, !has(binding.bypass) || !binding.bypass)
                       required:
                       - domains
                       - name
@@ -144,6 +154,13 @@ spec:
                         application. The policy ref shape stays shared with the legacy top-level
                         access.policyRef field. Supply policy references in a policies list.
                       properties:
+                        bypass:
+                          description: |-
+                            Bypass declares that the referenced policy must use Cloudflare's Bypass
+                            decision. It is supported for routed hostname defaults and prefixes.
+                            If verified, Cloudflare Access enforces the policy at the edge and
+                            cloudflared does not require a JWT for routes using that application.
+                          type: boolean
                         policyRef:
                           description: AccessPolicyRef points at an existing Cloudflare
                             Access policy.
@@ -610,6 +627,13 @@ spec:
                               application. The policy ref shape stays shared with the legacy top-level
                               access.policyRef field. Supply policy references in a policies list.
                             properties:
+                              bypass:
+                                description: |-
+                                  Bypass declares that the referenced policy must use Cloudflare's Bypass
+                                  decision. It is supported for routed hostname defaults and prefixes.
+                                  If verified, Cloudflare Access enforces the policy at the edge and
+                                  cloudflared does not require a JWT for routes using that application.
+                                type: boolean
                               policyRef:
                                 description: AccessPolicyRef points at an existing
                                   Cloudflare Access policy.

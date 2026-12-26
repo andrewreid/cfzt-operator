@@ -3,7 +3,7 @@ import { authorizesHostname, canonicalHostname, isID, isObject } from "./validat
 
 const legacyFields = ["Hostname", "Service"];
 const v2Fields = [...legacyFields, "OriginRequest"];
-const v3Fields = [...v2Fields, "Path", "AccessAppID"];
+const v3Fields = [...v2Fields, "Path", "AccessAppID", "AccessBypass"];
 const ingressPrefixSuffix = String.raw`(?:/[\s\S]*)?$`;
 const maxIngressPaths = 8;
 const maxIngressPathLength = 128;
@@ -17,12 +17,12 @@ function validDNSName(name) {
     name.split(".").every((part) => dnsLabel.test(part));
 }
 
-function validIPv4(value) {
+export function validIPv4(value) {
   const octets = value.split(".");
   return octets.length === 4 && octets.every((octet) => /^(?:0|[1-9][0-9]{0,2})$(?![\s\S])/.test(octet) && Number(octet) <= 255);
 }
 
-function validIPv6(value) {
+export function validIPv6(value) {
   if (!value.includes(":") || /[^a-fA-F0-9:.]/.test(value)) return false;
   return URL.canParse(`http://[${value}]`);
 }
@@ -104,6 +104,8 @@ export function configurationIngress(input, site, operation) {
     const hasOptions = Object.hasOwn(rule, "OriginRequest");
     const hasPath = Object.hasOwn(rule, "Path");
     const hasAccess = Object.hasOwn(rule, "AccessAppID");
+    const hasBypass = Object.hasOwn(rule, "AccessBypass");
+    if (hasBypass && (!hasAccess || rule.AccessBypass !== true)) throw new Fault("Invalid");
     if (index === rules.length - 1) {
       if (activeHostname || (Object.hasOwn(rule, "Hostname") && rule.Hostname !== "") ||
           rule.Service !== "http_status:404" || hasOptions || hasPath || hasAccess) {
@@ -119,6 +121,7 @@ export function configurationIngress(input, site, operation) {
       if ((!hasPath && !pathCount) || !isID(rule.AccessAppID) ||
           ["http_status:404", "http_status:503"].includes(rule.Service)) throw new Fault("Invalid");
       result.AccessAppID = rule.AccessAppID;
+      if (hasBypass) result.AccessBypass = true;
     }
     if (hasPath) {
       if (hostname.startsWith("*.") || pathCount === maxIngressPaths) throw new Fault("Invalid");

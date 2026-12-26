@@ -112,6 +112,8 @@ npm exec wrangler -- secret put ACCESS_TEAM_NAME
 npm exec wrangler -- secret put PUBLIC_BYPASS_POLICY_ID
 ```
 
+Conditional Bypass uses a routed policy binding marked `bypass: true` and needs no `PUBLIC_BYPASS_POLICY_ID` setting. Deploy the matching v0.6.1 Worker before applying the Exposure and Tunnel CRDs and upgrading the operator. The Worker verifies the live reusable policies before permitting ingress without a JWT for that application. [Conditional Bypass example](../docs/path-routing.md#allow-anonymous-access-from-australia)
+
 [Path routing guide](../docs/path-routing.md) · [Protected path publication](../docs/coordinator.md#protected-path-publication)
 
 ### Add a backup site

@@ -42,7 +42,7 @@ The health transport tests need a non-loopback interface and TCP 2001. For deplo
 
 ### Native path routing
 
-The default envtest suite covers CRD admission, ingress ordering, Access staging and per-path health. The isolated connector command above exercises exact and prefix matching and JWT enforcement with the pinned cloudflared version. The live lifecycle's `HostnamePathRouting` case uses real HTTP and private-CA HTTPS origins. It checks public responses and route health, then verifies Access challenges, audiences and ingress after changing and removing prefixes. Enable the case with `CF_SMOKE_FEATURES=1` as described below. [Path routing](path-routing.md)
+The default envtest suite covers CRD admission, ingress ordering, Access staging and per-path health. The isolated connector command above exercises exact and prefix matching and JWT enforcement with the pinned cloudflared version. The live lifecycle's `HostnamePathRouting` case uses real HTTP and private-CA HTTPS origins. It checks public responses and route health, verifies Access challenges, audiences and ingress after changing and removing prefixes, and exercises Australia-only Bypass and mixed Bypass and Allow policies. Enable the case with `CF_SMOKE_FEATURES=1` as described below. [Path routing](path-routing.md)
 
 ## Live Cloudflare tests
 
@@ -87,6 +87,8 @@ The coordinator smokes use the same `go test -tags=live ./test/live` invocation 
 | `TestSwitchover` | Set `CF_SMOKE_SWITCHOVER=1` and grant the source `switchover` permission. This case checks a rejected source endpoint. Verify a completed transfer with the connected two-site drill. [Planned switchover](switchover.md) |
 
 The tests attempt cleanup after failures. After interruption, inspect Kubernetes and Cloudflare for resources matching the run ID and attempt. Verify deletion of test DNS, Access and tunnels and release of the test group before removing the Worker and running `hack/live-cloudflare-local.sh delete-cluster`. `down` also stops Colima when the helper uses it. [Cleanup](operations.md#remove-resources-safely)
+
+For the disposable lifecycle fixture, the harness can clear stale registrations by connector client ID after the cloudflared DaemonSet and Pods have been absent for 60 seconds. The operator finalizes the tunnel deletion.
 
 ### Live smoke workflow
 

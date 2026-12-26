@@ -45,7 +45,7 @@ var _ = Describe("Protected native path publication", func() {
 			NewCloudflareClient: newFakeCloudflareClient(indexedClient, fakeCF)}
 		tunnels = &CloudflareTunnelReconciler{Base: base, APIReader: k8sClient}
 		exposures = &CloudflareExposureReconciler{Base: base, APIReader: k8sClient, SiteID: "path-site"}
-		policies = &CloudflareAccessPolicyReconciler{Base: base}
+		policies = &CloudflareAccessPolicyReconciler{Base: base, APIReader: k8sClient}
 	})
 
 	newExposure := func(name string, tunnel *cfztv1alpha1.CloudflareTunnel) *cfztv1alpha1.CloudflareExposure {
@@ -76,6 +76,338 @@ var _ = Describe("Protected native path publication", func() {
 		reconcileExposure(ctx, exposures, exposure)
 		return fetchExposure(ctx, exposure.Name)
 	}
+
+	It("verifies the named regional Bypass in a mixed policy list and blocks on confirmed live drift", func() {
+		const name = "path-access-conditional-bypass"
+		tunnel := readyTunnel(ctx, tunnels, name, name)
+		regional := createAccessPolicy(ctx, name, "")
+		regional.Spec.Decision = cloudflare.AccessDecisionBypass
+		regional.Spec.Rules.Include = []cfztv1alpha1.AccessRule{{GeoCountryCode: "AU"}}
+		Expect(k8sClient.Update(ctx, regional)).To(Succeed())
+		reconcileAccessPolicy(ctx, policies, regional.Name)
+		regional = fetchAccessPolicy(ctx, regional.Name)
+		allow := createAccessPolicy(ctx, name+"-allow", "")
+		reconcileAccessPolicy(ctx, policies, allow.Name)
+		allow = fetchAccessPolicy(ctx, allow.Name)
+		allowID := allow.Status.PolicyId
+		serviceAuth, err := fakeCF.AccessPolicies().Create(ctx, cloudflare.AccessPolicyInput{Decision: "non_identity"})
+		Expect(err).NotTo(HaveOccurred())
+		deny, err := fakeCF.AccessPolicies().Create(ctx, cloudflare.AccessPolicyInput{Decision: "deny"})
+		Expect(err).NotTo(HaveOccurred())
+
+		exposure := newExposure(name, tunnel)
+		exposure.Spec.Access.Policies = pathBindings(deny.ID)
+		exposure.Spec.Origin = exposure.Spec.Routes[0].Origin.DeepCopy()
+		exposure.Spec.Routes[0].Access.Policies = []cfztv1alpha1.AccessApplicationPolicyBinding{
+			{PolicyRef: cfztv1alpha1.AccessPolicyRef{UUID: allowID}},
+			{PolicyRef: cfztv1alpha1.AccessPolicyRef{Name: regional.Name}, Bypass: true},
+			{PolicyRef: cfztv1alpha1.AccessPolicyRef{UUID: serviceAuth.ID}},
+		}
+		sibling := exposure.Spec.Routes[0].DeepCopy()
+		sibling.Name, sibling.Match.PathPrefix = "sibling", "/other"
+		sibling.Access = nil
+		exposure.Spec.Routes = append(exposure.Spec.Routes, *sibling)
+		Expect(k8sClient.Create(ctx, exposure)).To(Succeed())
+
+		verification := &pendingRoutedAccess{AccessApplications: fakeCF.AccessApplications()}
+		factory := exposures.NewCloudflareClient
+		exposures.NewCloudflareClient = func(ctx context.Context, ref CredentialsRef) (cloudflare.Client, error) {
+			cfClient, err := factory(ctx, ref)
+			return routedAccessTestClient{Client: cfClient, applications: verification}, err
+		}
+		exposure = confirm(tunnel, exposure)
+		Expect(exposure.Status.Cloudflare.RoutesAccessReady).To(BeTrue())
+		Expect(verification.last.RecheckBypass).To(BeTrue())
+		Expect(verification.last.Applications).To(ContainElement(And(
+			HaveField("Domains", []string{exposure.Spec.Hostname + testNativePathAPIMatch}),
+			HaveField("PolicyUUIDs", []string{allowID, regional.Status.PolicyId, serviceAuth.ID}),
+			HaveField("BypassPolicyUUIDs", []string{regional.Status.PolicyId}),
+		)))
+		route := fetchRoute(tunnel, exposure)
+		Expect(route.AccessBypass).To(BeFalse())
+		Expect(route.AccessAppID).NotTo(BeEmpty())
+		Expect(route.PathOrigins).To(ConsistOf(
+			And(HaveField("Name", testNativePathAPIName), HaveField("AccessBypass", true), HaveField("AccessAppID", Not(BeEmpty()))),
+			And(HaveField("Name", "ready"), HaveField("AccessBypass", true), HaveField("AccessAppID", Not(BeEmpty()))),
+			And(HaveField("Name", sibling.Name), HaveField("AccessBypass", false), HaveField("AccessAppID", route.AccessAppID)),
+		))
+		Expect(pathApplicationAssignmentsMatch(route, exposure)).To(BeTrue())
+		for i := range route.PathOrigins {
+			if route.PathOrigins[i].Name == testNativePathAPIName {
+				route.PathOrigins[i].AccessBypass = false
+			}
+		}
+		Expect(pathApplicationAssignmentsMatch(route, exposure)).To(BeFalse())
+
+		By("retaining the approved ingress when the live verification request is unavailable")
+		verification.err = cloudflare.ErrUnavailable
+		_, err = exposures.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(exposure)})
+		Expect(err).To(MatchError(cloudflare.ErrUnavailable))
+		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare).To(Equal(exposure.Status.Cloudflare))
+		verification.err = nil
+
+		By("withdrawing approval if the live Bypass starts matching Everyone")
+		policyID := regional.Status.PolicyId
+		input := buildAccessPolicyInput(regional, desiredPolicyName(regional))
+		input.Include = []cloudflare.AccessRule{{Everyone: true}}
+		_, err = fakeCF.AccessPolicies().Update(ctx, policyID, input)
+		Expect(err).NotTo(HaveOccurred())
+		dnsWrites := fakeCF.DNSWriteCalls()
+		reconcileExposure(ctx, exposures, exposure)
+		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare.RoutesAccessReady).To(BeFalse())
+		reconcileTunnel(ctx, tunnels, tunnel.Name)
+		expectBlocked(tunnel, exposure)
+		reconcileExposure(ctx, exposures, exposure)
+		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare.RoutesAccessReady).To(BeFalse())
+		Expect(verification.last.RecheckBypass).To(BeFalse())
+
+		By("requiring a new full verification after valid rules return")
+		input.Include = []cloudflare.AccessRule{{GeoCountryCode: "AU"}}
+		_, err = fakeCF.AccessPolicies().Update(ctx, policyID, input)
+		Expect(err).NotTo(HaveOccurred())
+		reconcileExposure(ctx, exposures, exposure)
+		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare.RoutesAccessReady).To(BeTrue())
+		Expect(verification.last.RecheckBypass).To(BeFalse())
+		reconcileTunnel(ctx, tunnels, tunnel.Name)
+		Expect(fetchRoute(tunnel, exposure).AccessBlocked).To(BeFalse())
+		Expect(fakeCF.DNSWriteCalls()).To(Equal(dnsWrites))
+
+		By("requiring an explicit marker before changing an attached Allow policy to conditional Bypass")
+		allow.Spec.Decision = cloudflare.AccessDecisionBypass
+		allow.Spec.Rules.Include = []cfztv1alpha1.AccessRule{{GeoCountryCode: "NZ"}}
+		Expect(k8sClient.Update(ctx, allow)).To(Succeed())
+		reconcileAccessPolicy(ctx, policies, allow.Name)
+		Expect(meta.FindStatusCondition(fetchAccessPolicy(ctx, allow.Name).Status.Conditions, ConditionReady).Reason).To(Equal(reasonConditionalBypassReference))
+		liveAllow, err := fakeCF.AccessPolicies().Get(ctx, allowID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(liveAllow.Decision).To(Equal(testDecisionAllow))
+
+		exposure = fetchExposure(ctx, exposure.Name)
+		priorHash := exposure.Status.Cloudflare.RoutesAccessHash
+		exposure.Spec.Routes[0].Access.Policies[0].Bypass = true
+		Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
+		waitForIndexedTunnelExposures(ctx, tunnels, tunnel.Name, exposure)
+		reconcileTunnel(ctx, tunnels, tunnel.Name)
+		expectBlocked(tunnel, exposure)
+		reconcileExposure(ctx, exposures, exposure)
+		reconcileAccessPolicy(ctx, policies, allow.Name)
+		reconcileExposure(ctx, exposures, exposure)
+		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare.RoutesAccessReady).To(BeTrue())
+		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare.RoutesAccessHash).NotTo(Equal(priorHash))
+		Expect(verification.last.RecheckBypass).To(BeFalse())
+		Expect(verification.last.Applications).To(ContainElement(HaveField("BypassPolicyUUIDs", []string{allowID, policyID})))
+		reconcileTunnel(ctx, tunnels, tunnel.Name)
+		Expect(fetchRoute(tunnel, exposure).AccessBlocked).To(BeFalse())
+
+		By("refusing a managed update that would change the attached policy to Everyone")
+		regional.Spec.Rules.Include = []cfztv1alpha1.AccessRule{{Everyone: true}}
+		Expect(k8sClient.Update(ctx, regional)).To(Succeed())
+		reconcileAccessPolicy(ctx, policies, regional.Name)
+		currentPolicy := fetchAccessPolicy(ctx, regional.Name)
+		Expect(meta.FindStatusCondition(currentPolicy.Status.Conditions, ConditionReady).Reason).To(Equal(reasonConditionalBypassReference))
+		live, err := fakeCF.AccessPolicies().Get(ctx, policyID)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.Include).To(Equal([]cloudflare.AccessRule{{GeoCountryCode: "AU"}}))
+	})
+
+	DescribeTable("rejects conditional Bypass under a requireAccess profile", func(name string, hostnameDefault bool) {
+		tunnel := readyTunnel(ctx, tunnels, name, name)
+		exposure := newExposure(name, tunnel)
+		profile := &cfztv1alpha1.CloudflareExposureProfile{
+			Name: name, Namespace: exposure.Namespace, Spec: cfztv1alpha1.CloudflareExposureProfileSpec{RequireAccess: true},
+		}
+		Expect(k8sClient.Create(ctx, profile)).To(Succeed())
+		exposure.Spec.ProfileRef = &cfztv1alpha1.ExposureProfileRef{Name: name}
+		if hostnameDefault {
+			exposure.Spec.Access.Policies[0].Bypass = true
+		} else {
+			exposure.Spec.Routes[0].Access.Policies[0].Bypass = true
+		}
+		Expect(k8sClient.Create(ctx, exposure)).To(Succeed())
+		reconcileExposure(ctx, exposures, exposure)
+		current := fetchExposure(ctx, exposure.Name)
+		Expect(meta.FindStatusCondition(current.Status.Conditions, ConditionReady).Reason).To(Equal(ReasonProfileInvalid))
+		Expect(current.Status.Cloudflare.RoutesAccessReady).To(BeFalse())
+		Expect(fakeCF.AccessApplications().List(ctx, exposure.Spec.Hostname)).To(BeEmpty())
+	},
+		Entry("at a hostname default", "conditional-bypass-profile-default", true),
+		Entry("at a prefix", "conditional-bypass-profile-prefix", false),
+	)
+
+	DescribeTable("holds a widening policy update until the previous Bypass ingress is blocked", func(name string, pendingOpen bool) {
+		tunnel := readyTunnel(ctx, tunnels, name, name)
+		regional := createAccessPolicy(ctx, name, "")
+		regional.Spec.Decision = cloudflare.AccessDecisionBypass
+		regional.Spec.Rules.Include = []cfztv1alpha1.AccessRule{{GeoCountryCode: "AU"}}
+		Expect(k8sClient.Update(ctx, regional)).To(Succeed())
+		reconcileAccessPolicy(ctx, policies, regional.Name)
+		regional = fetchAccessPolicy(ctx, regional.Name)
+		exposure := newExposure(name, tunnel)
+		exposure.Spec.Routes[0].Access.Policies = []cfztv1alpha1.AccessApplicationPolicyBinding{
+			{PolicyRef: cfztv1alpha1.AccessPolicyRef{Name: regional.Name}, Bypass: true},
+		}
+		Expect(k8sClient.Create(ctx, exposure)).To(Succeed())
+		waitForIndexedTunnelExposures(ctx, tunnels, tunnel.Name, exposure)
+		reconcileTunnel(ctx, tunnels, tunnel.Name)
+		reconcileExposure(ctx, exposures, exposure)
+		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare.RoutesAccessReady).To(BeTrue())
+
+		factory := tunnels.NewCloudflareClient
+		if pendingOpen {
+			tunnels.NewCloudflareClient = publicationTestCloudflareClient(fakeCF, func(scope context.Context, id string, config cloudflare.TunnelConfiguration) error {
+				Expect(fakeCF.Configurations().Update(scope, id, config)).To(Succeed())
+				return cloudflare.ErrUnavailable
+			})
+			_, err := tunnels.Reconcile(ctx, ctrl.Request{Name: tunnel.Name})
+			Expect(errors.Is(err, cloudflare.ErrUnavailable)).To(BeTrue(), "%v", err)
+			Expect(fetchRoute(tunnel, exposure).AccessBlocked).To(BeTrue())
+		} else {
+			reconcileTunnel(ctx, tunnels, tunnel.Name)
+			Expect(fetchRoute(tunnel, exposure).AccessBlocked).To(BeFalse())
+		}
+
+		exposure = fetchExposure(ctx, exposure.Name)
+		exposure.Spec.Routes[0].Access.Policies = pathBindings(testUUID2)
+		Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
+		waitForIndexedTunnelExposures(ctx, tunnels, tunnel.Name, exposure)
+		// The approval may already be gone before the tunnel confirms the 503.
+		reconcileExposure(ctx, exposures, exposure)
+		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare.RoutesAccessReady).To(BeFalse())
+		regional.Spec.Rules.Include = []cfztv1alpha1.AccessRule{{Everyone: true}}
+		Expect(k8sClient.Update(ctx, regional)).To(Succeed())
+		reconcileAccessPolicy(ctx, policies, regional.Name)
+		Expect(meta.FindStatusCondition(fetchAccessPolicy(ctx, regional.Name).Status.Conditions, ConditionReady).Reason).To(Equal(reasonConditionalBypassReference))
+		live, err := fakeCF.AccessPolicies().Get(ctx, regional.Status.PolicyId)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.Include).To(Equal([]cloudflare.AccessRule{{GeoCountryCode: "AU"}}))
+
+		By("allowing the policy edit once closed ingress is confirmed, even while the old app exists")
+		tunnels.NewCloudflareClient = factory
+		reconcileTunnel(ctx, tunnels, tunnel.Name)
+		expectBlocked(tunnel, exposure)
+		reconcileAccessPolicy(ctx, policies, regional.Name)
+		Expect(meta.FindStatusCondition(fetchAccessPolicy(ctx, regional.Name).Status.Conditions, ConditionReady).Status).To(Equal(metav1.ConditionTrue))
+		live, err = fakeCF.AccessPolicies().Get(ctx, regional.Status.PolicyId)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.Include).To(Equal([]cloudflare.AccessRule{{Everyone: true}}))
+	},
+		Entry("with accepted ingress", "bypass-removal-accepted", false),
+		Entry("after an ambiguous opening write", "bypass-removal-pending", true),
+	)
+
+	It("holds an unrestricted Bypass edit on the standby until the primary detaches the shared policy", func() {
+		const name = "bypass-shared-policy"
+		const peerSite = "peer-bypass-site"
+		tunnel := readyTunnel(ctx, tunnels, name, name)
+		regional := createAccessPolicy(ctx, name, "")
+		regional.Spec.Decision = cloudflare.AccessDecisionBypass
+		regional.Spec.Rules.Include = []cfztv1alpha1.AccessRule{{GeoCountryCode: "AU"}}
+		Expect(k8sClient.Update(ctx, regional)).To(Succeed())
+		reconcileAccessPolicy(ctx, policies, regional.Name)
+		regional = fetchAccessPolicy(ctx, regional.Name)
+		allow := createAccessPolicy(ctx, name+"-allow", "")
+		reconcileAccessPolicy(ctx, policies, allow.Name)
+		allow = fetchAccessPolicy(ctx, allow.Name)
+		exposure := newExposure(name, tunnel)
+		exposure.Spec.Failover = &cfztv1alpha1.FailoverSpec{Group: name, LeaseSeconds: 60}
+		exposure.Spec.Routes[0].Access.Policies = []cfztv1alpha1.AccessApplicationPolicyBinding{
+			{PolicyRef: cfztv1alpha1.AccessPolicyRef{Name: regional.Name}, Bypass: true},
+			{PolicyRef: cfztv1alpha1.AccessPolicyRef{UUID: allow.Status.PolicyId}},
+		}
+		Expect(k8sClient.Create(ctx, exposure)).To(Succeed())
+
+		// The peer reconciles against a separate API server. Only its Cloudflare
+		// state is visible to the Kubernetes controller under test.
+		peer, err := fakeCF.Tunnels().Create(ctx, cloudflare.CreateTunnelInput{Name: peerSite})
+		Expect(err).NotTo(HaveOccurred())
+		peerScope := exposureScope(exposure, peer.ID)
+		peerScope.UID = "peer-exposure-uid"
+		peerCtx := cloudflare.WithScope(ctx, peerScope)
+		lease, err := fakeCF.Failover().Decide(peerCtx, cloudflare.FailoverInput{
+			SiteID: peerSite, Policy: string(cfztv1alpha1.PromotionAutomatic), LeaseSeconds: 60,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(lease.Action).To(Equal(cloudflare.FailoverAcquire))
+		peerScope.Generation = lease.Generation
+		peerCtx = cloudflare.WithScope(ctx, peerScope)
+		owner := exposureOwner(exposure)
+		appInput := cloudflare.AccessApplicationInput{
+			Name: "peer-api-cfzt", Domains: []string{exposure.Spec.Hostname + testNativePathAPIMatch},
+			PolicyUUIDs: []string{regional.Status.PolicyId, allow.Status.PolicyId}, Tags: owner.Tags(),
+		}
+		app, err := fakeCF.AccessApplications().Create(peerCtx, appInput)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = fakeCF.DNSRecords().Create(peerCtx, cloudflare.DNSRecordInput{
+			ZoneID: pathAccessZone, Name: exposure.Spec.Hostname, Type: testCNAMERecordType,
+			Content: peer.ID + ".cfargotunnel.com", Proxied: true, Comment: owner.Comment(),
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fakeCF.AccessApplications().Verify(peerCtx, cloudflare.AccessApplicationVerification{
+			Applications: []cloudflare.AccessApplicationExpectation{{ID: app.ID, Domains: appInput.Domains,
+				PolicyUUIDs: appInput.PolicyUUIDs, BypassPolicyUUIDs: []string{regional.Status.PolicyId}}},
+		})).To(Succeed())
+		Expect(fakeCF.Configurations().Update(ctx, peer.ID, cloudflare.TunnelConfiguration{Ingress: []cloudflare.IngressRule{
+			{Hostname: exposure.Spec.Hostname, Path: cloudflare.IngressPath(testNativePathAPIMatch, false), Service: "http://api.svc:80", AccessAppID: app.ID, AccessBypass: true},
+			{Hostname: exposure.Spec.Hostname, Service: tunnelconfig.CatchAllService},
+			{Service: tunnelconfig.CatchAllService},
+		}})).To(Succeed())
+
+		exposure = confirm(tunnel, exposure)
+		expectBlocked(tunnel, exposure)
+		Expect(exposure.Status.Failover.LeaseOwner).To(Equal(peerSite))
+		Expect(exposure.Status.Cloudflare.AccessApplications).To(BeEmpty())
+
+		By("requiring detachment before converting an unmarked Allow binding to Bypass")
+		allow.Spec.Decision = cloudflare.AccessDecisionBypass
+		allow.Spec.Rules.Include = []cfztv1alpha1.AccessRule{{GeoCountryCode: "NZ"}}
+		Expect(k8sClient.Update(ctx, allow)).To(Succeed())
+		reconcileAccessPolicy(ctx, policies, allow.Name)
+		Expect(meta.FindStatusCondition(fetchAccessPolicy(ctx, allow.Name).Status.Conditions, ConditionReady)).To(And(
+			HaveField("Reason", reasonConditionalBypassReference), HaveField("Message", ContainSubstring("wait for the primary to detach the policy")),
+		))
+
+		By("restoring the marked conditional policy while the shared app stays attached")
+		regional.Spec.Decision = testDecisionAllow
+		Expect(k8sClient.Update(ctx, regional)).To(Succeed())
+		reconcileAccessPolicy(ctx, policies, regional.Name)
+		live, err := fakeCF.AccessPolicies().Get(ctx, regional.Status.PolicyId)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.Decision).To(Equal(testDecisionAllow))
+		regional = fetchAccessPolicy(ctx, regional.Name)
+		regional.Spec.Decision = cloudflare.AccessDecisionBypass
+		Expect(k8sClient.Update(ctx, regional)).To(Succeed())
+		reconcileAccessPolicy(ctx, policies, regional.Name)
+		regional = fetchAccessPolicy(ctx, regional.Name)
+		Expect(meta.FindStatusCondition(regional.Status.Conditions, ConditionReady).Status).To(Equal(metav1.ConditionTrue))
+		live, err = fakeCF.AccessPolicies().Get(ctx, regional.Status.PolicyId)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.Decision).To(Equal(cloudflare.AccessDecisionBypass))
+
+		exposure.Spec.Routes[0].Access.Policies = pathBindings(testUUID2)
+		Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
+		regional.Spec.Rules.Include = []cfztv1alpha1.AccessRule{{Everyone: true}}
+		Expect(k8sClient.Update(ctx, regional)).To(Succeed())
+		reconcileAccessPolicy(ctx, policies, regional.Name)
+		Expect(meta.FindStatusCondition(fetchAccessPolicy(ctx, regional.Name).Status.Conditions, ConditionReady)).To(And(
+			HaveField("Reason", reasonConditionalBypassReference), HaveField("Message", ContainSubstring("shared Access applications")),
+		))
+		live, err = fakeCF.AccessPolicies().Get(ctx, regional.Status.PolicyId)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.Include).To(Equal([]cloudflare.AccessRule{{GeoCountryCode: "AU"}}))
+
+		Expect(fakeCF.Configurations().Update(ctx, peer.ID, cloudflare.TunnelConfiguration{Ingress: []cloudflare.IngressRule{
+			{Hostname: exposure.Spec.Hostname, Service: cloudflare.UnavailableService},
+			{Service: tunnelconfig.CatchAllService},
+		}})).To(Succeed())
+		appInput.PolicyUUIDs = []string{testUUID2}
+		_, err = fakeCF.AccessApplications().Update(peerCtx, app.ID, appInput)
+		Expect(err).NotTo(HaveOccurred())
+		reconcileAccessPolicy(ctx, policies, regional.Name)
+		Expect(meta.FindStatusCondition(fetchAccessPolicy(ctx, regional.Name).Status.Conditions, ConditionReady).Status).To(Equal(metav1.ConditionTrue))
+		live, err = fakeCF.AccessPolicies().Get(ctx, regional.Status.PolicyId)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.Include).To(Equal([]cloudflare.AccessRule{{Everyone: true}}))
+	})
 
 	It("waits for current blocked ingress and edge verification before approving path application assignments", func() {
 		const name = "path-access-verified"
@@ -615,12 +947,16 @@ func (c routedAccessTestClient) AccessApplications() cloudflare.AccessApplicatio
 type pendingRoutedAccess struct {
 	cloudflare.AccessApplications
 	pending     bool
+	err         error
 	last        cloudflare.AccessApplicationVerification
 	afterVerify func()
 }
 
 func (a *pendingRoutedAccess) Verify(ctx context.Context, expected cloudflare.AccessApplicationVerification) error {
 	a.last = expected
+	if a.err != nil {
+		return a.err
+	}
 	if a.pending {
 		return cloudflare.ErrAccessPending
 	}

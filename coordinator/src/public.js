@@ -1,9 +1,10 @@
-import { accessChallengesReady } from "./access-propagation.js";
+import { accessChallengesReady, validAccessDecision } from "./access-propagation.js";
 import { api, list } from "./api.js";
+import { conditionalBypassRules, sharedBypassPolicyPrefix } from "./bypass-policy.js";
 import { validIngressLiteral } from "./configurations.js";
 import { Fault } from "./fault.js";
 import { policies } from "./policies.js";
-import { routeAccessKey, validAccessAud, validAccessTeam } from "./route-access.js";
+import { readRouteBypass, routeAccessKey, routeBypassKey, routeBypassStateKey, validAccessAud, validAccessTeam } from "./route-access.js";
 import { requireTunnel } from "./tunnels.js";
 import { authorizesHostname, canonicalHostname, isID, isObject } from "./validation.js";
 
@@ -366,22 +367,26 @@ function validProtectedApp(app, owner) {
     && app.policies.every((policy) => isID(policy?.id));
 }
 
-async function protectedApps(storage, env, owner, appIDs) {
+async function protectedApps(storage, env, owner, appIDs, missingCode = "AccessPending") {
   const apps = await appsAt(env, owner.hostname, true);
   const remaining = new Set(appIDs);
   for (const app of apps) {
     if (!remaining.delete(app.id) || !validProtectedApp(app, owner)
       || !await knownOwnerMatches(storage, owner, "app", app.id)) throw new Fault("Conflict");
   }
-  if (remaining.size) throw new Fault("AccessPending");
+  if (remaining.size) throw new Fault(missingCode);
   return apps;
 }
 
-function settled(value) {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)) return false;
+function accessTimestamp(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$(?![\s\S])/.test(value)) return false;
   const time = Date.parse(value);
-  return Number.isFinite(time) && time <= Date.now() - accessSettleMs
-    && new Date(time).toISOString().slice(0, 19) === value.slice(0, 19);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 19) === value.slice(0, 19) ? time : false;
+}
+
+function settled(value) {
+  const time = accessTimestamp(value);
+  return time !== false && time <= Date.now() - accessSettleMs;
 }
 
 async function verifyStagedAccess(storage, env, owner, appIDs, createdOn, authorizeProbe) {
@@ -425,13 +430,14 @@ function applicationPolicies(input, publicPolicyID) {
 }
 
 function verifyApplicationInput(input, owner, publicPolicyID) {
-  if (!isObject(input) || Object.keys(input).some((field) => field !== "Applications") ||
+  if (!isObject(input) || Object.keys(input).some((field) => !["Applications", "RecheckBypass"].includes(field)) ||
+      (Object.hasOwn(input, "RecheckBypass") && input.RecheckBypass !== true) ||
       !Array.isArray(input.Applications) || !input.Applications.length || input.Applications.length > 9 ||
       owner.hostname.startsWith("*.")) throw new Fault("Invalid");
   const expected = new Map();
   const destinations = new Set();
   for (const app of input.Applications) {
-    if (!isObject(app) || Object.keys(app).some((field) => !["ID", "Domains", "PolicyUUIDs", "Public"].includes(field)) ||
+    if (!isObject(app) || Object.keys(app).some((field) => !["ID", "Domains", "PolicyUUIDs", "Public", "BypassPolicyUUIDs"].includes(field)) ||
         !isID(app.ID) || expected.has(app.ID) || !Array.isArray(app.Domains) || !app.Domains.length || app.Domains.length > 3) {
       throw new Fault("Invalid");
     }
@@ -445,16 +451,87 @@ function verifyApplicationInput(input, owner, publicPolicyID) {
     const policyIDs = applicationPolicies(app, publicPolicyID);
     if (new Set(policyIDs).size !== policyIDs.length) throw new Fault("Invalid");
     if (app.Public !== true && policyIDs.includes(publicPolicyID)) throw new Fault("Conflict");
-    expected.set(app.ID, {domains: app.Domains, policyIDs, public: app.Public === true});
+    const bypass = Object.hasOwn(app, "BypassPolicyUUIDs") ? app.BypassPolicyUUIDs : [];
+    if (!Array.isArray(bypass) || new Set(bypass).size !== bypass.length ||
+        bypass.some((id) => !policyIDs.includes(id)) || (Object.hasOwn(app, "BypassPolicyUUIDs") && (!bypass.length || app.Public === true))) {
+      throw new Fault("Invalid");
+    }
+    expected.set(app.ID, {domains: app.Domains, policyIDs, public: app.Public === true, bypass});
   }
+  if (input.RecheckBypass && ![...expected.values()].some((app) => app.bypass.length)) throw new Fault("Invalid");
   return expected;
 }
 
 function matchesVerifiedApplication(app, expected, owner) {
+  if (!validProtectedApp(app, owner)) return false;
+  if (expected.bypass.length && app.policies.length > 1) {
+    const order = app.policies.map((policy) => policy.precedence);
+    if (order.some((value) => !Number.isSafeInteger(value) || value < 0) || new Set(order).size !== order.length) return false;
+  }
   const actual = appResult(app, owner.hostname);
   const domains = allDomains(app);
-  return validProtectedApp(app, owner) && domains.length === expected.domains.length &&
+  return domains.length === expected.domains.length &&
     domains.every((domain) => expected.domains.includes(domain)) && sameArray(actual.PolicyUUIDs, expected.policyIDs);
+}
+
+async function requiredRead(env, path) {
+  try {
+    const result = await api(env, path);
+    if (!isObject(result)) throw new Fault("Conflict");
+    return result;
+  } catch (error) {
+    if (error instanceof Fault && error.code === "NotFound") throw new Fault("Conflict");
+    throw error;
+  }
+}
+
+async function verifiedBypassPolicies(env, reads, app, expected, recheck) {
+  const results = await Promise.all(expected.policyIDs.map(async (id) => {
+    if (!reads.has(id)) reads.set(id, requiredRead(env, `/accounts/${env.ACCOUNT_ID}/access/policies/${id}`));
+    const policy = await reads.get(id);
+    const decision = policy.decision;
+    const attached = app.policies.find((entry) => entry.id === id);
+    if (policy.id !== id || (policy.reusable !== undefined && policy.reusable !== true) || !validAccessDecision(decision) ||
+        (Object.hasOwn(attached, "decision") && attached.decision !== decision) ||
+        (decision === "bypass") !== expected.bypass.includes(id)) throw new Fault("Conflict");
+    if (decision !== "bypass") return {id, decision};
+    const groups = conditionalBypassRules(policy);
+    if (!groups || accessTimestamp(policy.updated_at) === false) throw new Fault("Conflict");
+    if (!recheck && !settled(policy.updated_at)) throw new Fault("AccessPending");
+    return {id, decision, updatedAt: policy.updated_at, groups};
+  }));
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(results)));
+  const signature = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return { policies: results.map(({id, decision}) => ({id, decision})), signature };
+}
+
+function bypassSnapshot(owner, app, expected, signature) {
+  const domains = expected.get(app.id).domains;
+  const excludedDomains = [...expected.entries()].filter(([id]) => id !== app.id).flatMap(([, other]) => other.domains)
+    .filter((domain) => domains.some((covered) => domain.startsWith(`${covered}/`)));
+  return {owner, domains: [...domains].sort(), excludedDomains: excludedDomains.sort(), appUpdatedAt: app.updated_at, signature};
+}
+
+function matchingBypassSnapshot(saved, desired) {
+  return isID(saved?.epoch) && saved.owner && sameOwner(saved.owner, desired.owner) &&
+    saved.appUpdatedAt === desired.appUpdatedAt && saved.signature === desired.signature &&
+    Array.isArray(saved.domains) && sameArray(saved.domains, desired.domains) &&
+    Array.isArray(saved.excludedDomains) && sameArray(saved.excludedDomains, desired.excludedDomains);
+}
+
+async function verifyActiveBypass(storage, env, owner, tunnelID, expected) {
+  const apps = await protectedApps(storage, env, owner, [...expected.keys()], "Conflict");
+  const reads = new Map();
+  await Promise.all(apps.map(async (app) => {
+    const wanted = expected.get(app.id);
+    if (!matchesVerifiedApplication(app, wanted, owner)) throw new Fault("Conflict");
+    if (!wanted.bypass.length) return;
+    const live = await requiredRead(env, `${appPath(env)}/${app.id}`);
+    if (live.id !== app.id || !matchesVerifiedApplication(live, wanted, owner)) throw new Fault("Conflict");
+    const {signature} = await verifiedBypassPolicies(env, reads, live, wanted, true);
+    const proof = await readRouteBypass(storage, tunnelID, owner.hostname, app.id);
+    if (!matchingBypassSnapshot(proof, bypassSnapshot(owner, live, expected, signature))) throw new Fault("Conflict");
+  }));
 }
 
 async function verifyPublishedRecord(storage, env, owner, tunnelID) {
@@ -478,37 +555,58 @@ async function verifyPublishedAccess(storage, env, req, site, beforeWrite) {
   const expected = verifyApplicationInput(req.Input, owner, env.PUBLIC_BYPASS_POLICY_ID);
   const tunnel = await requireTunnel(storage, env, requireID(req.Scope.TunnelID), site);
   const scopedEnv = {...env, cfDeadline: Math.min(env.cfDeadline ?? Infinity, env.cfPublicationDeadline ?? Infinity)};
+  if (req.Input.RecheckBypass) {
+    await verifyActiveBypass(storage, scopedEnv, owner, tunnel.ID, expected);
+    return null;
+  }
   await verifyPublishedRecord(storage, scopedEnv, owner, tunnel.ID);
   await checkWildcardOverlap(scopedEnv, owner.hostname);
   if ([...expected.values()].some((app) => app.public)) await verifiedPublicPolicy(scopedEnv);
   const apps = await protectedApps(storage, scopedEnv, owner, [...expected.keys()]);
+  const reads = new Map();
   const currentApps = await Promise.all(apps.map(async (app) => {
     const wanted = expected.get(app.id);
     if (!matchesVerifiedApplication(app, wanted, owner)) throw new Fault("Conflict");
     if (!settled(app.updated_at)) throw new Fault("AccessPending");
     const live = await readOrMissing(scopedEnv, `${appPath(scopedEnv)}/${app.id}`);
     if (!live || live.updated_at !== app.updated_at) throw new Fault("AccessPending");
+    const bypass = wanted.bypass.length > 0;
     if (live.id !== app.id || !matchesVerifiedApplication(live, wanted, owner) ||
-        (!wanted.public && !validAccessAud(live.aud))) throw new Fault("Conflict");
-    return {...live, domains: allDomains(live), public: wanted.public};
+        (!wanted.public && !bypass && !validAccessAud(live.aud))) throw new Fault("Conflict");
+    const verified = bypass ? await verifiedBypassPolicies(scopedEnv, reads, live, wanted, false) : undefined;
+    return {...live, domains: allDomains(live), public: wanted.public, verifiedBypass: bypass,
+      ...(verified && {policies: verified.policies, signature: verified.signature})};
   }));
   let observedTeam;
   const ready = await accessChallengesReady(scopedEnv, owner.hostname, currentApps, async () => true, {
     observeTeam: (team) => { observedTeam = team; }, probePrefixes: true, rejectUnmanagedBypass: true,
   });
   if (!ready) throw new Fault("AccessPending");
+  const protectedAppsForIngress = currentApps.filter((app) => !app.public && !app.verifiedBypass);
   const configuredTeam = env.ACCESS_TEAM_NAME;
   if (configuredTeam !== undefined && (!validAccessTeam(configuredTeam) || observedTeam && observedTeam !== configuredTeam)) {
     throw new Fault("Conflict");
   }
   const teamName = configuredTeam ?? observedTeam ?? await storage.get("access-team-name");
-  const protectedAppsForIngress = currentApps.filter((app) => !app.public);
   if (protectedAppsForIngress.length && !validAccessTeam(teamName)) throw new Fault("AccessPending");
   const writes = Object.fromEntries(protectedAppsForIngress.map((app) => [
     routeAccessKey(tunnel.ID, owner.hostname, app.id), {aud: app.aud, domains: app.domains, teamName},
   ]));
+  for (const app of currentApps.filter((app) => app.verifiedBypass)) {
+    const stateKey = routeBypassStateKey(owner.hostname, app.id);
+    const saved = await storage.get(stateKey);
+    const desired = bypassSnapshot(owner, app, expected, app.signature);
+    const epoch = matchingBypassSnapshot(saved, desired) ? saved.epoch : crypto.randomUUID();
+    if (epoch !== saved?.epoch) writes[stateKey] = {...desired, epoch};
+    writes[routeBypassKey(tunnel.ID, owner.hostname, app.id)] = epoch;
+    if (owner.group) {
+      for (const {id, decision} of app.policies) writes[`${sharedBypassPolicyPrefix(id)}${app.id}`] = decision;
+    }
+  }
   if (observedTeam) writes["access-team-name"] = observedTeam;
   await beforeWrite();
+  const oldBypass = currentApps.filter((app) => !app.verifiedBypass).map((app) => routeBypassStateKey(owner.hostname, app.id));
+  if (oldBypass.length) await storage.delete(oldBypass);
   if (Object.keys(writes).length) await storage.put(writes);
   return null;
 }
@@ -566,7 +664,8 @@ function applicationBody(input, owner, publicPolicyID) {
   return {
     name: input.Name, domain: input.Domains[0], type: "self_hosted", tags,
     destinations: input.Domains.map((uri) => ({ type: "public", uri })),
-    policies: policyIDs.map((id, precedence) => ({ id, precedence })),
+    // Cloudflare expects one-based precedence for reusable policy links.
+    policies: policyIDs.map((id, index) => ({ id, precedence: index + 1 })),
   };
 }
 
@@ -601,6 +700,7 @@ async function accessApplications(storage, env, req, site, beforeWrite) {
     if (isDelete) {
       await beforeWrite();
       await rememberResource(storage, owner, "app", id);
+      await storage.delete(routeBypassStateKey(owner.hostname, id));
       await api(env, `${path}/${id}`, "DELETE");
       await forgetResource(storage, owner, "app", id);
       return null;
@@ -622,7 +722,10 @@ async function accessApplications(storage, env, req, site, beforeWrite) {
   await checkWildcardOverlap(env, owner.hostname);
   for (const tag of body.tags) await ensureTag(storage, env, tag, owner, beforeWrite);
   await beforeWrite();
-  if (id) await rememberResource(storage, owner, "app", id);
+  if (id) {
+    await rememberResource(storage, owner, "app", id);
+    await storage.delete(routeBypassStateKey(owner.hostname, id));
+  }
   const result = await api(env, isCreate ? path : `${path}/${id}`, isCreate ? "POST" : "PUT", body);
   if (!isID(result?.id) || id && result.id !== id) throw new Fault("Unavailable");
   await rememberResource(storage, owner, "app", result.id);

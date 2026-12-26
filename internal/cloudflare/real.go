@@ -805,7 +805,7 @@ func accessNewBody(in AccessApplicationInput) zero_trust.AccessApplicationNewPar
 	for idx, policyUUID := range policyUUIDs {
 		policies = append(policies, zero_trust.AccessApplicationNewParamsBodySelfHostedApplicationPoliciesAccessAppPolicyLink{
 			ID:         cf.F(policyUUID),
-			Precedence: cf.F(int64(idx)),
+			Precedence: cf.F(int64(idx + 1)),
 		})
 	}
 	return zero_trust.AccessApplicationNewParamsBodySelfHostedApplication{
@@ -825,7 +825,7 @@ func accessUpdateBody(in AccessApplicationInput) zero_trust.AccessApplicationUpd
 	for idx, policyUUID := range policyUUIDs {
 		policies = append(policies, zero_trust.AccessApplicationUpdateParamsBodySelfHostedApplicationPoliciesAccessAppPolicyLink{
 			ID:         cf.F(policyUUID),
-			Precedence: cf.F(int64(idx)),
+			Precedence: cf.F(int64(idx + 1)),
 		})
 	}
 	return zero_trust.AccessApplicationUpdateParamsBodySelfHostedApplication{

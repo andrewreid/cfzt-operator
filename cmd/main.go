@@ -218,7 +218,8 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.CloudflareAccessPolicyReconciler{
-		Base: newBase("cloudflareaccesspolicy-controller"),
+		Base:      newBase("cloudflareaccesspolicy-controller"),
+		APIReader: mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "cloudflareaccesspolicy")
 		os.Exit(1)

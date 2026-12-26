@@ -76,4 +76,4 @@ For cleanup plans, delete Exposures and TunnelRoutes before deleting their Tunne
 
 ## Upgrade the CRDs
 
-Deploy the matching coordinator first, then apply the CRDs before upgrading the operator. Path routing requires updated Exposure and Tunnel CRDs. Helm installs CRDs from `charts/cfzt-operator/crds/` and skips updates during `helm upgrade`. For migration from DNS leases, keep existing CRs, UIDs and status and follow the repository's coordinator migration procedure. [Upgrade procedure](../../../docs/install.md#upgrade)
+Deploy the matching coordinator first, then apply the CRDs before upgrading the operator. Path routing requires v0.6 or later. Conditional Bypass requires the v0.6.1 Worker, Exposure and Tunnel CRDs, and operator. Helm installs CRDs from `charts/cfzt-operator/crds/` and skips updates during `helm upgrade`. For migration from DNS leases, keep existing CRs, UIDs and status and follow the repository's coordinator migration procedure. [Upgrade procedure](../../../docs/install.md#upgrade)

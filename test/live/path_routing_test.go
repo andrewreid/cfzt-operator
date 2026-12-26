@@ -109,7 +109,9 @@ func runPathLifecycle(h *smokeHarness, tunnelID, defaultPolicyID string) {
 	version := waitPathIngress(h, reader, tunnelID, 0, wantIngress)
 	waitPublicPathResponses(h, publicHost, tlsName)
 
-	verifyProtectedPaths(h, reader, tunnelID, version, protectedName, protectedHost, defaultPolicyID,
+	version = verifyProtectedPaths(h, reader, tunnelID, version, protectedName, protectedHost, defaultPolicyID,
+		plainRoute, tlsRoute, plainIngress, tlsIngress, wantIngress)
+	verifyConditionalBypassPaths(h, reader, tunnelID, version, publicHost, tlsName, defaultPolicyID,
 		plainRoute, tlsRoute, plainIngress, tlsIngress, wantIngress)
 	waitPublicPathResponses(h, publicHost, tlsName)
 }
