@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -309,9 +310,16 @@ func (h *smokeHarness) localChartDir() (string, bool) {
 
 func (h *smokeHarness) deployEcho() {
 	h.t.Log("deploying echo workload")
-	labels := map[string]string{"app": echoName}
+	deploy, service := echoOriginFixtures(h.cfg.smokeNamespace, echoName)
+	h.createOrUpdate(deploy, func() {})
+	h.createOrUpdate(service, func() {})
+	h.waitDeploymentAvailable(h.cfg.smokeNamespace, echoName, echoReadyTimeout)
+}
+
+func echoOriginFixtures(namespace, name string) (*appsv1.Deployment, *corev1.Service) {
+	labels := map[string]string{"app": name}
 	deploy := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: echoName, Namespace: h.cfg.smokeNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: ptr(int32(1)),
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
@@ -328,10 +336,8 @@ func (h *smokeHarness) deployEcho() {
 			},
 		},
 	}
-	h.createOrUpdate(deploy, func() {})
-
 	service := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: echoName, Namespace: h.cfg.smokeNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec: corev1.ServiceSpec{
 			Selector: labels,
 			Ports: []corev1.ServicePort{{
@@ -341,8 +347,7 @@ func (h *smokeHarness) deployEcho() {
 			}},
 		},
 	}
-	h.createOrUpdate(service, func() {})
-	h.waitDeploymentAvailable(h.cfg.smokeNamespace, echoName, echoReadyTimeout)
+	return deploy, service
 }
 
 func (h *smokeHarness) createAccessPolicy() {
@@ -782,9 +787,9 @@ func (h *smokeHarness) waitAccessReadyAndChallenged(
 				allChallenged = false
 				continue
 			}
-			_ = resp.Body.Close()
 			lastResponses[path] = fmt.Sprintf("HTTP %d", resp.StatusCode)
-			audience, err := accessChallengeAudience(hostname, resp.StatusCode, resp.Header.Get("Location"))
+			audience, err := checkAccessChallengeResponse(hostname, resp)
+			_ = resp.Body.Close()
 			if err != nil {
 				return false, fmt.Errorf("request to Access path %s: %w", path, err)
 			}
@@ -839,6 +844,38 @@ func (h *smokeHarness) waitAccessReadyAndChallenged(
 	}
 	h.t.Logf("Cloudflare Access login challenges received for %v", paths)
 	return exposure
+}
+
+func checkAccessChallengeResponse(hostname string, resp *http.Response) (string, error) {
+	audience, err := accessChallengeAudience(hostname, resp.StatusCode, resp.Header.Get("Location"))
+	if err == nil {
+		return audience, nil
+	}
+
+	// Keep every anonymous 2xx terminal. Record only fixed classifications:
+	// Access and origin response data can include fixture and account details.
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	content := "other"
+	switch mediaType {
+	case "text/html", "text/plain", "application/json":
+		content = mediaType
+	}
+	const bodyLimit = 1024
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
+	payload := strings.TrimSpace(string(body))
+	bodyKind := "other"
+	switch {
+	case readErr != nil:
+		bodyKind = "read failed"
+	case len(body) > bodyLimit:
+		bodyKind = "over limit"
+	case payload == "":
+		bodyKind = "empty"
+	case strings.HasPrefix(payload, echoName+"-") && len(validation.IsDNS1123Label(payload)) == 0:
+		bodyKind = "echo workload hostname"
+	}
+	return "", fmt.Errorf("%w (content=%s, body=%s, cf-mitigated challenge=%t)",
+		err, content, bodyKind, resp.Header.Get("Cf-Mitigated") == "challenge")
 }
 
 func accessChallengeAudience(hostname string, status int, rawLocation string) (string, error) {

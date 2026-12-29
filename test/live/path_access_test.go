@@ -240,9 +240,8 @@ func waitPathChallenges(h *smokeHarness, hostname string, apps map[string]pathAc
 				last = fmt.Sprintf("%s request failed", challenge.path)
 				return false, nil
 			}
+			audience, err := checkAccessChallengeResponse(hostname, resp)
 			_ = resp.Body.Close()
-			rawLocation := resp.Header.Get("Location")
-			audience, err := accessChallengeAudience(hostname, resp.StatusCode, rawLocation)
 			if err != nil {
 				return false, fmt.Errorf("Access path %s: %w", challenge.path, err)
 			}
@@ -250,7 +249,7 @@ func waitPathChallenges(h *smokeHarness, hostname string, apps map[string]pathAc
 				last = fmt.Sprintf("%s returned HTTP %d without the expected Access challenge", challenge.path, resp.StatusCode)
 				return false, nil
 			}
-			location, _ := url.Parse(rawLocation)
+			location, _ := url.Parse(resp.Header.Get("Location"))
 			team := strings.TrimSuffix(strings.ToLower(location.Hostname()), ".cloudflareaccess.com")
 			if teamName != "" && teamName != team {
 				return false, errors.New("Access challenge team differs across paths")

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
@@ -20,8 +21,12 @@ import (
 	"github.com/cloudflare/cloudflare-go/v4/option"
 	"github.com/cloudflare/cloudflare-go/v4/shared"
 	"github.com/google/uuid"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -50,6 +55,8 @@ func runIdentityProviderLifecycle(h *smokeHarness, tunnelID string) {
 	provider, readable, err := discoverSmokeIdentityProvider(h.ctx, sdk, accessPath)
 	must(h.t, err, "discover an existing identity provider")
 	var profile *cfztv1alpha1.CloudflareExposureProfile
+	var origin *appsv1.Deployment
+	exposure := h.exposureObject(name, hostname, true)
 	if provider.ID != "" {
 		profile = &cfztv1alpha1.CloudflareExposureProfile{
 			Name: name,
@@ -60,6 +67,8 @@ func runIdentityProviderLifecycle(h *smokeHarness, tunnelID string) {
 			},
 		}
 		createFeatureObject(h, profile)
+		origin = createIdentitySmokeOrigin(h, echoName+"-"+name)
+		exposure.Spec.SourceRef.Name = origin.Name
 	}
 
 	h.t.Log("checking that an unknown identity provider prevents Access and DNS publication")
@@ -70,7 +79,6 @@ func runIdentityProviderLifecycle(h *smokeHarness, tunnelID string) {
 		h.waitDNSAbsent(ctx, "identity provider smoke CNAME", hostname, cleanupWaitTimeout)
 		h.waitAccessApplicationsAbsentFor(ctx, hostname, cleanupWaitTimeout)
 	})
-	exposure := h.exposureObject(name, hostname, true)
 	exposure.Spec.Access.Authentication = smokeAccessAuthentication(cfztv1alpha1.IdentityProviderRef{UUID: uuid.NewString()}, false)
 	createFeatureObject(h, exposure)
 	waitIdentitySmokeRejected(h, exposure, readable)
@@ -111,18 +119,79 @@ func runIdentityProviderLifecycle(h *smokeHarness, tunnelID string) {
 	challenges := []pathChallenge{{"/hostname", ""}, {"/admin/hostname", "/admin"}}
 	waitPathChallenges(h, hostname, apps, challenges)
 
-	h.t.Log("removing profile and application authentication and checking that Access stays enforced")
+	h.t.Log("stopping the dedicated origin before removing profile and application authentication")
+	updateFeatureObject(h, origin, func() { origin.Spec.Replicas = ptr(int32(0)) })
+	waitIdentitySmokeOrigin(h, origin, false)
 	updateFeatureObject(h, exposure, func() {
 		exposure.Spec.ProfileRef = nil
 		exposure.Spec.Access.Applications[1].Authentication = nil
 	})
 	restored := h.waitExposureReady(name, resourceReadyTimeout)
 	assertEqual(h.t, "CNAME ID after restoring account defaults", active.ID, restored.Status.Cloudflare.DnsRecordId)
+	current := h.waitDNSCNAME(h.ctx, "identity provider smoke CNAME after authentication reset", hostname, activeTarget, resourceReadyTimeout)
+	assertEqual(h.t, "active CNAME ID after authentication reset", active.ID, current.ID)
+	assertEqual(h.t, "active CNAME proxied after authentication reset", true, current.Proxied)
 	defaults := readIdentitySmokeApps(h, sdk, accessPath, hostname, login.Status.PolicyId, "", restored.Status.Cloudflare.AccessApplications)
 	for prefix, app := range apps {
 		assertEqual(h.t, "Access application ID after restoring account defaults", app.id, defaults[prefix].id)
 	}
+	// Use the same propagation floor as protected DNS publication. The origin
+	// stays offline until the edge proves both expected applications again.
+	select {
+	case <-time.After(30 * time.Second):
+	case <-h.ctx.Done():
+		h.t.Fatalf("waiting for Access authentication reset to propagate: %v", h.ctx.Err())
+	}
 	waitPathChallenges(h, hostname, defaults, challenges)
+
+	h.t.Log("restoring the dedicated origin and checking both Access challenges")
+	updateFeatureObject(h, origin, func() { origin.Spec.Replicas = ptr(int32(1)) })
+	waitIdentitySmokeOrigin(h, origin, true)
+	waitPathChallenges(h, hostname, defaults, challenges)
+}
+
+func createIdentitySmokeOrigin(h *smokeHarness, name string) *appsv1.Deployment {
+	h.t.Helper()
+	deployment, service := echoOriginFixtures(h.cfg.smokeNamespace, name)
+	readiness := &corev1.HTTPGetAction{Path: "/hostname", Port: intstr.FromInt32(service.Spec.Ports[0].Port)}
+	deployment.Spec.Template.Spec.Containers[0].ReadinessProbe = &corev1.Probe{
+		ProbeHandler:  corev1.ProbeHandler{HTTPGet: readiness},
+		PeriodSeconds: 1,
+	}
+	createFeatureObject(h, deployment)
+	createFeatureObject(h, service)
+	waitIdentitySmokeOrigin(h, deployment, true)
+	return deployment
+}
+
+func waitIdentitySmokeOrigin(h *smokeHarness, deployment *appsv1.Deployment, available bool) {
+	h.t.Helper()
+	inNamespace := client.InNamespace(deployment.Namespace)
+	h.waitFor(fmt.Sprintf("identity provider smoke origin availability=%t", available), echoReadyTimeout, func() (bool, error) {
+		var endpointSlices discoveryv1.EndpointSliceList
+		serviceLabel := client.MatchingLabels{discoveryv1.LabelServiceName: deployment.Name}
+		if err := h.k8s.List(h.ctx, &endpointSlices, inNamespace, serviceLabel); err != nil {
+			return false, h.fixtureError(err)
+		}
+		for _, slice := range endpointSlices.Items {
+			for _, endpoint := range slice.Endpoints {
+				if !available {
+					return false, nil
+				}
+				if endpoint.Conditions.Ready != nil && *endpoint.Conditions.Ready {
+					return true, nil
+				}
+			}
+		}
+		if available {
+			return false, nil
+		}
+		// A terminating Pod can still serve an established connection after its
+		// endpoint disappears. Wait for the Pods to be gone, too.
+		var pods corev1.PodList
+		err := h.k8s.List(h.ctx, &pods, inNamespace, client.MatchingLabels(deployment.Spec.Selector.MatchLabels))
+		return len(pods.Items) == 0, h.fixtureError(err)
+	})
 }
 
 type smokeIdentityProvider struct {

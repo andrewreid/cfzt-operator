@@ -3,7 +3,9 @@
 package live
 
 import (
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -61,4 +63,44 @@ func TestAccessChallenge(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("redacted response diagnostics", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, contentType, mitigated, body, diagnostic string
+			status                                         int
+		}{
+			{
+				name: "echo origin", status: http.StatusOK, contentType: "text/plain; charset=utf-8",
+				body: "smoke-echo-sensitive-pod\n", diagnostic: "content=text/plain, body=echo workload hostname, cf-mitigated challenge=false",
+			},
+			{
+				name: "Cloudflare challenge", status: http.StatusOK, contentType: "text/html; charset=utf-8",
+				mitigated: "challenge", body: "<html>sensitive challenge</html>",
+				diagnostic: "content=text/html, body=other, cf-mitigated challenge=true",
+			},
+			{
+				name: "unknown content type", status: http.StatusNoContent, contentType: "application/sensitive",
+				diagnostic: "content=other, body=empty, cf-mitigated challenge=false",
+			},
+			{
+				name: "large response", status: http.StatusPartialContent, body: strings.Repeat("sensitive", 1024),
+				diagnostic: "content=other, body=over limit, cf-mitigated challenge=false",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := strings.NewReader(tc.body)
+				response := &http.Response{StatusCode: tc.status, Header: make(http.Header), Body: io.NopCloser(body)}
+				response.Header.Set("Content-Type", tc.contentType)
+				response.Header.Set("Cf-Mitigated", tc.mitigated)
+				response.Header.Set("Location", validLogin+"&extra=sensitive")
+				result, err := checkAccessChallengeResponse(hostname, response)
+				if result != "" || err == nil || !strings.Contains(err.Error(), tc.diagnostic) || strings.Contains(err.Error(), "sensitive") {
+					t.Fatalf("unexpected response classification: challenged=%t error=%v", result != "", err)
+				}
+				if consumed := len(tc.body) - body.Len(); consumed > 1025 {
+					t.Fatalf("response diagnostics consumed %d bytes, want at most 1025", consumed)
+				}
+			})
+		}
+	})
 }
