@@ -83,7 +83,7 @@ var _ = Describe("Protected native path publication", func() {
 		fakeCF.AddIdentityProvider(testUUID1, testKanidmName)
 		fakeCF.AddIdentityProvider(testUUID2, testOtherIDP)
 		profile := &cfztv1alpha1.CloudflareExposureProfile{
-			Name: name, Namespace: exposureTestNamespace,
+			Name: name,
 			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
 				Access: &cfztv1alpha1.ExposureProfileAccess{
 					Authentication: testAuthentication(cfztv1alpha1.IdentityProviderRef{Name: testKanidmName}, true),
@@ -308,7 +308,7 @@ var _ = Describe("Protected native path publication", func() {
 		tunnel := readyTunnel(ctx, tunnels, name, name)
 		exposure := newExposure(name, tunnel)
 		profile := &cfztv1alpha1.CloudflareExposureProfile{
-			Name: name, Namespace: exposure.Namespace, Spec: cfztv1alpha1.CloudflareExposureProfileSpec{RequireAccess: true},
+			Name: name, Spec: cfztv1alpha1.CloudflareExposureProfileSpec{RequireAccess: true},
 		}
 		Expect(k8sClient.Create(ctx, profile)).To(Succeed())
 		exposure.Spec.ProfileRef = &cfztv1alpha1.ExposureProfileRef{Name: name}
@@ -820,7 +820,7 @@ var _ = Describe("Protected native path publication", func() {
 		}
 		if profiled {
 			profile := &cfztv1alpha1.CloudflareExposureProfile{
-				Name: name, Namespace: exposure.Namespace, Spec: cfztv1alpha1.CloudflareExposureProfileSpec{RequireAccess: true},
+				Name: name, Spec: cfztv1alpha1.CloudflareExposureProfileSpec{RequireAccess: true},
 			}
 			Expect(k8sClient.Create(ctx, profile)).To(Succeed())
 			exposure.Spec.ProfileRef = &cfztv1alpha1.ExposureProfileRef{Name: profile.Name}
@@ -969,7 +969,7 @@ var _ = Describe("Protected native path publication", func() {
 			PolicyRef: cfztv1alpha1.AccessPolicyRef{Name: name},
 		}}
 		profile := &cfztv1alpha1.CloudflareExposureProfile{
-			Name: name, Namespace: exposure.Namespace,
+			Name: name,
 			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
 				Origin: &cfztv1alpha1.ExposureProfileOrigin{Timeouts: &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: time.Second}}},
 			},
@@ -996,7 +996,7 @@ var _ = Describe("Protected native path publication", func() {
 		tunnel := readyTunnel(ctx, tunnels, name, name)
 		exposure := newExposure(name, tunnel)
 		profile := &cfztv1alpha1.CloudflareExposureProfile{
-			Name: name, Namespace: exposure.Namespace,
+			Name: name,
 			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
 				Origin: &cfztv1alpha1.ExposureProfileOrigin{
 					Timeouts: &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: time.Second}},

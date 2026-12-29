@@ -341,14 +341,13 @@ kubectl annotate cfe jellyfin -n media \
 
 ## Profile with Access and origin requirements
 
-For HTTPS Exposures in `media`, set `spec.profileRef.name: private-media`, provide an HTTPS origin, and bind an Access application covering the bare hostname.
+For HTTPS Exposures in any namespace, set `spec.profileRef.name: private-media`, provide an HTTPS origin, and bind an Access application covering the bare hostname.
 
 ```yaml
 apiVersion: cfzt.reid.ee/v1alpha1
 kind: CloudflareExposureProfile
 metadata:
   name: private-media
-  namespace: media
 spec:
   origin:
     tls:

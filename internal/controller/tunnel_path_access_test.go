@@ -204,7 +204,7 @@ var _ = Describe("Routed tunnel Access recovery", func() {
 		fakeCF.AddIdentityProvider(testUUID1, testKanidmName)
 		auth := testAuthentication(cfztv1alpha1.IdentityProviderRef{UUID: testUUID1}, false)
 		profile := &cfztv1alpha1.CloudflareExposureProfile{
-			Name: name, Namespace: exposureTestNamespace,
+			Name: name,
 			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{Access: &cfztv1alpha1.ExposureProfileAccess{Authentication: auth.DeepCopy()}},
 		}
 		Expect(k8sClient.Create(ctx, profile)).To(Succeed())

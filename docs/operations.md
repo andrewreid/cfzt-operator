@@ -41,8 +41,8 @@ Ready confirms Cloudflare registration. Configure WARP, split tunnels, private D
 ## Diagnose a publication
 
 ```sh
-kubectl get cft,cftr,cfap
-kubectl get cfe,cfep,cfr -A
+kubectl get cft,cftr,cfap,cfep
+kubectl get cfe,cfr -A
 kubectl describe cft homelab
 kubectl -n media describe cfe jellyfin
 kubectl -n cfzt-system describe daemonset cloudflared-homelab

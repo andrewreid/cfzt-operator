@@ -55,7 +55,7 @@ var _ = Describe("Conditional Bypass lease recovery", func() {
 		exposure.Spec.Failover = &cfztv1alpha1.FailoverSpec{Group: name, LeaseSeconds: 30}
 		if profiled {
 			profile := &cfztv1alpha1.CloudflareExposureProfile{
-				Name: name, Namespace: exposure.Namespace,
+				Name: name,
 				Spec: cfztv1alpha1.CloudflareExposureProfileSpec{Origin: &cfztv1alpha1.ExposureProfileOrigin{
 					Timeouts: &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: time.Second}},
 				}},

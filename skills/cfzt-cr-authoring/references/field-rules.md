@@ -84,9 +84,9 @@ Failover
 
 ## CloudflareExposureProfile
 
-- Match the consumer's namespace and set `spec.profileRef.name` on the Exposure.
+- Omit `metadata.namespace` on the profile and set `spec.profileRef.name` on each Exposure, in any namespace.
 - Configure at least one of `origin`, `healthCheck`, `access.authentication`, or `requireAccess: true`.
-- `origin.tls` requires verified HTTPS. A profile CA reference fixes the ConfigMap and key. `origin.timeouts` supplies per-field defaults, and inline values take precedence.
+- `origin.tls` requires verified HTTPS. A profile CA reference fixes the ConfigMap name and key in each consuming Exposure's namespace. `origin.timeouts` supplies per-field defaults, and inline values take precedence.
 - A profile supplies the whole `healthCheck` when an origin omits it. An inline check replaces the profile check for that origin.
 - `access.authentication` supplies the complete authentication default when an Access-enabled Exposure omits it. An explicit Exposure default replaces the profile block.
 - `requireAccess: true` requires a bare-host application and policy bindings. For a routed Exposure, `spec.access.policies` supplies these bindings and every route must stay protected. Named policies must be Ready for their current generation.

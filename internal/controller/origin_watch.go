@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -40,14 +41,13 @@ func exposureCABundleRefNames(exposure *cfztv1alpha1.CloudflareExposure) []strin
 	return names
 }
 
-func exposuresForProfile(ctx context.Context, c client.Client, obj client.Object) []cfztv1alpha1.CloudflareExposure {
-	key := client.ObjectKeyFromObject(obj)
-	exposures, err := listExposuresByProfile(ctx, c, key)
-	if err != nil {
-		logf.FromContext(ctx).Error(err, "List exposures referencing profile", "profile", key)
+func exposuresForProfile(ctx context.Context, c client.Client, name, namespace string) []cfztv1alpha1.CloudflareExposure {
+	var exposures cfztv1alpha1.CloudflareExposureList
+	if err := c.List(ctx, &exposures, client.InNamespace(namespace), client.MatchingFields{exposureIndexProfileRef: name}); err != nil {
+		logf.FromContext(ctx).Error(err, "List exposures referencing profile", "profile", name, "exposureNamespace", namespace)
 		return nil
 	}
-	return exposures
+	return exposures.Items
 }
 
 func exposuresForCAConfigMap(ctx context.Context, c client.Client, obj client.Object) []cfztv1alpha1.CloudflareExposure {
@@ -56,7 +56,7 @@ func exposuresForCAConfigMap(ctx context.Context, c client.Client, obj client.Ob
 	if err := c.List(ctx, &exposures, client.InNamespace(key.Namespace), client.MatchingFields{exposureIndexCABundleRef: key.Name}); err != nil {
 		logf.FromContext(ctx).Error(err, "List exposures referencing origin CA", "configMap", key)
 	}
-	profiles, err := listProfilesByCAConfigMap(ctx, c, key)
+	profiles, err := listProfilesByCAConfigMap(ctx, c, key.Name)
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "List exposure profiles referencing origin CA", "configMap", key)
 		return exposures.Items
@@ -68,8 +68,9 @@ func exposuresForCAConfigMap(ctx context.Context, c client.Client, obj client.Ob
 	for _, exposure := range exposures.Items {
 		seen[exposure.Name] = struct{}{}
 	}
-	for i := range profiles {
-		for _, exposure := range exposuresForProfile(ctx, c, &profiles[i]) {
+	// A cluster-scoped profile's CA reference is relative to each consumer.
+	for _, profile := range profiles {
+		for _, exposure := range exposuresForProfile(ctx, c, profile.Name, key.Namespace) {
 			if _, ok := seen[exposure.Name]; ok {
 				continue
 			}
@@ -85,7 +86,7 @@ func (r *CloudflareExposureReconciler) requestsForCAConfigMap(ctx context.Contex
 }
 
 func (r *CloudflareExposureReconciler) requestsForProfile(ctx context.Context, obj client.Object) []reconcile.Request {
-	return requestsForExposures(exposuresForProfile(ctx, r.Client, obj))
+	return requestsForExposures(exposuresForProfile(ctx, r.Client, obj.GetName(), metav1.NamespaceAll))
 }
 
 func requestsForExposures(exposures []cfztv1alpha1.CloudflareExposure) []reconcile.Request {
@@ -101,7 +102,7 @@ func (r *CloudflareTunnelReconciler) requestsForCAConfigMap(ctx context.Context,
 }
 
 func (r *CloudflareTunnelReconciler) requestsForProfile(ctx context.Context, obj client.Object) []reconcile.Request {
-	return requestsForExposureTunnels(exposuresForProfile(ctx, r.Client, obj))
+	return requestsForExposureTunnels(exposuresForProfile(ctx, r.Client, obj.GetName(), metav1.NamespaceAll))
 }
 
 func (r *CloudflareTunnelReconciler) requestsForProfilePolicy(ctx context.Context, obj client.Object) []reconcile.Request {

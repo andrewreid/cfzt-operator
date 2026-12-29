@@ -54,7 +54,6 @@ var _ = Describe("Exposure profile admission", func() {
 		profile.SetAPIVersion(testCfztAPIVersion)
 		profile.SetKind(kind)
 		profile.SetName("profile-admission-defaults")
-		profile.SetNamespace(testDefaultNamespace)
 		profile.Object[testKeySpec] = map[string]any{
 			originField: map[string]any{tlsField: map[string]any{"caBundleRef": map[string]any{"name": bundleName}}},
 			healthField: map[string]any{},
@@ -63,7 +62,8 @@ var _ = Describe("Exposure profile admission", func() {
 		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, profile)).To(Succeed()) })
 
 		persisted := &cfztv1alpha1.CloudflareExposureProfile{}
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(profile), persisted)).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: profile.GetName()}, persisted)).To(Succeed())
+		Expect(persisted.Namespace).To(BeEmpty())
 		Expect(persisted.Spec.Origin.TLS.Verify).To(HaveValue(BeTrue()))
 		Expect(persisted.Spec.Origin.TLS.CABundleRef).To(Equal(&cfztv1alpha1.CABundleRef{Name: bundleName, Key: testProfileCAKey}))
 		Expect(persisted.Spec.HealthCheck).To(Equal(&cfztv1alpha1.ExposureProfileHealthCheck{
@@ -81,7 +81,6 @@ var _ = Describe("Exposure profile admission", func() {
 			profile.SetAPIVersion(testCfztAPIVersion)
 			profile.SetKind(kind)
 			profile.SetName("profile-admission-invalid")
-			profile.SetNamespace(testDefaultNamespace)
 			profile.Object[testKeySpec] = spec
 			err := k8sClient.Create(ctx, profile, &client.CreateOptions{Raw: &metav1.CreateOptions{FieldValidation: metav1.FieldValidationIgnore}})
 			Expect(err).To(MatchError(apierrors.IsInvalid, "invalid Kubernetes resource"))
@@ -99,7 +98,7 @@ var _ = Describe("Exposure profile admission", func() {
 		Entry("probe timeout exceeds interval", map[string]any{healthField: map[string]any{"timeout": "16s"}}, "timeout must not exceed interval"),
 	)
 
-	It("admits HealthAware and failover health with a mutable same-namespace profile reference", func() {
+	It("admits HealthAware and failover health with a mutable cluster profile reference", func() {
 		exposure := validAdmissionExposure("profile-admission-reference")
 		exposure.Spec.Failover = &cfztv1alpha1.FailoverSpec{
 			Group:           "profile-admission",
@@ -114,6 +113,16 @@ var _ = Describe("Exposure profile admission", func() {
 		exposure.Spec.ProfileRef.Name = "profile.second"
 		Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
 		Expect(exposure.Spec.HealthCheck).To(BeNil())
+	})
+
+	It("rejects a namespace field on profileRef with strict validation", func() {
+		const namespaceField = "namespace"
+		exposure := failoverYAMLExposure("profile-admission-namespace", "profile-admission")
+		ref := map[string]any{testKeyName: "profile.first", namespaceField: testDefaultNamespace}
+		Expect(unstructured.SetNestedMap(exposure.Object, ref, testKeySpec, "profileRef")).To(Succeed())
+		err := k8sClient.Create(ctx, exposure, client.FieldValidation(metav1.FieldValidationStrict))
+		Expect(err).To(MatchError(apierrors.IsBadRequest, "unknown field"))
+		Expect(err).To(MatchError(ContainSubstring("spec.profileRef.namespace")))
 	})
 
 	DescribeTable("rejects invalid profile reference names",

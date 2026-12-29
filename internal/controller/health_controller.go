@@ -9,6 +9,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -304,7 +305,7 @@ func (r *HealthReconciler) requestsForHealthCA(ctx context.Context, obj client.O
 }
 
 func (r *HealthReconciler) requestsForHealthProfile(ctx context.Context, obj client.Object) []ctrl.Request {
-	return requestsForEnabledHealth(exposuresForProfile(ctx, r.Client, obj))
+	return requestsForEnabledHealth(exposuresForProfile(ctx, r.Client, obj.GetName(), metav1.NamespaceAll))
 }
 
 func requestsForEnabledHealth(exposures []cfztv1alpha1.CloudflareExposure) []ctrl.Request {

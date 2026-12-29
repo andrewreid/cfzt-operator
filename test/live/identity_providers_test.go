@@ -52,7 +52,7 @@ func runIdentityProviderLifecycle(h *smokeHarness, tunnelID string) {
 	var profile *cfztv1alpha1.CloudflareExposureProfile
 	if provider.ID != "" {
 		profile = &cfztv1alpha1.CloudflareExposureProfile{
-			Name: name, Namespace: h.cfg.smokeNamespace,
+			Name: name,
 			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
 				Access: &cfztv1alpha1.ExposureProfileAccess{
 					Authentication: smokeAccessAuthentication(cfztv1alpha1.IdentityProviderRef{Name: provider.Name}, true),

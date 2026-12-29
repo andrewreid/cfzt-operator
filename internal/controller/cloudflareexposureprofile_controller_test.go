@@ -17,27 +17,24 @@ import (
 )
 
 var _ = Describe("Exposure profile reconciliation", func() {
-	It("retries transient CA reads and reports Ready after reading a valid CA", func() {
-		const namespace = "profile-read"
-		const caName = "origin-roots"
-		ensureNamespace(ctx, namespace)
+	It("reports valid profile settings without reading consumer CA bundles", func() {
 		profile := &cfztv1alpha1.CloudflareExposureProfile{
-			Name: "verified", Namespace: namespace,
+			Name: "profile-verified",
 			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{Origin: &cfztv1alpha1.ExposureProfileOrigin{
-				TLS: &cfztv1alpha1.ExposureProfileTLS{CABundleRef: &cfztv1alpha1.CABundleRef{Name: caName}},
+				TLS: &cfztv1alpha1.ExposureProfileTLS{CABundleRef: &cfztv1alpha1.CABundleRef{Name: "profile-verified-roots"}},
 			}},
 		}
-		_, pem := testTunnelCABundle()
-		ca := &corev1.ConfigMap{Name: caName, Namespace: namespace, Data: map[string]string{testProfileCAKey: string(pem)}}
-		Expect(k8sClient.Create(ctx, ca)).To(Succeed())
 		Expect(k8sClient.Create(ctx, profile)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, profile)).To(Succeed()) })
 		kube, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
 		Expect(err).NotTo(HaveOccurred())
+		var caReads int
 		r := &CloudflareExposureProfileReconciler{
 			Client: kube,
 			APIReader: interceptor.NewClient(kube, interceptor.Funcs{
 				Get: func(ctx context.Context, kube client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if _, isCA := obj.(*corev1.ConfigMap); isCA {
+						caReads++
 						return apierrors.NewServiceUnavailable("CA read unavailable")
 					}
 					return kube.Get(ctx, key, obj, opts...)
@@ -47,19 +44,14 @@ var _ = Describe("Exposure profile reconciliation", func() {
 		key := client.ObjectKeyFromObject(profile)
 		req := ctrl.Request{NamespacedName: key}
 		_, err = r.Reconcile(ctx, req)
-		Expect(apierrors.IsServiceUnavailable(err)).To(BeTrue())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(caReads).To(BeZero())
 		var current cfztv1alpha1.CloudflareExposureProfile
 		Expect(kube.Get(ctx, key, &current)).To(Succeed())
 		ready := meta.FindStatusCondition(current.Status.Conditions, ConditionReady)
 		Expect(ready).NotTo(BeNil())
-		Expect(ready.Status).To(Equal(metav1.ConditionFalse))
-		Expect(ready.Reason).To(Equal(reasonProfileValidationPending))
 		Expect(ready.ObservedGeneration).To(Equal(profile.Generation))
-		r.APIReader = kube
-		_, err = r.Reconcile(ctx, req)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(kube.Get(ctx, key, &current)).To(Succeed())
-		Expect(meta.IsStatusConditionTrue(current.Status.Conditions, ConditionReady)).To(BeTrue())
+		Expect(ready.Status).To(Equal(metav1.ConditionTrue))
 		Expect(meta.IsStatusConditionFalse(current.Status.Conditions, ConditionProgressing)).To(BeTrue())
 		Expect(current.Finalizers).To(BeEmpty())
 		Expect(current.OwnerReferences).To(BeEmpty())

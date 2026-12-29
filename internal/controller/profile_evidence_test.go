@@ -241,7 +241,7 @@ func profiledEvidenceInputs(t *testing.T, now time.Time) (*cfztv1alpha1.Cloudfla
 	t.Helper()
 	raw, tunnel := geographicTestInputs(t, now)
 	profile := &cfztv1alpha1.CloudflareExposureProfile{
-		Name: "probe-defaults", Namespace: raw.Namespace, UID: "profile-uid", Generation: 1,
+		Name: "probe-defaults", UID: "profile-uid", Generation: 1,
 		Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
 			HealthCheck: new(cfztv1alpha1.ExposureProfileHealthCheck(*raw.Spec.HealthCheck)),
 		},

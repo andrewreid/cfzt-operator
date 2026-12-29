@@ -15,7 +15,7 @@ Use this skill to produce accurate `cfzt.reid.ee/v1alpha1` manifests for the CFZ
    - For a private network, use `CloudflareTunnelRoute` on an existing tunnel.
    - For multi-cluster failover, use matching Exposures with the same group and hostname and one site-owned tunnel per cluster. Configure one coordinator URL and a distinct site ID per cluster. Use `CloudflareFailoverRequest` on the current primary for a planned switchover.
 2. When the repository is available, verify field shape and defaults against `api/v1alpha1/*_types.go` and the Helm CRDs for the target release. Use the publishing, path routing, Access, Gateway API and failover guides in `docs/` for current examples.
-3. Use plain Kubernetes YAML and commands. Set `metadata.namespace` on `CloudflareExposure`, `CloudflareExposureProfile`, and `CloudflareFailoverRequest`. The remaining CFZT kinds are cluster-scoped.
+3. Use plain Kubernetes YAML and commands. Set `metadata.namespace` on `CloudflareExposure` and `CloudflareFailoverRequest`. The remaining CFZT kinds are cluster-scoped.
 
 ## References
 

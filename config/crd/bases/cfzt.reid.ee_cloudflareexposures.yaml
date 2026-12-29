@@ -681,8 +681,7 @@ spec:
                     && d <= duration(''1h'') && (d - duration(''1ns'')).getSeconds()
                     < d.getSeconds())'
               profileRef:
-                description: ProfileRef names a CloudflareExposureProfile in this
-                  namespace.
+                description: ProfileRef names a cluster-scoped CloudflareExposureProfile.
                 properties:
                   name:
                     maxLength: 253

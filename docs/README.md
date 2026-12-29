@@ -36,7 +36,7 @@ All resources use `cfzt.reid.ee/v1alpha1`. Follow a resource link for its schema
 | [CloudflareTunnel](../charts/cfzt-operator/crds/cloudflaretunnel.yaml) | `cft` | Cluster | Run connectors and manage tunnel ingress. |
 | [CloudflareExposure](../charts/cfzt-operator/crds/cloudflareexposure.yaml) | `cfe` | Namespace | Publish one hostname through a tunnel. |
 | [CloudflareAccessPolicy](../charts/cfzt-operator/crds/cloudflareaccesspolicy.yaml) | `cfap` | Cluster | Manage a reusable account policy. |
-| [CloudflareExposureProfile](../charts/cfzt-operator/crds/cloudflareexposureprofile.yaml) | `cfep` | Namespace | Share settings across Exposures. |
+| [CloudflareExposureProfile](../charts/cfzt-operator/crds/cloudflareexposureprofile.yaml) | `cfep` | Cluster | Share settings across Exposures. |
 | [CloudflareTunnelRoute](../charts/cfzt-operator/crds/cloudflaretunnelroute.yaml) | `cftr` | Cluster | Route a private IP range through a tunnel. |
 | [CloudflareFailoverRequest](../charts/cfzt-operator/crds/cloudflarefailoverrequest.yaml) | `cfr` | Namespace | Request a planned switchover. |
 

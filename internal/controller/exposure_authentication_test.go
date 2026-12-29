@@ -31,7 +31,7 @@ var _ = Describe("Access application authentication admission", func() {
 
 	It("admits a profile with authentication as its only default", func() {
 		profile := &cfztv1alpha1.CloudflareExposureProfile{
-			Name: "idp-default", Namespace: testDefaultNamespace,
+			Name: "idp-default",
 			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
 				Access: &cfztv1alpha1.ExposureProfileAccess{
 					Authentication: testAuthentication(cfztv1alpha1.IdentityProviderRef{Name: testKanidmName}, true),

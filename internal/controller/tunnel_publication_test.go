@@ -45,7 +45,7 @@ var _ = Describe("Tunnel ingress publication", func() {
 		const name = "publication-profile-revoked"
 		tunnel := readyTunnel(ctx, reconciler, name, name)
 		profile := &cfztv1alpha1.CloudflareExposureProfile{
-			Name: name, Namespace: exposureTestNamespace,
+			Name: name,
 			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{Origin: &cfztv1alpha1.ExposureProfileOrigin{
 				Timeouts: &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: 3 * time.Second}},
 			}},
@@ -109,7 +109,7 @@ var _ = Describe("Tunnel ingress publication", func() {
 		tunnel := readyTunnel(ctx, reconciler, name, name)
 		reconciler.ProbeImage = "operator:test"
 		profile := &cfztv1alpha1.CloudflareExposureProfile{
-			Name: name, Namespace: exposureTestNamespace,
+			Name: name,
 			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
 				HealthCheck: &cfztv1alpha1.ExposureProfileHealthCheck{},
 			},

@@ -337,8 +337,7 @@ func newFeatureCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey, string) {
 func createFeatureProfile(h *smokeHarness, name string) *cfztv1alpha1.CloudflareExposureProfile {
 	h.t.Helper()
 	profile := &cfztv1alpha1.CloudflareExposureProfile{
-		Name:      name,
-		Namespace: h.cfg.smokeNamespace,
+		Name: name,
 		Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
 			Origin: &cfztv1alpha1.ExposureProfileOrigin{
 				TLS: &cfztv1alpha1.ExposureProfileTLS{CABundleRef: &cfztv1alpha1.CABundleRef{Name: name}},

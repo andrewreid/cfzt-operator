@@ -127,23 +127,23 @@ func effectiveProfileHealth(ctx context.Context, reader client.Reader, exposure 
 }
 
 func loadExposureProfile(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure) (*cfztv1alpha1.CloudflareExposureProfile, error) {
-	key := client.ObjectKey{Namespace: exposure.Namespace, Name: exposure.Spec.ProfileRef.Name}
+	key := client.ObjectKey{Name: exposure.Spec.ProfileRef.Name}
 	if len(validation.IsDNS1123Subdomain(key.Name)) != 0 {
 		return nil, profileValidationError(errors.New("profileRef.name must be a valid profile name"))
 	}
 	var profile cfztv1alpha1.CloudflareExposureProfile
 	if err := reader.Get(ctx, key, &profile); err != nil {
-		err = fmt.Errorf("read CloudflareExposureProfile %s: %w", key, err)
+		err = fmt.Errorf("read CloudflareExposureProfile %q: %w", key.Name, err)
 		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || meta.IsNoMatchError(err) {
 			err = profileValidationError(err)
 		}
 		return nil, err
 	}
 	if !profile.DeletionTimestamp.IsZero() {
-		return nil, profileValidationError(fmt.Errorf("CloudflareExposureProfile %s is being deleted", key))
+		return nil, profileValidationError(fmt.Errorf("CloudflareExposureProfile %q is being deleted", key.Name))
 	}
 	if err := validateExposureProfile(&profile); err != nil {
-		return nil, fmt.Errorf("CloudflareExposureProfile %s: %w", key, err)
+		return nil, fmt.Errorf("CloudflareExposureProfile %q: %w", key.Name, err)
 	}
 	return &profile, nil
 }

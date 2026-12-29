@@ -639,7 +639,7 @@ type CloudflareExposureSpec struct {
 	// +kubebuilder:validation:Optional
 	SourceRef *SourceRef `json:"sourceRef,omitempty"`
 
-	// ProfileRef names a CloudflareExposureProfile in this namespace.
+	// ProfileRef names a cluster-scoped CloudflareExposureProfile.
 	// +optional
 	ProfileRef *ExposureProfileRef `json:"profileRef,omitempty"`
 
