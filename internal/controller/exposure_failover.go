@@ -129,14 +129,14 @@ func (r *CloudflareExposureReconciler) reconcileFailoverRole(ctx context.Context
 	case cloudflare.FailoverWait, cloudflare.FailoverAwaitingPromotion, cloudflare.FailoverBlocked:
 		err := r.reportStandby(ctx, exposure, state, promotion)
 		if err == nil && work != nil {
-			work.recordDecision(state, input, roleStandby, retryAt, false)
+			work.recordDecision(exposure, state, input, roleStandby, retryAt, false)
 			work.schedule.publication = publicationSchedule{}
 		}
 		return nil, requeue, err
 	case cloudflare.FailoverAcquire, cloudflare.FailoverRenew, cloudflare.FailoverHold, cloudflare.FailoverDrain:
 		primary, result, err := r.reportPrimaryDecision(ctx, exposure, tunnel, state, promotion, input, requeue)
 		if err == nil && work != nil {
-			work.recordDecision(state, input, rolePrimary, retryAt, primary != nil)
+			work.recordDecision(exposure, state, input, rolePrimary, retryAt, primary != nil)
 			if primary == nil {
 				work.schedule.publication = publicationSchedule{}
 			}

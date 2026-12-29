@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
@@ -79,6 +80,7 @@ type publicationSchedule struct {
 type decisionSchedule struct {
 	input            cloudflare.FailoverInput
 	expectedStatus   cfztv1alpha1.ExposureFailoverStatus
+	annotationDigest [sha256.Size]byte
 	configuration    string
 	intent           string
 	retryAt          time.Time
@@ -200,6 +202,10 @@ func (w *exposureWork) canDeferDecision(exposure *cfztv1alpha1.CloudflareExposur
 		(last.needsPublication && !w.publicationCurrent(exposure, tunnel)) {
 		return false
 	}
+	// An annotation update can explicitly request a fresh lease decision.
+	if last.annotationDigest != failoverAnnotationDigest(exposure.Annotations) {
+		return false
+	}
 	// A fresh sample can extend evidence without changing the decision. Shorter
 	// evidence, including a cutoff or expired gate, must be submitted promptly.
 	if input.HealthExpiresAtMillis < last.input.HealthExpiresAtMillis ||
@@ -217,7 +223,16 @@ func matchingDecisionStatus(previous, current cfztv1alpha1.ExposureFailoverStatu
 	return equality.Semantic.DeepEqual(previous, current)
 }
 
-func (w *exposureWork) recordDecision(state *cloudflare.FailoverState, input cloudflare.FailoverInput, role string, retryAt time.Time, needsPublication bool) {
+func failoverAnnotationDigest(annotations map[string]string) [sha256.Size]byte {
+	if len(annotations) == 0 {
+		return [sha256.Size]byte{}
+	}
+	// JSON sorts string map keys and delimits values, including embedded newlines.
+	encoded, _ := json.Marshal(annotations)
+	return sha256.Sum256(encoded)
+}
+
+func (w *exposureWork) recordDecision(exposure *cfztv1alpha1.CloudflareExposure, state *cloudflare.FailoverState, input cloudflare.FailoverInput, role string, retryAt time.Time, needsPublication bool) {
 	expected := cfztv1alpha1.ExposureFailoverStatus{
 		Role: role, SiteID: input.SiteID, LeaseOwner: state.Owner, ObservedPrimaryTunnelID: state.TunnelID,
 		HealthDecision: state.HealthDecision, LeaseExpiresAt: failoverTimestamp(state.ExpiresAt), CooldownUntil: failoverTimestamp(state.CooldownUntil),
@@ -228,6 +243,7 @@ func (w *exposureWork) recordDecision(state *cloudflare.FailoverState, input clo
 	w.schedule.decision = decisionSchedule{
 		expectedStatus: expected, configuration: state.ConfigurationResult, retryAt: retryAt,
 		intent: w.intent, input: input, needsPublication: needsPublication,
+		annotationDigest: failoverAnnotationDigest(exposure.Annotations),
 	}
 }
 
