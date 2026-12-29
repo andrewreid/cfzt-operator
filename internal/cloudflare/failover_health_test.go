@@ -53,6 +53,7 @@ func TestHealthAwareFailoverParity(t *testing.T) {
 		run  func(t *testing.T, home, peer healthTestSite, setTime func(int64))
 	}{
 		{"publication", exerciseHealthAwarePublication},
+		{"renewal without new evidence", exerciseHealthAwareRenewal},
 		{"election and cooldown", exerciseHealthAwareElection},
 		{"election tie and silent winner", exerciseHealthAwareSilentWinner},
 		{"existing group migration", exerciseHealthAwareMigration},
@@ -98,6 +99,42 @@ func healthTestClients(t *testing.T, worker bool, now func() time.Time) (home, p
 	peer.input = home.input
 	peer.input.SiteID = testSitePeer
 	return home, peer
+}
+
+func exerciseHealthAwareRenewal(t *testing.T, home, _ healthTestSite, setTime func(int64)) {
+	t.Helper()
+	home.input.ForceToken = testHealthForceToken
+	home.input.HealthExpiresAtMillis = 1020000
+	home.decide(t, FailoverAcquire, HealthDecisionServing, 1)
+	scope := home.scope
+	scope.ConfigurationFingerprint = ""
+	input := FailoverRenewalInput{SiteID: home.input.SiteID, LeaseSeconds: 30, ConfigurationFingerprint: evidenceA}
+	renew := func(in FailoverRenewalInput) (*FailoverState, error) {
+		return home.client.Failover().Renew(WithScope(t.Context(), scope), in)
+	}
+	if _, err := renew(input); !errors.Is(err, ErrConflict) {
+		t.Fatalf("renewed an unconfirmed cutover: %v", err)
+	}
+	home.confirm(t, nil)
+
+	bad := input
+	bad.ConfigurationFingerprint = evidenceB
+	if _, err := renew(bad); !errors.Is(err, ErrConflict) {
+		t.Fatalf("renewed a mismatched fingerprint: %v", err)
+	}
+	setTime(1016)
+	state, err := renew(input)
+	requireFailoverDecision(t, state, err, FailoverRenew, 1)
+	if state.RenewedAt != 1016 || state.ExpiresAt != 1046 || state.AcquisitionGeneration != 1 || state.PublicationAllowed {
+		t.Fatalf("renewal changed publication authority: %#v", state)
+	}
+	home.inspectPublication(t, 1, 1, true)
+
+	setTime(1021)
+	home.inspectPublication(t, 1, 1, false)
+	if _, err := renew(input); !errors.Is(err, ErrConflict) {
+		t.Fatalf("renewed after the original health evidence expired: %v", err)
+	}
 }
 
 func exerciseHealthAwarePublication(t *testing.T, home, peer healthTestSite, setTime func(int64)) {

@@ -180,6 +180,7 @@ func main() {
 		APIReader:  mgr.GetAPIReader(),
 		ProbeImage: probeImage,
 		GatewayAPI: gatewayAPI,
+		SiteID:     siteID,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "cloudflaretunnel")
 		os.Exit(1)

@@ -41,7 +41,7 @@ type AccessPolicyCredentialsSecretRef struct {
 
 // AccessRule is a discriminated union; exactly one field must be set per item.
 //
-// +kubebuilder:validation:XValidation:rule="[has(self.email), has(self.emailDomain), has(self.ip), has(self.everyone) && self.everyone, has(self.serviceToken), has(self.geoCountryCode)].filter(b, b).size() == 1",message="each rule item must set exactly one of email, emailDomain, ip, everyone, serviceToken, geoCountryCode"
+// +kubebuilder:validation:XValidation:rule="[has(self.email), has(self.emailDomain), has(self.ip), has(self.everyone) && self.everyone, has(self.serviceToken), has(self.geoCountryCode), has(self.loginMethod), has(self.authenticationMethod)].filter(b, b).size() == 1",message="each rule item must set exactly one of email, emailDomain, ip, everyone, serviceToken, geoCountryCode, loginMethod, authenticationMethod"
 type AccessRule struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxLength=320
@@ -65,6 +65,16 @@ type AccessRule struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MaxLength=2
 	GeoCountryCode string `json:"geoCountryCode,omitempty"`
+
+	// LoginMethod matches logins through an existing Cloudflare identity provider.
+	// +kubebuilder:validation:Optional
+	LoginMethod *IdentityProviderRef `json:"loginMethod,omitempty"`
+
+	// AuthenticationMethod matches an Authentication Methods Reference (AMR) value.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$`
+	AuthenticationMethod string `json:"authenticationMethod,omitempty"`
 }
 
 // AccessRules groups the three matching lists. Semantics:
@@ -103,6 +113,7 @@ type PurposeJustification struct {
 //
 // +kubebuilder:validation:XValidation:rule="size(self.rules.include) + size(self.rules.exclude) + size(self.rules.require) >= 1",message="rules must contain at least one item across include, exclude, or require"
 // +kubebuilder:validation:XValidation:rule="has(self.policyName) == has(oldSelf.policyName) && (!has(self.policyName) || self.policyName == oldSelf.policyName)",message="policyName is immutable"
+// +kubebuilder:validation:XValidation:rule="self.decision in ['allow', 'deny'] || (!self.rules.include.exists(r, has(r.loginMethod) || has(r.authenticationMethod)) && !self.rules.exclude.exists(r, has(r.loginMethod) || has(r.authenticationMethod)) && !self.rules.require.exists(r, has(r.loginMethod) || has(r.authenticationMethod)))",message="loginMethod and authenticationMethod require an allow or deny decision"
 type CloudflareAccessPolicySpec struct {
 	// +kubebuilder:validation:Required
 	CredentialsSecretRef AccessPolicyCredentialsSecretRef `json:"credentialsSecretRef"`

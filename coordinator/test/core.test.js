@@ -73,6 +73,40 @@ function cloud(result, status = 200) {
   return Response.json({ success: status < 400, result }, { status });
 }
 
+test("identity provider resolution is scoped, ordered, and returns only IDs", async (t) => {
+  const admin = {...primary, policyAdmin: true};
+  const { env, execute } = workerFixture([admin, standby]);
+  const oidc = "983c8087-f9ba-46fa-85aa-de1416c79ed6";
+  const saml = "4d69fa80-b87a-416f-9ccc-5bea8908145d";
+  const duplicate = {id: "83796ad6-63f4-4e4a-acc3-fb913ee9f5a4", name: "Company OIDC"};
+  const providers = [
+    {id: oidc, name: "Company OIDC", config: {client_secret: "private"}},
+    {id: saml, name: "Company SAML", config: {sso_target_url: "https://private.example"}},
+  ];
+  const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url.href, `https://api.cloudflare.com/client/v4/accounts/${env.ACCOUNT_ID}/access/identity_providers`);
+    assert.equal(options.method, "GET");
+    return cloud(providers);
+  });
+  const op = "IdentityProviders.Resolve";
+  const Input = {Refs: [{Name: "Company SAML"}, {UUID: oidc.toUpperCase()}, {Name: "Company SAML"}]};
+  const exposure = {TunnelID: ""};
+  const policy = {Kind: "AccessPolicy", TunnelID: "", Hostname: "", Group: ""};
+  assert.deepEqual(await execute(standby, op, {scope: exposure, Input}), {Result: [saml, oidc, saml]});
+  assert.deepEqual(await execute(admin, op, {scope: policy, Input}), {Result: [saml, oidc, saml]});
+  assert.deepEqual(await execute(standby, op, {scope: policy, Input}), {Code: "Forbidden"});
+  assert.deepEqual(await execute(standby, op, {scope: {...exposure, Hostname: "foreign.example.net"}, Input}), {Code: "Forbidden"});
+  assert.deepEqual(await execute(standby, op, {scope: {...exposure, Group: "other-group"}, Input}), {Code: "Forbidden"});
+  for (const Refs of [[], [{Name: ""}], [{Name: " Company OIDC"}], [{UUID: "bad"}], [{Name: "Company OIDC", UUID: oidc}]]) {
+    assert.deepEqual(await execute(admin, op, {scope: policy, Input: {Refs}}), {Code: "Invalid"});
+  }
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.deepEqual(await execute(admin, op, {scope: policy, Input: {Refs: [{Name: "company oidc"}]}}), {Code: "NotFound"});
+  providers.push(duplicate);
+  assert.deepEqual(await execute(admin, op, {scope: policy, Input: {Refs: [{Name: duplicate.name}]}}), {Code: "Conflict"});
+  assert.deepEqual(await execute(admin, op, {scope: policy, Input: {Refs: [{UUID: oidc}]}}), {Result: [oidc]});
+});
+
 const baselineFingerprint = `v1:${"a".repeat(64)}`;
 const updatedFingerprint = `v1:${"b".repeat(64)}`;
 
@@ -475,9 +509,8 @@ test("a failover epoch fences former owners and allows last-owner cleanup after 
 });
 
 test("protected DNS rechecks the failover epoch after edge proof and keeps staged DNS releasable", async (t) => {
-  const wallTime = Date.now.bind(Date);
-  let elapsed = 0;
-  t.mock.method(Date, "now", () => wallTime() + elapsed);
+  let now = Date.UTC(2025, 0, 1);
+  t.mock.method(Date, "now", () => now);
   const env = { ACCOUNT_ID: "protected-epoch-test", CF_API_TOKEN: "dummy" };
   const storage = new Storage();
   const home = client(storage, env, primary);
@@ -497,13 +530,19 @@ test("protected DNS rechecks the failover epoch after edge proof and keeps stage
   let record;
   let probes = 0;
   let writes = 0;
+  let leaseExpiresAt;
   t.mock.method(globalThis, "fetch", async (url, options) => {
     if (url.hostname === hostname) {
-      if (++probes === 1) elapsed = 61_000;
+      if (++probes === 1) {
+        assert.ok(now < leaseExpiresAt);
+        now = leaseExpiresAt;
+      }
       return new Response(null, { status: 302, headers: {
         Location: `https://team.cloudflareaccess.com/cdn-cgi/access/login/${hostname}?kid=${app.aud}&meta=dummy&redirect_url=%2F`,
       } });
     }
+    // Refill the upstream limiter as each simulated API call completes.
+    now += 250;
     if (url.pathname.endsWith("/home-tunnel")) return cloud({ id: "home-tunnel", name: "home", remote_config: true });
     if (url.pathname.endsWith("/backup-tunnel")) return cloud({ id: "backup-tunnel", name: "backup", remote_config: true });
     if (url.pathname.endsWith("/zones")) {
@@ -528,14 +567,16 @@ test("protected DNS rechecks the failover epoch after edge proof and keeps stage
     throw new Error(`unexpected upstream request ${options.method} ${url.pathname}`);
   });
 
-  assert.equal((await home("Failover.Decide")).Generation, 1);
+  const acquired = await home("Failover.Decide");
+  assert.equal(acquired.Generation, 1);
+  leaseExpiresAt = acquired.ExpiresAt * 1000;
   const generation1 = { scope: { Generation: 1 }, Input: inputFor("home-tunnel") };
   await assert.rejects(backup("DNSRecords.CreateProtected", generation1), { code: "Conflict" });
   await assert.rejects(home("DNSRecords.CreateProtected", generation1), { code: "AccessPending" });
   assert.equal(record.content, staged);
   assert.equal((await home("Failover.Inspect")).DNSClaimed, true);
 
-  elapsed = 59_000;
+  now = leaseExpiresAt - 4_000;
   await assert.rejects(home("DNSRecords.UpdateProtected", { ...generation1, ID }), { code: "Conflict" });
   assert.equal(probes, 1);
   assert.equal(writes, 1);

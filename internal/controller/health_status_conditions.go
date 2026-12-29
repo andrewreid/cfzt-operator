@@ -21,7 +21,7 @@ func (r *CloudflareExposureReconciler) updateExposurePublication(ctx context.Con
 	return r.updateExposureStatus(ctx, exposure, false, func(latest *cfztv1alpha1.CloudflareExposure) {
 		beforeRoute := latest.Status.Cloudflare.PublicHostnameRouteHash
 		mutate(latest)
-		now := r.promotionTime(latest)
+		now := r.promotionTime()
 		if profiledExposure(latest) && (reason == ReasonProfileInvalid || (reason == ReasonOriginInvalid && latest.Status.Cloudflare.PublicHostnameRouteHash == "")) {
 			publication := meta.FindStatusCondition(latest.Status.Conditions, ConditionPublicationReady).DeepCopy()
 			removeHealthStatus(latest)

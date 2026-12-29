@@ -132,7 +132,7 @@ func TestCloudflareLifecycle(t *testing.T) {
 
 	t.Log("creating public and Access exposures")
 	h.createExposures()
-	pendingDNSID := h.waitAccessPublicationPending(resourceReadyTimeout)
+	pendingDNSID := h.waitAccessPublicationPending(accessExposure, h.cfg.accessHostname, resourceReadyTimeout)
 	access := h.waitAccessReadyAndChallenged(resourceReadyTimeout, "/hostname", "/admin/hostname")
 	activeAccessTarget := tunnelIDBefore + ".cfargotunnel.com"
 	accessDNS := h.waitDNSCNAME(ctx, "active Access CNAME", h.cfg.accessHostname, activeAccessTarget, resourceReadyTimeout)
@@ -287,6 +287,15 @@ func TestCloudflareLifecycle(t *testing.T) {
 		h.waitAccessApplicationsAbsentFor(ctx, h.cfg.overlapWildcardHostname, conflictReadyTimeout)
 	})
 
+	if features && !t.Run("AccessIdentityProviders", func(t *testing.T) {
+		identityHarness := *h
+		identityHarness.t = t
+		identityHarness.redactFixtureDetails = true
+		runIdentityProviderLifecycle(&identityHarness, tunnelIDBefore)
+	}) {
+		h.redactFixtureDetails = true
+		return
+	}
 	if features && !t.Run("GatewayProfileHealthAndTrust", func(t *testing.T) {
 		featureHarness := *h
 		featureHarness.t = t

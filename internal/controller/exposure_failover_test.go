@@ -246,6 +246,83 @@ var _ = Describe("CloudflareExposure failover role gate", func() {
 		Expect(renewed.Generation).To(Equal(first.Generation))
 	})
 
+	It("observes a forced peer takeover before renewal when annotations change", func() {
+		const refreshAnnotation = "example.com/refresh-lease"
+		const decideCall = "Failover.DecideV2"
+		calls := budgetOperationCounts{}
+		endpoint := budgetCoordinator{Client: fakeCF, backend: fakeCF, calls: calls}
+		exposureRec.NewCloudflareClient = func(context.Context, CredentialsRef) (cloudflare.Client, error) {
+			return endpoint, nil
+		}
+		exposureRec.geoClock = func() time.Time { return testNow }
+		tunnel := readyTunnel(ctx, tunnelReconciler, "fo-refresh", "fo-refresh")
+		exposure := createFailoverExposure(ctx, "fo-refresh", tunnel.Name, "fo-refresh.example.com", "fo-refresh-grp")
+		reconcileTunnel(ctx, tunnelReconciler, tunnel.Name)
+		reconcileExposure(ctx, exposureRec, exposure)
+		Expect(fetchExposure(ctx, exposure.Name).Status.Failover.Role).To(Equal(rolePrimary))
+
+		forceShortPeerLease := func(token string) {
+			GinkgoHelper()
+			testNow = testNow.Add(time.Second)
+			peer, err := fakeCF.Failover().Decide(peerContext(exposure), cloudflare.FailoverInput{
+				SiteID: sitePeer, Policy: "Automatic", LeaseSeconds: 30, ForceToken: token,
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(peer.Action).To(Equal(cloudflare.FailoverAcquire))
+			Expect(peer.Owner).To(Equal(sitePeer))
+		}
+		forceShortPeerLease("automatic-takeover")
+		before := calls.total()
+		reconcileExposure(ctx, exposureRec, exposure)
+		Expect(calls.total()).To(Equal(before))
+		Expect(fetchExposure(ctx, exposure.Name).Status.Failover.Role).To(Equal(rolePrimary))
+
+		// Add, change, and remove an annotation without changing the generation.
+		for _, annotations := range []map[string]string{
+			{refreshAnnotation: "first"}, {refreshAnnotation: "second"}, nil,
+		} {
+			current := fetchExposure(ctx, exposure.Name)
+			current.Annotations = annotations
+			Expect(k8sClient.Update(ctx, current)).To(Succeed())
+			Expect(current.Generation).To(Equal(exposure.Generation))
+			decisions := calls[decideCall]
+			reconcileExposure(ctx, exposureRec, exposure)
+			Expect(calls[decideCall]).To(Equal(decisions + 1))
+			status := fetchExposure(ctx, exposure.Name).Status.Failover
+			Expect(status.Role).To(Equal(roleStandby))
+			Expect(status.LeaseOwner).To(Equal(sitePeer))
+			before = calls.total()
+			reconcileExposure(ctx, exposureRec, exposure)
+			Expect(calls.total()).To(Equal(before))
+		}
+
+		testNow = testNow.Add(30 * time.Second)
+		reconcileExposure(ctx, exposureRec, exposure)
+		current := fetchExposure(ctx, exposure.Name)
+		Expect(current.Status.Failover.Role).To(Equal(rolePrimary))
+		current.Spec.Failover.PromotionPolicy = cfztv1alpha1.PromotionManual
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		reconcileExposure(ctx, exposureRec, exposure)
+
+		forceShortPeerLease("manual-takeover")
+		current = fetchExposure(ctx, exposure.Name)
+		current.Annotations = map[string]string{refreshAnnotation: "manual-peer-observation"}
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		reconcileExposure(ctx, exposureRec, exposure)
+		Expect(fetchExposure(ctx, exposure.Name).Status.Failover.Role).To(Equal(roleStandby))
+		Expect(readLease(exposure).Owner).To(Equal(sitePeer))
+
+		testNow = testNow.Add(30 * time.Second)
+		reconcileExposure(ctx, exposureRec, exposure)
+		current = fetchExposure(ctx, exposure.Name)
+		Expect(meta.FindStatusCondition(current.Status.Conditions, ConditionReady).Reason).To(Equal(ReasonAwaitingPromotion))
+		current.Annotations[annotationForcePromote] = "manual-recovery"
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		reconcileExposure(ctx, exposureRec, exposure)
+		Expect(fetchExposure(ctx, exposure.Name).Status.Failover.Role).To(Equal(rolePrimary))
+		Expect(readLease(exposure).Owner).To(Equal(siteSelf))
+	})
+
 	It("renews a live primary lease during an ingress rollout without republishing or reacquiring", func() {
 		tunnel := readyTunnel(ctx, tunnelReconciler, "fo-origin-renew", "fo-origin-renew")
 		exposure := createFailoverExposure(ctx, "fo-origin-renew", tunnel.Name, "fo-origin-renew.example.com", "fo-origin-renew-grp")

@@ -80,34 +80,23 @@ func indexCloudflareExposureFields(ctx context.Context, mgr ctrl.Manager) error 
 
 func indexCloudflareExposureProfileFields(ctx context.Context, mgr ctrl.Manager) error {
 	return mgr.GetFieldIndexer().IndexField(ctx, &cfztv1alpha1.CloudflareExposureProfile{}, profileIndexCABundleRef, func(obj client.Object) []string {
-		if ref := profileCABundleRef(obj.(*cfztv1alpha1.CloudflareExposureProfile)); ref != nil && ref.Name != "" {
+		upstream := obj.(*cfztv1alpha1.CloudflareExposureProfile).Spec.Origin
+		if upstream == nil || upstream.TLS == nil {
+			return nil
+		}
+		if ref := upstream.TLS.CABundleRef; ref != nil && ref.Name != "" {
 			return []string{ref.Name}
 		}
 		return nil
 	})
 }
 
-func profileCABundleRef(profile *cfztv1alpha1.CloudflareExposureProfile) *cfztv1alpha1.CABundleRef {
-	if upstream := profile.Spec.Origin; upstream != nil && upstream.TLS != nil {
-		return upstream.TLS.CABundleRef
-	}
-	return nil
-}
-
-func listProfilesByCAConfigMap(ctx context.Context, c client.Client, key client.ObjectKey) ([]cfztv1alpha1.CloudflareExposureProfile, error) {
+func listProfilesByCAConfigMap(ctx context.Context, c client.Client, name string) ([]cfztv1alpha1.CloudflareExposureProfile, error) {
 	var profiles cfztv1alpha1.CloudflareExposureProfileList
-	if err := c.List(ctx, &profiles, client.InNamespace(key.Namespace), client.MatchingFields{profileIndexCABundleRef: key.Name}); err != nil {
+	if err := c.List(ctx, &profiles, client.MatchingFields{profileIndexCABundleRef: name}); err != nil {
 		return nil, err
 	}
 	return profiles.Items, nil
-}
-
-func listExposuresByProfile(ctx context.Context, c client.Client, key client.ObjectKey) ([]cfztv1alpha1.CloudflareExposure, error) {
-	var exposures cfztv1alpha1.CloudflareExposureList
-	if err := c.List(ctx, &exposures, client.InNamespace(key.Namespace), client.MatchingFields{exposureIndexProfileRef: key.Name}); err != nil {
-		return nil, err
-	}
-	return exposures.Items, nil
 }
 
 func gatewaySourceIndexValues(obj client.Object) []string {

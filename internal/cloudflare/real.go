@@ -112,6 +112,10 @@ func (c *RealClient) AccessPolicies() AccessPolicies {
 	return &realAccessPolicies{client: c}
 }
 
+func (c *RealClient) IdentityProviders() IdentityProviders {
+	return realIdentityProviders{client: c}
+}
+
 func (c *RealClient) TunnelRoutes() TunnelRoutes {
 	return &realTunnelRoutes{client: c}
 }
@@ -135,6 +139,10 @@ func (unavailableFailover) Decide(context.Context, FailoverInput) (*FailoverStat
 }
 
 func (unavailableFailover) Confirm(context.Context, FailoverInput) (*FailoverState, error) {
+	return nil, ErrUnavailable
+}
+
+func (unavailableFailover) Renew(context.Context, FailoverRenewalInput) (*FailoverState, error) {
 	return nil, ErrUnavailable
 }
 
@@ -522,6 +530,8 @@ type realAccessApplications struct {
 	client *RealClient
 }
 
+func (*realAccessApplications) TracksAuthenticationOwnership() bool { return false }
+
 type realAccessTags struct {
 	client *RealClient
 }
@@ -597,6 +607,9 @@ func (a *realAccessApplications) Create(ctx context.Context, in AccessApplicatio
 	if in.Public {
 		return nil, ErrUnavailable
 	}
+	if in.Authentication != nil && !validAccessAuthentication(in.Authentication, false) {
+		return nil, ErrInvalid
+	}
 	if err := a.ensureTags(ctx, in.Tags); err != nil {
 		return nil, err
 	}
@@ -618,6 +631,9 @@ func (a *realAccessApplications) Create(ctx context.Context, in AccessApplicatio
 func (a *realAccessApplications) Update(ctx context.Context, id string, in AccessApplicationInput) (*AccessApplication, error) {
 	if in.Public {
 		return nil, ErrUnavailable
+	}
+	if in.Authentication != nil && !validAccessAuthentication(in.Authentication, false) {
+		return nil, ErrInvalid
 	}
 	if err := a.ensureTags(ctx, in.Tags); err != nil {
 		return nil, err
@@ -740,7 +756,7 @@ func (d *realDNSRecords) Delete(ctx context.Context, zoneID, id string) error {
 }
 
 func dnsRecordBody(in DNSRecordInput) (cfdns.CNAMERecordParam, error) {
-	if in.Type != dnsTypeCNAME || len(in.AccessAppIDs) > 0 {
+	if in.Type != dnsTypeCNAME || len(in.AccessAppIDs) > 0 || len(in.AccessAppAuthentication) > 0 {
 		return cfdns.CNAMERecordParam{}, ErrInvalid
 	}
 	return cfdns.CNAMERecordParam{
@@ -808,7 +824,7 @@ func accessNewBody(in AccessApplicationInput) zero_trust.AccessApplicationNewPar
 			Precedence: cf.F(int64(idx + 1)),
 		})
 	}
-	return zero_trust.AccessApplicationNewParamsBodySelfHostedApplication{
+	body := zero_trust.AccessApplicationNewParamsBodySelfHostedApplication{
 		Domain:       cf.F(accessApplicationPrimaryDomain(domains)),
 		Type:         cf.F(zero_trust.ApplicationTypeSelfHosted),
 		Name:         cf.F(in.Name),
@@ -816,6 +832,11 @@ func accessNewBody(in AccessApplicationInput) zero_trust.AccessApplicationNewPar
 		Destinations: cf.F(accessNewDestinations(domains)),
 		Tags:         cf.F(in.Tags),
 	}
+	if in.Authentication != nil {
+		body.AllowedIdPs = cf.F(in.Authentication.AllowedIdPs)
+		body.AutoRedirectToIdentity = cf.F(in.Authentication.InstantAuth)
+	}
+	return body
 }
 
 func accessUpdateBody(in AccessApplicationInput) zero_trust.AccessApplicationUpdateParamsBodyUnion {
@@ -828,7 +849,7 @@ func accessUpdateBody(in AccessApplicationInput) zero_trust.AccessApplicationUpd
 			Precedence: cf.F(int64(idx + 1)),
 		})
 	}
-	return zero_trust.AccessApplicationUpdateParamsBodySelfHostedApplication{
+	body := zero_trust.AccessApplicationUpdateParamsBodySelfHostedApplication{
 		Domain:       cf.F(accessApplicationPrimaryDomain(domains)),
 		Type:         cf.F(zero_trust.ApplicationTypeSelfHosted),
 		Name:         cf.F(in.Name),
@@ -836,81 +857,65 @@ func accessUpdateBody(in AccessApplicationInput) zero_trust.AccessApplicationUpd
 		Destinations: cf.F(accessUpdateDestinations(domains)),
 		Tags:         cf.F(in.Tags),
 	}
+	auth := in.Authentication
+	if auth == nil && in.UpdateAuthentication {
+		auth = defaultAccessAuthentication()
+	}
+	if auth != nil {
+		body.AllowedIdPs = cf.F(auth.AllowedIdPs)
+		body.AutoRedirectToIdentity = cf.F(auth.InstantAuth)
+	}
+	return body
 }
 
 func accessAppFromListResponse(item zero_trust.AccessApplicationListResponse) AccessApplication {
-	domains := accessApplicationResponseDomains(item.Destinations, item.SelfHostedDomains)
-	policyUUIDs := accessApplicationPolicyIDs(item.Policies)
-	tags := stringSlice(item.Tags)
+	app := accessApplicationFromResponse(item.ID, item.Name, item.Domain, item.Destinations, item.SelfHostedDomains)
 	if selfHosted, ok := item.AsUnion().(zero_trust.AccessApplicationListResponseSelfHostedApplication); ok {
-		policyUUIDs = accessApplicationPolicyIDs(selfHosted.Policies)
-		tags = append([]string(nil), selfHosted.Tags...)
+		app.PolicyUUIDs = accessApplicationPolicyIDs(selfHosted.Policies)
+		app.Tags = stringSlice(selfHosted.Tags)
+		app.Authentication = observedAccessAuthentication(selfHosted.AllowedIdPs, selfHosted.AutoRedirectToIdentity)
+	} else {
+		app.PolicyUUIDs = accessApplicationPolicyIDs(item.Policies)
+		app.Tags = stringSlice(item.Tags)
 	}
-	if len(domains) == 0 && item.Domain != "" {
-		domains = []string{item.Domain}
-	}
-	primaryDomain := item.Domain
-	if primaryDomain == "" {
-		primaryDomain = accessApplicationPrimaryDomain(domains)
-	}
-	return AccessApplication{
-		ID:          item.ID,
-		Name:        item.Name,
-		Domain:      primaryDomain,
-		Domains:     domains,
-		PolicyUUIDs: policyUUIDs,
-		Tags:        tags,
-	}
+	return app
 }
 
 func accessAppFromNewResponse(resp *zero_trust.AccessApplicationNewResponse) *AccessApplication {
-	domains := accessApplicationResponseDomains(resp.Destinations, resp.SelfHostedDomains)
-	policyUUIDs := accessApplicationPolicyIDs(resp.Policies)
-	tags := stringSlice(resp.Tags)
+	app := accessApplicationFromResponse(resp.ID, resp.Name, resp.Domain, resp.Destinations, resp.SelfHostedDomains)
 	if selfHosted, ok := resp.AsUnion().(zero_trust.AccessApplicationNewResponseSelfHostedApplication); ok {
-		policyUUIDs = accessApplicationPolicyIDs(selfHosted.Policies)
-		tags = append([]string(nil), selfHosted.Tags...)
+		app.PolicyUUIDs = accessApplicationPolicyIDs(selfHosted.Policies)
+		app.Tags = stringSlice(selfHosted.Tags)
+		app.Authentication = observedAccessAuthentication(selfHosted.AllowedIdPs, selfHosted.AutoRedirectToIdentity)
+	} else {
+		app.PolicyUUIDs = accessApplicationPolicyIDs(resp.Policies)
+		app.Tags = stringSlice(resp.Tags)
 	}
-	if len(domains) == 0 && resp.Domain != "" {
-		domains = []string{resp.Domain}
-	}
-	primaryDomain := resp.Domain
-	if primaryDomain == "" {
-		primaryDomain = accessApplicationPrimaryDomain(domains)
-	}
-	return &AccessApplication{
-		ID:          resp.ID,
-		Name:        resp.Name,
-		Domain:      primaryDomain,
-		Domains:     domains,
-		PolicyUUIDs: policyUUIDs,
-		Tags:        tags,
-	}
+	return &app
 }
 
 func accessAppFromUpdateResponse(resp *zero_trust.AccessApplicationUpdateResponse) *AccessApplication {
-	domains := accessApplicationResponseDomains(resp.Destinations, resp.SelfHostedDomains)
-	policyUUIDs := accessApplicationPolicyIDs(resp.Policies)
-	tags := stringSlice(resp.Tags)
+	app := accessApplicationFromResponse(resp.ID, resp.Name, resp.Domain, resp.Destinations, resp.SelfHostedDomains)
 	if selfHosted, ok := resp.AsUnion().(zero_trust.AccessApplicationUpdateResponseSelfHostedApplication); ok {
-		policyUUIDs = accessApplicationPolicyIDs(selfHosted.Policies)
-		tags = append([]string(nil), selfHosted.Tags...)
+		app.PolicyUUIDs = accessApplicationPolicyIDs(selfHosted.Policies)
+		app.Tags = stringSlice(selfHosted.Tags)
+		app.Authentication = observedAccessAuthentication(selfHosted.AllowedIdPs, selfHosted.AutoRedirectToIdentity)
+	} else {
+		app.PolicyUUIDs = accessApplicationPolicyIDs(resp.Policies)
+		app.Tags = stringSlice(resp.Tags)
 	}
-	if len(domains) == 0 && resp.Domain != "" {
-		domains = []string{resp.Domain}
+	return &app
+}
+
+func accessApplicationFromResponse(id, name, domain string, destinations, selfHostedDomains any) AccessApplication {
+	domains := accessApplicationResponseDomains(destinations, selfHostedDomains)
+	if len(domains) == 0 && domain != "" {
+		domains = []string{domain}
 	}
-	primaryDomain := resp.Domain
-	if primaryDomain == "" {
-		primaryDomain = accessApplicationPrimaryDomain(domains)
+	if domain == "" {
+		domain = accessApplicationPrimaryDomain(domains)
 	}
-	return &AccessApplication{
-		ID:          resp.ID,
-		Name:        resp.Name,
-		Domain:      primaryDomain,
-		Domains:     domains,
-		PolicyUUIDs: policyUUIDs,
-		Tags:        tags,
-	}
+	return AccessApplication{ID: id, Name: name, Domain: domain, Domains: domains}
 }
 
 func accessApplicationPolicyIDs(value any) []string {
@@ -1171,6 +1176,9 @@ func (p *realAccessPolicies) Get(ctx context.Context, id string) (*AccessPolicy,
 }
 
 func (p *realAccessPolicies) Create(ctx context.Context, in AccessPolicyInput) (*AccessPolicy, error) {
+	if !validIdentitySelectors(in) {
+		return nil, ErrInvalid
+	}
 	decision, err := toDecision(in.Decision)
 	if err != nil {
 		return nil, err
@@ -1220,6 +1228,9 @@ func (p *realAccessPolicies) Create(ctx context.Context, in AccessPolicyInput) (
 }
 
 func (p *realAccessPolicies) Update(ctx context.Context, id string, in AccessPolicyInput) (*AccessPolicy, error) {
+	if !validIdentitySelectors(in) {
+		return nil, ErrInvalid
+	}
 	decision, err := toDecision(in.Decision)
 	if err != nil {
 		return nil, err
@@ -1326,6 +1337,14 @@ func toAccessRuleParams(rules []AccessRule) []zero_trust.AccessRuleUnionParam {
 			out = append(out, zero_trust.CountryRuleParam{
 				Geo: cf.F(zero_trust.CountryRuleGeoParam{CountryCode: cf.F(r.GeoCountryCode)}),
 			})
+		case r.LoginMethod != "":
+			out = append(out, zero_trust.AccessRuleAccessLoginMethodRuleParam{
+				LoginMethod: cf.F(zero_trust.AccessRuleAccessLoginMethodRuleLoginMethodParam{ID: cf.F(r.LoginMethod)}),
+			})
+		case r.AuthenticationMethod != "":
+			out = append(out, zero_trust.AuthenticationMethodRuleParam{
+				AuthMethod: cf.F(zero_trust.AuthenticationMethodRuleAuthMethodParam{AuthMethod: cf.F(r.AuthenticationMethod)}),
+			})
 		}
 	}
 	return out
@@ -1353,6 +1372,16 @@ func fromAccessRules(rules []zero_trust.AccessRule) ([]AccessRule, error) {
 			out = append(out, AccessRule{ServiceToken: u.ServiceToken.TokenID})
 		case zero_trust.CountryRule:
 			out = append(out, AccessRule{GeoCountryCode: u.Geo.CountryCode})
+		case zero_trust.AccessRuleAccessLoginMethodRule:
+			if !identityProviderID.MatchString(u.LoginMethod.ID) {
+				return nil, ErrUnsupportedAccessRule
+			}
+			out = append(out, AccessRule{LoginMethod: u.LoginMethod.ID})
+		case zero_trust.AuthenticationMethodRule:
+			if !authenticationMethod.MatchString(u.AuthMethod.AuthMethod) {
+				return nil, ErrUnsupportedAccessRule
+			}
+			out = append(out, AccessRule{AuthenticationMethod: u.AuthMethod.AuthMethod})
 		default:
 			return nil, fmt.Errorf("%w: %T", ErrUnsupportedAccessRule, u)
 		}

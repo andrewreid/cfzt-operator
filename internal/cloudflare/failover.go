@@ -68,6 +68,21 @@ type FailoverInput struct {
 	Maintenance              bool
 }
 
+// FailoverRenewalInput revalidates a confirmed incumbent without offering new
+// configuration or election evidence.
+type FailoverRenewalInput struct {
+	LeaseSeconds             int32
+	ConfigurationFingerprint string
+	SiteID                   string `json:"-"`
+}
+
+func (in FailoverRenewalInput) valid(scope Scope) bool {
+	return scope.Kind == scopeKindExposure && scope.Group != "" && scope.UID != "" && scope.Hostname != "" &&
+		scope.TunnelID != "" && !scope.Cleanup && scope.ConfigurationFingerprint == "" && scope.Generation > 0 &&
+		scope.Generation <= maxWireInteger && in.LeaseSeconds >= 30 && in.LeaseSeconds <= 600 &&
+		in.ConfigurationFingerprint != "" && validConfigurationFingerprint(in.ConfigurationFingerprint)
+}
+
 // FailoverState reports the coordinator's decision and ownership. RenewedAt,
 // ExpiresAt, and CooldownUntil use Unix seconds. ConfigurationResult and
 // MatchRequired are reported by V2 and V3. V3 also reports HealthDecision and
@@ -178,6 +193,7 @@ func (s SwitchoverState) valid(source Scope) bool {
 
 type Failover interface {
 	Decide(ctx context.Context, in FailoverInput) (*FailoverState, error)
+	Renew(ctx context.Context, in FailoverRenewalInput) (*FailoverState, error)
 	Confirm(ctx context.Context, in FailoverInput) (*FailoverState, error)
 	Inspect(ctx context.Context, in FailoverInput) (*FailoverState, error)
 	Release(ctx context.Context, in FailoverInput) (*FailoverState, error)

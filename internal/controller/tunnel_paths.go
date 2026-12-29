@@ -19,7 +19,7 @@ import (
 	"github.com/andrewreid/cfzt-operator/internal/tunnelconfig"
 )
 
-func (r *CloudflareTunnelReconciler) verifyTunnelPathRoute(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, expected *cfztv1alpha1.CloudflareExposure, route tunnelconfig.Route, options tunnelconfig.PlanOptions) error {
+func (r *CloudflareTunnelReconciler) verifyTunnelPathRoute(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, expected *cfztv1alpha1.CloudflareExposure, route tunnelconfig.Route, options tunnelconfig.PlanOptions, willWrite bool) error {
 	reader := r.tunnelReader()
 	var current cfztv1alpha1.CloudflareExposure
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(expected), &current); err != nil {
@@ -27,19 +27,20 @@ func (r *CloudflareTunnelReconciler) verifyTunnelPathRoute(ctx context.Context, 
 			options.Withdrawn[route.ExposureUID] = true
 			return errTunnelPlanChanged
 		}
-		return err
+		return deferTunnelPath(route, options, err)
 	}
 	if current.UID != expected.UID || current.Spec.TunnelRef.Name != tunnel.Name || !current.DeletionTimestamp.IsZero() {
 		options.Withdrawn[route.ExposureUID] = true
 		return errTunnelPlanChanged
 	}
-	access, err := currentPathAccess(ctx, reader, &current, tunnel)
-	if err != nil && !access.Blocked {
-		options.Invalid[route.ExposureUID] = true
-		delete(options.PathAccess, route.ExposureUID)
-		return err
-	}
 	plannedAccess := options.PathAccess[route.ExposureUID]
+	if willWrite && !plannedAccess.Blocked {
+		ctx = withFreshIdentityLookups(ctx)
+	}
+	access, err := currentPathAccess(ctx, reader, cfClient, &current, tunnel, !plannedAccess.Blocked)
+	if err != nil && !access.Blocked {
+		return deferTunnelPath(route, options, err)
+	}
 	if plannedAccess.Blocked && access.Hash == plannedAccess.Hash {
 		// A block for the current Access intent remains safe even when the
 		// Exposure still advertises an approval for an expired lease.
@@ -74,17 +75,23 @@ func (r *CloudflareTunnelReconciler) verifyTunnelPathRoute(ctx context.Context, 
 		return errTunnelPlanChanged
 	}
 	if err != nil {
-		return err
+		return deferTunnelPath(route, options, err)
 	}
 	if err := verifyOpeningPathLease(ctx, cfClient, tunnel, &current, access); errors.Is(err, errPromotionInputsChanged) {
 		options.PathAccess[route.ExposureUID] = tunnelconfig.PathAccess{Hash: access.Hash, Blocked: true}
 		return errTunnelPlanChanged
 	} else if err != nil {
-		options.Invalid[route.ExposureUID] = true
-		delete(options.PathAccess, route.ExposureUID)
-		return err
+		return deferTunnelPath(route, options, err)
 	}
 	return nil
+}
+
+func deferTunnelPath(route tunnelconfig.Route, options tunnelconfig.PlanOptions, err error) error {
+	options.Invalid[route.ExposureUID] = true
+	if !options.PathAccess[route.ExposureUID].Blocked {
+		delete(options.PathAccess, route.ExposureUID)
+	}
+	return fmt.Errorf("verify routed ingress for %s/%s: %w", route.Namespace, route.Name, err)
 }
 
 func pathAccessPlanMatches(route tunnelconfig.Route, access tunnelconfig.PathAccess) bool {
@@ -214,13 +221,27 @@ func resolvePathOrigin(ctx context.Context, reader client.Reader, namespace stri
 	return tunnelconfig.PathOriginResult{CAHash: hash}, nil
 }
 
-func currentPathAccess(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel) (tunnelconfig.PathAccess, error) {
+func currentPathAccess(ctx context.Context, reader client.Reader, cfClient cloudflare.Client, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, verifyOpening bool) (tunnelconfig.PathAccess, error) {
 	if !exposure.Spec.Access.Enabled {
 		return tunnelconfig.PathAccess{}, nil
 	}
-	hash, err := routedAccessHash(ctx, reader, exposure)
+	if profiledExposure(exposure) && exposure.Spec.Access.Authentication == nil {
+		profile, err := loadExposureProfile(ctx, reader, exposure)
+		if err != nil {
+			return pathAccessAfterLookupError(ctx, reader, exposure, tunnel, err), err
+		}
+		exposure = exposure.DeepCopy()
+		exposure.Spec.Access.Authentication = profileAccessAuthentication(exposure, profile)
+	}
+	ctx = cloudflare.WithScope(ctx, exposureScope(exposure, tunnel.Status.TunnelId))
+	previous := tunnelRouteForExposure(tunnel, exposure)
+	if verifyOpening && (previous == nil || previous.AccessBlocked || previous.RoutesAccessHash != exposure.Status.Cloudflare.RoutesAccessHash ||
+		!pathApplicationAssignmentsMatch(previous, exposure)) {
+		ctx = withFreshIdentityLookups(ctx)
+	}
+	desired, hash, err := routedAccessIntent(ctx, reader, cfClient, exposure)
 	if err != nil {
-		return tunnelconfig.PathAccess{Blocked: invalidRoutedAccessIntent(err)}, err
+		return pathAccessAfterLookupError(ctx, reader, exposure, tunnel, err), err
 	}
 	status := exposure.Status.Cloudflare
 	if !tunnel.Spec.Dns.Manage || hash == "" || !status.RoutesAccessReady || status.RoutesAccessHash != hash ||
@@ -232,7 +253,68 @@ func currentPathAccess(ctx context.Context, reader client.Reader, exposure *cfzt
 	if err != nil {
 		return tunnelconfig.PathAccess{Hash: hash, Blocked: true}, err
 	}
+	if verifyOpening && hasManagedApplicationAuthentication(desired, status.AccessApplications) {
+		if previous == nil || previous.AccessBlocked || previous.RoutesAccessHash != hash || !pathApplicationAssignmentsMatch(previous, exposure) {
+			if err := verifyPathApplicationAuthentication(ctx, exposure, cfClient, desired); err != nil {
+				return pathAccessAfterLookupError(ctx, reader, exposure, tunnel, err), err
+			}
+		}
+	}
 	return tunnelconfig.PathAccess{Hash: hash, ApplicationIDs: appIDs, ApplicationBypass: pathOriginAccessBypass(exposure)}, nil
+}
+
+// A lookup outage can preserve a serving document only while the local approval
+// and the accepted application assignments still authorize it.
+func pathAccessAfterLookupError(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, lookupErr error) tunnelconfig.PathAccess {
+	status := exposure.Status.Cloudflare
+	previous := tunnelRouteForExposure(tunnel, exposure)
+	access := tunnelconfig.PathAccess{Hash: status.RoutesAccessHash}
+	acceptedHash := status.PublicHostnameRouteHash
+	if previous != nil {
+		acceptedHash = acceptedExposureRouteHash(previous.Hash, previous.SourceHash)
+		if previous.AccessBlocked {
+			access.Hash = previous.RoutesAccessHash
+		}
+	}
+	access.Blocked = invalidRoutedAccessIntent(lookupErr) || errors.Is(lookupErr, errInvalidProfile) ||
+		!routedAccessApprovalMatches(exposure, tunnel, acceptedHash)
+	if access.Blocked || previous == nil || previous.AccessBlocked {
+		return access
+	}
+	if previous.RoutesAccessHash != status.RoutesAccessHash || !pathApplicationAssignmentsMatch(previous, exposure) {
+		access.Blocked = true
+		return access
+	}
+	resolved, sourceHash, err := currentExposureOrigin(ctx, reader, GatewayAPIAvailability{}, exposure)
+	if err == nil {
+		var desiredHash string
+		desiredHash, err = resolvedExposureRouteHash(ctx, reader, resolved, sourceHash)
+		if err == nil {
+			access.Blocked = !routedAccessApprovalMatches(exposure, tunnel, desiredHash)
+		}
+	}
+	if errors.Is(err, origin.ErrInvalidOrigin) || errors.Is(err, errInvalidProfile) || errors.Is(err, errExposureSourceDefaultsPending) {
+		access.Blocked = true
+	}
+	return access
+}
+
+func verifyPathApplicationAuthentication(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, cfClient cloudflare.Client, desired []desiredAccessApplication) error {
+	applications := cfClient.AccessApplications()
+	apps, err := applications.List(ctx, exposure.Spec.Hostname)
+	if err != nil {
+		return err
+	}
+	owned, err := prepareRoutedAccessApplications(exposure, desired, apps)
+	if err != nil {
+		return err
+	}
+	status := exposure.Status.Cloudflare.AccessApplications
+	applyManagedAuthentication(desired, owned, status, true)
+	if !routedAccessApplicationsMatch(desired, owned, status, applications.TracksAuthenticationOwnership()) {
+		return fmt.Errorf("%w: Cloudflare could not confirm the approved path Access applications", errIdentityProvidersUnresolved)
+	}
+	return nil
 }
 
 func pathOriginAccessAppIDs(exposure *cfztv1alpha1.CloudflareExposure) (map[string]string, error) {

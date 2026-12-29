@@ -12,17 +12,19 @@ export { Fault } from "./fault.js";
 const operations = new Map([
   ["Tunnel", ["Tunnels.Create", "Tunnels.Rename", "Tunnels.List", "Tunnels.Get", "Tunnels.Delete", "Tunnels.Token", "Tunnels.CleanupPending", "Configurations.Update", "Configurations.UpdateV2", "Configurations.UpdateV3"]],
   ["TunnelRoute", ["TunnelRoutes.List", "TunnelRoutes.Create", "TunnelRoutes.Get", "TunnelRoutes.Edit", "TunnelRoutes.Delete", "TunnelRoutes.CleanupPending"]],
-  ["AccessPolicy", ["AccessPolicies.List", "AccessPolicies.GetMetadata", "AccessPolicies.Get", "AccessPolicies.Create", "AccessPolicies.Update", "AccessPolicies.Delete", "AccessPolicies.CleanupPending"]],
+  ["AccessPolicy", ["AccessPolicies.List", "AccessPolicies.GetMetadata", "AccessPolicies.Get", "AccessPolicies.Create", "AccessPolicies.Update",
+    "AccessPolicies.CreateWithIdentity", "AccessPolicies.UpdateWithIdentity", "AccessPolicies.Delete", "AccessPolicies.CleanupPending", "IdentityProviders.Resolve"]],
   ["Exposure", [
     "Zones.Resolve", "Zones.List", "DNSRecords.List", "DNSRecords.Create", "DNSRecords.Update", "DNSRecords.Delete",
-    "DNSRecords.CreateProtected", "DNSRecords.UpdateProtected",
+    "DNSRecords.CreateProtected", "DNSRecords.UpdateProtected", "DNSRecords.CreateAuthenticated", "DNSRecords.UpdateAuthenticated",
     "AccessApplications.List", "AccessApplications.Create", "AccessApplications.Update", "AccessApplications.Delete", "AccessApplications.Verify",
-    "AccessTags.Ensure", "AccessTags.Delete", "Failover.Decide", "Failover.DecideV2", "Failover.DecideV3", "Failover.Confirm",
+    "AccessApplications.CreateAuthenticated", "AccessApplications.UpdateAuthenticated", "AccessApplications.VerifyAuthentication", "IdentityProviders.Resolve",
+    "AccessTags.Ensure", "AccessTags.Delete", "Failover.Decide", "Failover.DecideV2", "Failover.DecideV3", "Failover.Confirm", "Failover.Renew",
     "Failover.Inspect", "Failover.Release", "Failover.Switchover", "Groups.Unreserve",
   ]],
 ]);
 
-const publicReads = new Set(["Zones.Resolve", "Zones.List", "DNSRecords.List", "AccessApplications.List"]);
+const publicReads = new Set(["Zones.Resolve", "Zones.List", "DNSRecords.List", "AccessApplications.List", "IdentityProviders.Resolve"]);
 const publicDeletes = new Set(["DNSRecords.Delete", "AccessApplications.Delete", "AccessTags.Delete"]);
 const conflictingGroup = Symbol();
 const forwardClockToleranceMillis = 30_000;
@@ -248,6 +250,30 @@ async function decide(storage, env, req, site, state) {
   return evidenceResult(groupResult(next, action, retry), next, configurationResult(next, evidence));
 }
 
+async function renewPublishedOwner(storage, req, site, state) {
+  const {Scope: scope, Input: input} = req;
+  if (!scope.Generation || !scope.TunnelID || scope.Cleanup || scope.ConfigurationFingerprint ||
+      !isObject(input) || Object.keys(input).length !== 2 || !hasFingerprint(input.ConfigurationFingerprint) ||
+      !Number.isSafeInteger(input.LeaseSeconds) || input.LeaseSeconds < 30 || input.LeaseSeconds > 600) throw new Fault("Invalid");
+  await requireSiteTunnel(storage, scope, site);
+  const claim = await storage.get(hostKey(scope));
+  checkEpoch(state, scope, site);
+  const nowMillis = Date.now();
+  const pending = state.switchover;
+  if (claim?.group !== scope.Group || state.hostname !== scope.Hostname || state.dns !== true ||
+      state.confirmedFingerprint !== input.ConfigurationFingerprint || state.proposedFingerprint !== state.confirmedFingerprint ||
+      state.proposalPending || state.cutoverPending || !canPublish(state, nowMillis) ||
+      (pending?.generation === state.generation && pending.deadline > nowMillis)) throw new Fault("Conflict");
+
+  const now = Math.floor(nowMillis / 1000);
+  const {next, action, retry} = renewOwner(state, now, input.LeaseSeconds);
+  if (action === "Renew" && next.expiresAt <= state.expiresAt) {
+    return groupResult(state, "Hold", Math.min(retry, state.expiresAt - now));
+  }
+  if (next !== state) await storage.put(groupKey(scope), next);
+  return groupResult(next, action, retry);
+}
+
 async function groupOperation(storage, env, req, site) {
   const scope = req.Scope;
   if (req.Op === "Groups.Unreserve") {
@@ -261,6 +287,8 @@ async function groupOperation(storage, env, req, site) {
     case "Failover.DecideV2":
     case "Failover.DecideV3":
       return decide(storage, env, req, site, state);
+    case "Failover.Renew":
+      return renewPublishedOwner(storage, req, site, state);
     case "Failover.Confirm": {
       const input = req.Input;
       if (!isObject(input) || !hasFingerprint(input.ConfigurationFingerprint)) throw new Fault("Invalid");
@@ -344,7 +372,7 @@ async function groupOperation(storage, env, req, site) {
 async function standaloneOperation(storage, env, req, site) {
   const scope = req.Scope;
   if (req.Op === "Failover.Decide" || req.Op === "Failover.DecideV2" || req.Op === "Failover.DecideV3" || req.Op === "Failover.Confirm" ||
-      req.Op === "Groups.Unreserve") throw new Fault("Invalid");
+      req.Op === "Failover.Renew" || req.Op === "Groups.Unreserve") throw new Fault("Invalid");
   const retirementKey = retiredKey(scope, site);
   const retired = await storage.get(retirementKey);
   if (retired && (req.Op === "Failover.Inspect" || req.Op === "Failover.Release")) return groupResult(undefined, "Released");

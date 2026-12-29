@@ -22,6 +22,11 @@ import (
 
 const reasonRoutedAccessRequiresManagedDNS = "RoutedAccessRequiresManagedDNS"
 
+type routedAccessPlan struct {
+	apps []desiredAccessApplication
+	hash string
+}
+
 type resolvedAccessPolicy struct {
 	ID                string
 	UID               types.UID
@@ -57,6 +62,7 @@ func resolveAccessPolicy(ctx context.Context, reader client.Reader, ref cfztv1al
 func conditionalManagedBypass(policy *cfztv1alpha1.CloudflareAccessPolicy) bool {
 	rules := policy.Spec.Rules
 	return policy.Spec.Decision == cloudflare.AccessDecisionBypass && !policy.Spec.PurposeJustification.Required &&
+		!accessPolicyHasIdentitySelectors(rules) &&
 		cloudflare.ConditionalBypassRules(translateRules(rules.Include), translateRules(rules.Exclude), translateRules(rules.Require))
 }
 
@@ -82,20 +88,51 @@ func effectiveAccessTargets(exposure *cfztv1alpha1.CloudflareExposure) []cfztv1a
 		if route.Access == nil {
 			continue
 		}
+		policies := route.Access.Policies
+		if route.Access.Authentication != nil && len(policies) == 0 && !route.Access.Public {
+			policies = enclosingRoutePolicies(exposure, route.Match.PathPrefix)
+		}
 		targets = append(targets, cfztv1alpha1.AccessApplicationTarget{
 			Name: route.Name, Domains: []cfztv1alpha1.AccessApplicationDomain{cfztv1alpha1.AccessApplicationDomain(hostname + route.Match.PathPrefix)},
-			Policies: route.Access.Policies,
+			Policies: policies, Authentication: route.Access.Authentication,
 		})
 	}
 	return targets
 }
 
+func enclosingRoutePolicies(exposure *cfztv1alpha1.CloudflareExposure, path string) []cfztv1alpha1.AccessApplicationPolicyBinding {
+	policies := exposure.Spec.Access.Policies
+	longest := 0
+	for _, route := range exposure.Spec.Routes {
+		prefix := route.Match.PathPrefix
+		if route.Access == nil || (!route.Access.Public && len(route.Access.Policies) == 0) ||
+			len(prefix) <= longest || !strings.HasPrefix(path, prefix+"/") {
+			continue
+		}
+		longest = len(prefix)
+		policies = route.Access.Policies
+	}
+	return policies
+}
+
 func routedAccessHash(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure) (string, error) {
-	_, hash, err := routedAccessIntent(ctx, reader, exposure)
+	_, hash, err := routedAccessIntent(ctx, reader, nil, exposure)
 	return hash, err
 }
 
-func routedAccessIntent(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure) ([]desiredAccessApplication, string, error) {
+func routedAccessIntent(ctx context.Context, reader client.Reader, cfClient cloudflare.Client, exposure *cfztv1alpha1.CloudflareExposure) ([]desiredAccessApplication, string, error) {
+	return buildRoutedAccessIntent(ctx, reader, exposure, func(ctx context.Context, apps []desiredAccessApplication) error {
+		if exposure.Spec.Failover != nil {
+			// Leave time to renew a live lease if the lookup stalls.
+			lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			return resolveAccessAuthentication(lookupCtx, cfClient, exposure, apps)
+		}
+		return resolveAccessAuthentication(ctx, cfClient, exposure, apps)
+	})
+}
+
+func buildRoutedAccessIntent(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure, resolveAuthentication func(context.Context, []desiredAccessApplication) error) ([]desiredAccessApplication, string, error) {
 	if !protectedPathExposure(exposure) {
 		return nil, "", nil
 	}
@@ -113,15 +150,21 @@ func routedAccessIntent(ctx context.Context, reader client.Reader, exposure *cfz
 		Bindings          []cfztv1alpha1.AccessApplicationPolicyBinding
 		Policies          []resolvedAccessPolicy
 		Public            bool
+		Authentication    *cloudflare.AccessAuthentication `json:",omitempty"`
 	}
 	intent := struct {
 		Paths []pathIntent
 		Apps  []appIntent
 	}{}
 	for _, route := range exposure.Spec.Routes {
-		if access := route.Access; access != nil && (route.Match.ExactPath != "" ||
-			cloudflare.IngressPath(route.Match.PathPrefix, false) == "" || access.Public == (len(access.Policies) != 0)) {
-			return nil, "", fmt.Errorf("%w: invalid Access override for %q", errAccessApplicationsUnsupported, route.Name)
+		if access := route.Access; access != nil {
+			override := len(access.Policies) != 0 || access.Authentication != nil
+			if route.Match.ExactPath != "" || cloudflare.IngressPath(route.Match.PathPrefix, false) == "" || access.Public == override {
+				return nil, "", fmt.Errorf("%w: invalid Access override for %q", errAccessApplicationsUnsupported, route.Name)
+			}
+			if access.Authentication != nil && len(access.Policies) == 0 && len(enclosingRoutePolicies(exposure, route.Match.PathPrefix)) == 0 {
+				return nil, "", fmt.Errorf("%w: authentication on route %q requires protected policies", errAccessApplicationsUnsupported, route.Name)
+			}
 		}
 		intent.Paths = append(intent.Paths, pathIntent{route.Name, route.Match, effectivePathApplication(route, exposure.Spec.Routes)})
 	}
@@ -160,10 +203,15 @@ func routedAccessIntent(ctx context.Context, reader client.Reader, exposure *cfz
 	if err != nil {
 		return nil, "", err
 	}
+	if resolveAuthentication != nil {
+		if err := resolveAuthentication(ctx, desired); err != nil {
+			return nil, "", err
+		}
+	}
 	for _, app := range desired {
 		entry := appIntent{
 			Name: app.spec.Name, DisplayName: app.input.Name, Domains: app.input.Domains,
-			Bindings: app.spec.Policies, Public: app.input.Public,
+			Bindings: app.spec.Policies, Public: app.input.Public, Authentication: app.input.Authentication,
 		}
 		for _, binding := range entry.Bindings {
 			entry.Policies = append(entry.Policies, policies[binding.PolicyRef])
@@ -177,17 +225,54 @@ func routedAccessIntent(ctx context.Context, reader client.Reader, exposure *cfz
 	return desired, hashStrings([]string{string(data)}), nil
 }
 
-// An unavailable Kubernetes API does not invalidate an observed Access binding.
+// An unavailable API does not invalidate an observed Access binding.
 func invalidRoutedAccessIntent(err error) bool {
 	return errors.Is(err, errPolicyNotFound) || errors.Is(err, errPolicyNotReady) ||
-		errors.Is(err, errAccessApplicationsUnsupported) || errors.Is(err, errHostnameConflict)
+		errors.Is(err, errAccessApplicationsUnsupported) || errors.Is(err, errHostnameConflict) ||
+		errors.Is(err, errIdentityProvidersUnresolved)
 }
 
 func invalidateRoutedAccess(status *cfztv1alpha1.ExposureCloudflareStatus) {
 	status.RoutesAccessReady = false
 	status.RoutesAccessHash = ""
+	status.RoutesAccessObservedGeneration = 0
+	status.RoutesAccessRouteHash = ""
 	status.RoutesAccessTunnelID = ""
 	status.RoutesAccessLeaseGeneration = 0
+}
+
+// routedAccessApprovalMatches checks the local evidence available when an
+// identity provider lookup cannot finish. Only successful verification can
+// bind an approval to a new Exposure generation or profile revision.
+func routedAccessApprovalMatches(exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, desiredRouteHash string) bool {
+	status := exposure.Status.Cloudflare
+	if !tunnel.Spec.Dns.Manage || !status.RoutesAccessReady || status.RoutesAccessHash == "" ||
+		tunnel.Status.TunnelId == "" || status.RoutesAccessTunnelID != tunnel.Status.TunnelId ||
+		desiredRouteHash == "" || status.PublicHostnameRouteHash != desiredRouteHash {
+		return false
+	}
+	if exposure.Spec.Failover != nil {
+		lease := exposure.Status.Failover
+		if status.RoutesAccessLeaseGeneration <= 0 || lease.Role != rolePrimary || lease.SiteID == "" ||
+			lease.LeaseOwner != lease.SiteID || lease.ObservedPrimaryTunnelID != tunnel.Status.TunnelId {
+			return false
+		}
+	}
+	if status.RoutesAccessObservedGeneration != 0 || status.RoutesAccessRouteHash != "" {
+		return status.RoutesAccessObservedGeneration == exposure.Generation && status.RoutesAccessRouteHash == desiredRouteHash
+	}
+	// Existing approvals predate the explicit generation and route binding.
+	publication := meta.FindStatusCondition(exposure.Status.Conditions, ConditionPublicationReady)
+	if publication == nil {
+		publication = meta.FindStatusCondition(exposure.Status.Conditions, ConditionReady)
+	}
+	return publication != nil && publication.Status == metav1.ConditionTrue &&
+		publication.ObservedGeneration == exposure.Generation && publication.Reason == ReasonReconciled
+}
+
+func recordRoutedAccessApproval(status *cfztv1alpha1.ExposureCloudflareStatus, exposure *cfztv1alpha1.CloudflareExposure) {
+	status.RoutesAccessObservedGeneration = exposure.Generation
+	status.RoutesAccessRouteHash = status.PublicHostnameRouteHash
 }
 
 func tunnelIngressConfirmed(tunnel *cfztv1alpha1.CloudflareTunnel) bool {
@@ -209,12 +294,12 @@ func pathExposureWithdrawn(tunnel *cfztv1alpha1.CloudflareTunnel, exposure *cfzt
 	})
 }
 
-func (r *CloudflareExposureReconciler) prepareProtectedPathPublication(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, routeHash string) (ctrl.Result, bool, error) {
-	hash, err := routedAccessHash(ctx, r.exposureReader(), exposure)
-	if err != nil && !invalidRoutedAccessIntent(err) {
-		return ctrl.Result{}, true, err
-	}
+func (r *CloudflareExposureReconciler) prepareProtectedPathPublication(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, routeHash, hash string, err error) (ctrl.Result, bool, error) {
 	status := exposure.Status.Cloudflare
+	if err != nil && !invalidRoutedAccessIntent(err) {
+		result, retryErr := r.retryRoutedIdentityProviderLookup(ctx, exposure, tunnel, cfClient, err)
+		return result, true, retryErr
+	}
 	if status.RoutesAccessReady && (err != nil || status.RoutesAccessHash != hash || status.RoutesAccessTunnelID != tunnel.Status.TunnelId || !tunnel.Spec.Dns.Manage) {
 		invalidateRoutedAccess(&status)
 		return ctrl.Result{RequeueAfter: immediateRequeueDelay}, true, r.setExposureStatus(ctx, exposure, status, false, ReasonAccessPending, "Waiting for the tunnel to block ingress for the current Access configuration")
@@ -232,8 +317,8 @@ func (r *CloudflareExposureReconciler) prepareProtectedPathPublication(ctx conte
 				return leaseRequeue, true, leaseErr
 			}
 		}
-		result, done, statusErr := r.reportDesiredAccessError(ctx, exposure, status, err)
-		return exposureRequeue(result, leaseRequeue), done, statusErr
+		result, statusErr := r.reportDesiredAccessError(ctx, exposure, status, err)
+		return exposureRequeue(result, leaseRequeue), true, statusErr
 	}
 	route := tunnelRouteForExposure(tunnel, exposure)
 	if !tunnelIngressConfirmed(tunnel) || !tunnel.DeletionTimestamp.IsZero() || route == nil ||
@@ -243,6 +328,58 @@ func (r *CloudflareExposureReconciler) prepareProtectedPathPublication(ctx conte
 		return result, true, err
 	}
 	return ctrl.Result{}, false, nil
+}
+
+func (r *CloudflareExposureReconciler) retryRoutedIdentityProviderLookup(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, lookupErr error) (ctrl.Result, error) {
+	if !errors.Is(lookupErr, errIdentityProviderLookup) {
+		return ctrl.Result{}, lookupErr
+	}
+	if exposure.Status.Cloudflare.RoutesAccessReady {
+		approved, err := r.proveRoutedAccessApproval(ctx, exposure, tunnel)
+		if approved {
+			renewErr := r.renewRoutedLeaseWhileAccessUnavailable(ctx, exposure, tunnel, cfClient)
+			return ctrl.Result{}, errors.Join(lookupErr, renewErr)
+		}
+		message := "Waiting for Cloudflare identity providers to verify the current path Access configuration"
+		if identityProviderLookupDenied(lookupErr) {
+			message = messageIdentityProviderLookupDenied
+		}
+		statusErr := r.updateExposurePublication(ctx, exposure, false, ReasonIdentityProvidersUnresolved, message, func(latest *cfztv1alpha1.CloudflareExposure) {
+			invalidateRoutedAccess(&latest.Status.Cloudflare)
+		})
+		if identityProviderLookupDenied(lookupErr) && statusErr == nil {
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
+		return ctrl.Result{}, errors.Join(lookupErr, err, statusErr)
+	}
+	if identityProviderLookupDenied(lookupErr) {
+		result, statusErr := r.reportDesiredAccessError(ctx, exposure, exposure.Status.Cloudflare, lookupErr)
+		return result, statusErr
+	}
+	return ctrl.Result{}, lookupErr
+}
+
+func (r *CloudflareExposureReconciler) proveRoutedAccessApproval(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel) (bool, error) {
+	current, err := r.currentPromotionExposure(ctx, exposure)
+	if err != nil {
+		return false, err
+	}
+	reader := r.exposureReader()
+	var currentTunnel cfztv1alpha1.CloudflareTunnel
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(tunnel), &currentTunnel); err != nil {
+		return false, err
+	}
+	routeHash := current.Status.Cloudflare.PublicHostnameRouteHash
+	if !samePromotionTunnel(tunnel, &currentTunnel) || !routedAccessApprovalMatches(current, &currentTunnel, routeHash) {
+		return false, nil
+	}
+	route := tunnelRouteForExposure(&currentTunnel, current)
+	if route == nil || route.RoutesAccessHash != current.Status.Cloudflare.RoutesAccessHash ||
+		(!route.AccessBlocked && !pathApplicationAssignmentsMatch(route, current)) {
+		return false, nil
+	}
+	_, err = resolveAcceptedPromotionRoute(ctx, reader, r.GatewayAPI, current, &currentTunnel, routeHash)
+	return err == nil, err
 }
 
 type preservePathHealthKey struct{}
@@ -258,12 +395,12 @@ func (r *CloudflareExposureReconciler) waitForProtectedPathIngress(ctx context.C
 		return r.waitForIngress(ctx, exposure, tunnel, cfClient, routeHash, message)
 	}
 
-	promotion := r.evaluatePromotion(ctx, exposure, tunnel, true)
+	ctx = cloudflare.WithScope(ctx, exposureScope(exposure, tunnel.Status.TunnelId))
+	promotion := r.evaluatePromotion(ctx, cfClient, exposure, tunnel, true, nil)
 	if promotion.accessErr != nil && !invalidRoutedAccessIntent(promotion.accessErr) {
-		return ctrl.Result{}, promotion.accessErr
+		return r.retryRoutedIdentityProviderLookup(ctx, exposure, tunnel, cfClient, promotion.accessErr)
 	}
 	promotion.pathPublicationPending = true
-	ctx = cloudflare.WithScope(ctx, exposureScope(exposure, tunnel.Status.TunnelId))
 	state, requeue, err := r.reconcileFailoverRole(ctx, exposure, tunnel, cfClient, &promotion)
 	if state == nil || err != nil {
 		return requeue, err
@@ -282,11 +419,11 @@ func (r *CloudflareExposureReconciler) waitForProtectedPathIngress(ctx context.C
 	return exposureRequeue(result, requeue), err
 }
 
-type pathPublicationWriteKey struct{}
+type publicationWriteCheckKey struct{}
 type pathApprovalCheckKey struct{}
 
-func checkPathPublicationWrite(ctx context.Context) error {
-	if check, _ := ctx.Value(pathPublicationWriteKey{}).(func() error); check != nil {
+func checkPublicationWrite(ctx context.Context) error {
+	if check, _ := ctx.Value(publicationWriteCheckKey{}).(func() error); check != nil {
 		return check()
 	}
 	return nil
@@ -295,19 +432,12 @@ func checkPathPublicationWrite(ctx context.Context) error {
 // verifyPathPublication checks the staged route and Access intent again at the
 // write boundary. The accepted route reports the logical origin plan even when
 // ingress consists only of an HTTP 503.
-func (r *CloudflareExposureReconciler) verifyPathPublication(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, hash string, blocked bool) error {
+func (r *CloudflareExposureReconciler) verifyPathPublication(ctx context.Context, cfClient cloudflare.Client, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, hash string, blocked bool) error {
 	current, err := r.currentPromotionExposure(ctx, exposure)
 	if err != nil {
 		return err
 	}
 	reader := r.exposureReader()
-	currentHash, err := routedAccessHash(ctx, reader, current)
-	if err != nil && !invalidRoutedAccessIntent(err) {
-		return err
-	}
-	if err != nil || currentHash != hash || current.Status.Cloudflare.RoutesAccessReady == blocked {
-		return errPromotionInputsChanged
-	}
 	var currentTunnel cfztv1alpha1.CloudflareTunnel
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(tunnel), &currentTunnel); err != nil {
 		return err
@@ -317,8 +447,16 @@ func (r *CloudflareExposureReconciler) verifyPathPublication(ctx context.Context
 		return errPromotionInputsChanged
 	}
 	published := exposure.Status.Cloudflare.PublicHostnameRouteHash
-	if err := verifyExpectedPromotionRoute(ctx, reader, r.GatewayAPI, current, &currentTunnel, published); err != nil {
+	effective, err := resolveExpectedPromotionRoute(ctx, reader, r.GatewayAPI, current, &currentTunnel, published)
+	if err != nil {
 		return err
+	}
+	_, currentHash, err := routedAccessIntent(ctx, reader, cfClient, effective)
+	if err != nil && !invalidRoutedAccessIntent(err) {
+		return err
+	}
+	if err != nil || currentHash != hash || current.Status.Cloudflare.RoutesAccessReady == blocked {
+		return errPromotionInputsChanged
 	}
 	route := tunnelRouteForExposure(&currentTunnel, current)
 	if route == nil || route.RoutesAccessHash != hash || route.AccessBlocked != blocked {
@@ -375,13 +513,9 @@ func verifyRoutedLease(ctx context.Context, cfClient cloudflare.Client, siteID, 
 	return nil
 }
 
-func (r *CloudflareExposureReconciler) reconcileProtectedPathPublication(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, state *cloudflare.FailoverState, promotion *promotionEvaluation, leaseRequeue ctrl.Result) (ctrl.Result, error) {
+func (r *CloudflareExposureReconciler) reconcileProtectedPathPublication(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, state *cloudflare.FailoverState, promotion *promotionEvaluation, leaseRequeue ctrl.Result, plan routedAccessPlan) (ctrl.Result, error) {
 	status := exposure.Status.Cloudflare
-	desired, hash, err := routedAccessIntent(ctx, r.exposureReader(), exposure)
-	if err != nil {
-		result, _, err := r.reportDesiredAccessError(ctx, exposure, status, err)
-		return result, err
-	}
+	desired, hash := plan.apps, plan.hash
 	acquisition := routedLeaseAcquisition(state)
 	approvalCurrent := status.RoutesAccessReady && status.RoutesAccessHash == hash &&
 		status.RoutesAccessTunnelID == tunnel.Status.TunnelId && status.RoutesAccessLeaseGeneration == acquisition
@@ -395,9 +529,10 @@ func (r *CloudflareExposureReconciler) reconcileProtectedPathPublication(ctx con
 	owned, err := prepareRoutedAccessApplications(exposure, desired, apps)
 	if err != nil {
 		invalidateRoutedAccess(&status)
-		result, _, err := r.reportDesiredAccessError(ctx, exposure, status, err)
+		result, err := r.reportDesiredAccessError(ctx, exposure, status, err)
 		return result, err
 	}
+	applyManagedAuthentication(desired, owned, status.AccessApplications, true)
 	if approvalCurrent {
 		return r.reconcileVerifiedPathPublication(ctx, exposure, tunnel, cfClient, state, promotion, leaseRequeue, desired, owned)
 	}
@@ -415,7 +550,7 @@ func (r *CloudflareExposureReconciler) waitForRoutedAccess(ctx context.Context, 
 
 func (r *CloudflareExposureReconciler) reconcileVerifiedPathPublication(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, state *cloudflare.FailoverState, promotion *promotionEvaluation, leaseRequeue ctrl.Result, desired []desiredAccessApplication, owned []ownedAccessApplication) (ctrl.Result, error) {
 	status := exposure.Status.Cloudflare
-	if !routedAccessApplicationsMatch(desired, owned, status.AccessApplications) {
+	if !routedAccessApplicationsMatch(desired, owned, status.AccessApplications, cfClient.AccessApplications().TracksAuthenticationOwnership()) {
 		return r.blockRoutedAccess(ctx, exposure, status, "Waiting for blocked ingress before repairing the managed path Access applications")
 	}
 	if slices.ContainsFunc(desired, func(app desiredAccessApplication) bool { return len(app.bypassPolicyUUIDs) != 0 }) {
@@ -445,37 +580,45 @@ func (r *CloudflareExposureReconciler) reconcileVerifiedPathPublication(ctx cont
 	if route == nil || route.AccessBlocked {
 		return r.waitForRoutedAccess(ctx, exposure, status, "Waiting for the tunnel to confirm the verified path ingress")
 	}
-	if err := r.verifyPathPublication(ctx, exposure, tunnel, status.RoutesAccessHash, false); err != nil {
-		return ctrl.Result{}, err
+	if err := r.verifyPathPublication(ctx, cfClient, exposure, tunnel, status.RoutesAccessHash, false); err != nil {
+		return r.retryRoutedIdentityProviderLookup(ctx, exposure, tunnel, cfClient, err)
 	}
 	if promotion != nil {
 		return r.confirmPromotion(ctx, exposure, tunnel, cfClient, status, state, promotion, leaseRequeue)
 	}
+	recordRoutedAccessApproval(&status, exposure)
 	if message := unavailablePathOrigins(tunnel, exposure); message != "" {
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setExposureStatus(ctx, exposure, status, false, ReasonOriginInvalid, message)
 	}
-	return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setExposureStatus(ctx, exposure, status, true, ReasonReconciled, "Exposure reconciled")
+	requeue := ctrl.Result{}
+	if scheduledExposureWork(ctx) == nil {
+		requeue.RequeueAfter = 30 * time.Second
+	}
+	return r.completeExposurePublication(ctx, exposure, status, requeue)
 }
 
 func (r *CloudflareExposureReconciler) stageProtectedPathPublication(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, promotion *promotionEvaluation, desired []desiredAccessApplication, owned []ownedAccessApplication, hash string, acquisition int64) (ctrl.Result, error) {
 	status := exposure.Status.Cloudflare
-	check := func() error { return r.verifyPathPublication(ctx, exposure, tunnel, hash, true) }
+	check := func() error { return r.verifyPathPublication(ctx, cfClient, exposure, tunnel, hash, true) }
 	if err := check(); err != nil {
 		return ctrl.Result{}, err
 	}
-	writeCtx := context.WithValue(ctx, pathPublicationWriteKey{}, check)
+	writeCtx := context.WithValue(ctx, publicationWriteCheckKey{}, func() error {
+		return r.verifyPathPublication(withFreshIdentityLookups(ctx), cfClient, exposure, tunnel, hash, true)
+	})
 	applications, err := r.reconcileOwnedAccessApplications(writeCtx, exposure, cfClient, desired, owned)
-	status.AccessApplications = applications
 	if err != nil {
+		status.AccessApplications = retainManagedAuthentication(applications, status.AccessApplications)
 		if errors.Is(err, errPromotionInputsChanged) {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, errors.Join(err, r.setExposureStatus(ctx, exposure, status, false, ReasonAccessAppPending, err.Error()))
 	}
-	if healthAware(exposure) && !promotion.geoHealthExpiry.After(r.promotionTime(exposure)) {
+	status.AccessApplications = applications
+	if healthAware(exposure) && !promotion.geoHealthExpiry.After(r.promotionTime()) {
 		return ctrl.Result{}, r.setExposureStatus(ctx, exposure, status, false, ReasonFailoverHealthUnknown, messageGeographicHealthUnknown)
 	}
-	result, done, err := r.reconcileExposureDNS(writeCtx, exposure, tunnel, cfClient, &status, true)
+	result, done, err := r.reconcileExposureDNS(writeCtx, exposure, tunnel, cfClient, &status, true, desired)
 	if done || err != nil {
 		return result, err
 	}
@@ -489,7 +632,7 @@ func (r *CloudflareExposureReconciler) stageProtectedPathPublication(ctx context
 		case errors.Is(err, cloudflare.ErrAccessPending):
 			return r.waitForRoutedAccess(ctx, exposure, status, "Waiting for Cloudflare to verify the desired path Access applications and managed DNS")
 		case errors.Is(err, cloudflare.ErrConflict):
-			result, _, statusErr := r.reportDesiredAccessError(ctx, exposure, status, fmt.Errorf("%w: Cloudflare could not verify the expected path Access and DNS resources", errHostnameConflict))
+			result, statusErr := r.reportDesiredAccessError(ctx, exposure, status, fmt.Errorf("%w: Cloudflare could not verify the expected path Access and DNS resources", errHostnameConflict))
 			return result, statusErr
 		default:
 			return ctrl.Result{}, errors.Join(err, r.setExposureStatus(ctx, exposure, status, false, ReasonAccessAppPending, err.Error()))
@@ -497,13 +640,14 @@ func (r *CloudflareExposureReconciler) stageProtectedPathPublication(ctx context
 	}
 	status.RoutesAccessHash = hash
 	status.RoutesAccessReady = true
+	recordRoutedAccessApproval(&status, exposure)
 	status.RoutesAccessTunnelID = tunnel.Status.TunnelId
 	status.RoutesAccessLeaseGeneration = acquisition
 	ctx = context.WithValue(ctx, pathApprovalCheckKey{}, func() error {
-		if err := verifyRoutedLease(ctx, cfClient, r.SiteID, tunnel.Status.TunnelId, acquisition, r.promotionTime(exposure)); err != nil {
+		if err := verifyRoutedLease(ctx, cfClient, r.SiteID, tunnel.Status.TunnelId, acquisition, r.promotionTime()); err != nil {
 			return err
 		}
-		return check()
+		return r.verifyPathPublication(withFreshIdentityLookups(ctx), cfClient, exposure, tunnel, hash, true)
 	})
 	return r.waitForRoutedAccess(ctx, exposure, status, "Waiting for the tunnel to confirm the verified path ingress")
 }
@@ -520,7 +664,7 @@ func prepareRoutedAccessApplications(exposure *cfztv1alpha1.CloudflareExposure, 
 	return prepareOwnedAccessApplications(exposure.Spec.Hostname, owner, desired, apps)
 }
 
-func routedAccessApplicationsMatch(desired []desiredAccessApplication, owned []ownedAccessApplication, status []cfztv1alpha1.ExposureAccessApplicationStatus) bool {
+func routedAccessApplicationsMatch(desired []desiredAccessApplication, owned []ownedAccessApplication, status []cfztv1alpha1.ExposureAccessApplicationStatus, trackAuthentication bool) bool {
 	expected, err := exactRoutedAccessExpectations(desired, status)
 	if err != nil || len(owned) != len(desired) {
 		return false
@@ -531,7 +675,7 @@ func routedAccessApplicationsMatch(desired []desiredAccessApplication, owned []o
 	}
 	for i, want := range desired {
 		app := byID[expected.Applications[i].ID]
-		if app.Public != want.input.Public || !accessApplicationMatchesDesired(app, want.input) {
+		if app.Public != want.input.Public || !accessApplicationMatchesDesired(app, want.input, trackAuthentication) {
 			return false
 		}
 	}
@@ -559,7 +703,7 @@ func exactRoutedAccessExpectations(desired []desiredAccessApplication, status []
 		seenIDs[id] = true
 		expected.Applications = append(expected.Applications, cloudflare.AccessApplicationExpectation{
 			ID: id, Domains: want.input.Domains, PolicyUUIDs: want.input.PolicyUUIDs, Public: want.input.Public,
-			BypassPolicyUUIDs: want.bypassPolicyUUIDs,
+			BypassPolicyUUIDs: want.bypassPolicyUUIDs, Authentication: expectedAccessAuthentication(want.input),
 		})
 	}
 	return expected, nil

@@ -33,14 +33,14 @@ import (
 const profileTestTimeout = 8 * time.Second
 
 var _ = Describe("Exposure profile integration", func() {
-	It("publishes and withdraws a Service source as its namespaced profile changes", func() {
+	It("publishes and withdraws Service sources across namespaces as their shared profile changes", func() {
 		const name = "profile-service"
+		const otherNamespace = "profile-service-other"
 		fake, tunnel := newGatewayTestTunnel(name)
-		startProfileTestManager(name, fake, nil, nil)
-		service := createService(ctx, name, "backend", 8443)
-		backend := service.Name + "." + service.Namespace + ".svc.cluster.local"
+		ensureNamespace(ctx, otherNamespace)
+		startProfileTestManager(name, fake, nil, nil, otherNamespace)
 		profile := &cfztv1alpha1.CloudflareExposureProfile{
-			Name: "shared", Namespace: name,
+			Name: name,
 			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
 				Origin: &cfztv1alpha1.ExposureProfileOrigin{
 					TLS: &cfztv1alpha1.ExposureProfileTLS{},
@@ -50,81 +50,103 @@ var _ = Describe("Exposure profile integration", func() {
 				},
 			},
 		}
-		foreign := profile.DeepCopy()
-		foreign.Namespace = "profile-other-namespace"
-		ensureNamespace(ctx, foreign.Namespace)
-		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
-		exposure := newProfileTestExposure(tunnel, profile)
-		exposure.Annotations = map[string]string{"test.example/source": "user-configured"}
-		exposure.Spec.SourceRef = &cfztv1alpha1.SourceRef{ApiVersion: "v1", Kind: origin.ServiceKind, Name: service.Name}
-		exposure.Spec.Origin = &cfztv1alpha1.OriginSpec{
-			Protocol: testHTTPSProtocol, Timeouts: &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: 3 * time.Second}},
+		type consumer struct {
+			exposure, baseline *cfztv1alpha1.CloudflareExposure
+			service            *corev1.Service
+			target, hash       string
 		}
-		Expect(k8sClient.Create(ctx, exposure)).To(Succeed())
-		waitForProfileWithdrawal(fake, exposure, profile.Name)
+		namespaces := []string{name, otherNamespace}
+		consumers := make([]consumer, 0, len(namespaces))
+		for _, namespace := range namespaces {
+			service := createService(ctx, namespace, "backend", 8443)
+			backend := service.Name + "." + namespace + ".svc.cluster.local"
+			exposure := newProfileTestExposure(namespace, tunnel, profile)
+			exposure.Annotations = map[string]string{"test.example/source": "user-configured"}
+			exposure.Spec.SourceRef = &cfztv1alpha1.SourceRef{ApiVersion: "v1", Kind: origin.ServiceKind, Name: service.Name}
+			exposure.Spec.Origin = &cfztv1alpha1.OriginSpec{
+				Protocol: testHTTPSProtocol, Timeouts: &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: 3 * time.Second}},
+			}
+			Expect(k8sClient.Create(ctx, exposure)).To(Succeed())
+			waitForProfileWithdrawal(fake, exposure, profile.Name)
+			consumers = append(consumers, consumer{exposure: exposure, service: service, target: "https://" + backend + ":8443"})
+		}
 		Expect(fake.DNSWriteCalls()).To(BeZero())
 
-		By("publishing the route when its local profile is created")
+		By("publishing both routes when the shared profile is created")
 		Expect(k8sClient.Create(ctx, profile)).To(Succeed())
-		waitForProfileReady(profile, metav1.ConditionTrue)
+		waitForProfileReady(profile)
 		Expect(profile.Finalizers).To(BeEmpty())
 		Expect(profile.OwnerReferences).To(BeEmpty())
 		want := &cloudflare.OriginRequest{ConnectTimeout: 3, TLSTimeout: 4}
-		target := "https://" + backend + ":8443"
-		waitForGatewayRoute(fake, exposure, target, want)
-		expectGatewayDNS(fake, exposure)
-		Expect(exposure.Spec.Origin).To(Equal(&cfztv1alpha1.OriginSpec{
-			Protocol: testHTTPSProtocol, Host: backend, Port: 8443,
-			Timeouts: &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: 3 * time.Second}},
-		}))
-		Expect(exposure.OwnerReferences).To(HaveLen(1))
-		Expect(exposure.OwnerReferences[0].UID).To(Equal(service.UID))
-		Expect(exposure.Annotations).To(Equal(map[string]string{"test.example/source": "user-configured"}))
-		baseline := exposure.DeepCopy()
-		initialHash := exposure.Status.Cloudflare.PublicHostnameRouteHash
+		for i := range consumers {
+			c := &consumers[i]
+			waitForGatewayRoute(fake, c.exposure, c.target, want)
+			expectGatewayDNS(fake, c.exposure)
+			backend := c.service.Name + "." + c.service.Namespace + ".svc.cluster.local"
+			Expect(c.exposure.Spec.Origin).To(Equal(&cfztv1alpha1.OriginSpec{
+				Protocol: testHTTPSProtocol, Host: backend, Port: 8443,
+				Timeouts: &cfztv1alpha1.OriginTimeouts{Connect: &metav1.Duration{Duration: 3 * time.Second}},
+			}))
+			Expect(c.exposure.OwnerReferences).To(HaveLen(1))
+			Expect(c.exposure.OwnerReferences[0].UID).To(Equal(c.service.UID))
+			Expect(c.exposure.Annotations).To(Equal(map[string]string{"test.example/source": "user-configured"}))
+			c.baseline = c.exposure.DeepCopy()
+			c.hash = c.exposure.Status.Cloudflare.PublicHostnameRouteHash
+		}
 		initialProfile := profile.DeepCopy()
 
-		By("applying profile timeout changes without rewriting the exposure")
+		By("applying profile timeout changes to both routes")
 		updateProfileTestObject(profile, func() { profile.Spec.Origin.Timeouts.TLSHandshake.Duration = 7 * time.Second })
-		waitForProfileReady(profile, metav1.ConditionTrue)
+		waitForProfileReady(profile)
 		want.TLSTimeout = 7
-		waitForGatewayRoute(fake, exposure, target, want)
-		Expect(exposure.Status.Cloudflare.PublicHostnameRouteHash).To(MatchRegexp("^sha256:[0-9a-f]{64}$"))
-		Expect(exposure.Status.Cloudflare.PublicHostnameRouteHash).NotTo(Equal(initialHash))
-		expectProfileExposureUnchanged(exposure, baseline)
+		for _, c := range consumers {
+			waitForGatewayRoute(fake, c.exposure, c.target, want)
+			Expect(c.exposure.Status.Cloudflare.PublicHostnameRouteHash).To(MatchRegexp("^sha256:[0-9a-f]{64}$"))
+			Expect(c.exposure.Status.Cloudflare.PublicHostnameRouteHash).NotTo(Equal(c.hash))
+			expectProfileExposureUnchanged(c.exposure, c.baseline)
+		}
 
-		By("withdrawing ingress when the profile is deleted and rebinding a replacement")
-		replacement := &cfztv1alpha1.CloudflareExposureProfile{Name: profile.Name, Namespace: profile.Namespace, Spec: initialProfile.Spec}
+		By("withdrawing both routes when the profile is deleted and rebinding a replacement")
+		replacement := &cfztv1alpha1.CloudflareExposureProfile{Name: profile.Name, Spec: initialProfile.Spec}
 		Expect(k8sClient.Delete(ctx, profile)).To(Succeed())
-		waitForProfileWithdrawal(fake, exposure, profile.Name)
+		for _, c := range consumers {
+			waitForProfileWithdrawal(fake, c.exposure, profile.Name)
+			expectProfileExposureUnchanged(c.exposure, c.baseline)
+		}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(profile), profile)).To(MatchError(apierrors.IsNotFound, "a deleted profile"))
-		expectProfileExposureUnchanged(exposure, baseline)
 		Expect(k8sClient.Create(ctx, replacement)).To(Succeed())
 		Expect(replacement.UID).NotTo(Equal(initialProfile.UID))
 		Expect(replacement.Generation).To(Equal(initialProfile.Generation))
 		want.TLSTimeout = 4
-		waitForGatewayRoute(fake, exposure, target, want)
-		Expect(exposure.Status.Cloudflare.PublicHostnameRouteHash).NotTo(Equal(initialHash))
-		expectProfileExposureUnchanged(exposure, baseline)
+		for _, c := range consumers {
+			waitForGatewayRoute(fake, c.exposure, c.target, want)
+			Expect(c.exposure.Status.Cloudflare.PublicHostnameRouteHash).NotTo(Equal(c.hash))
+			expectProfileExposureUnchanged(c.exposure, c.baseline)
+		}
 
-		By("cleaning up the exposure's DNS when its profile is missing")
+		By("cleaning up consumer DNS when the profile is missing")
 		Expect(k8sClient.Delete(ctx, replacement)).To(Succeed())
-		waitForProfileWithdrawal(fake, exposure, profile.Name)
-		deleteGatewayExposure(exposure)
-		records, err := fake.DNSRecords().List(ctx, promotionZoneID, exposure.Spec.Hostname, testCNAMERecordType)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(records).To(BeEmpty())
+		for _, c := range consumers {
+			waitForProfileWithdrawal(fake, c.exposure, profile.Name)
+			deleteGatewayExposure(c.exposure)
+			records, err := fake.DNSRecords().List(ctx, promotionZoneID, c.exposure.Spec.Hostname, testCNAMERecordType)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(records).To(BeEmpty())
+		}
 	})
 
-	It("requires a bare-host Access app and withdraws an inherited invalid CA", func() {
+	It("requires a bare-host Access app and resolves inherited CAs in each Exposure namespace", func() {
 		const name = "profile-security"
+		const otherNamespace = "profile-security-other"
 		fake, tunnel := newGatewayTestTunnel(name)
-		ds := startProfileTestManager(name, fake, nil, nil)
+		ensureNamespace(ctx, otherNamespace)
+		ds := startProfileTestManager(name, fake, nil, nil, otherNamespace)
 		digest, bundle := testTunnelCABundle()
+		otherDigest, otherBundle := testTunnelCABundle()
 		ca := &corev1.ConfigMap{Name: "roots", Namespace: name, Data: map[string]string{workload.CABundleKey: string(bundle)}}
-		Expect(k8sClient.Create(ctx, ca)).To(Succeed())
+		otherCA := &corev1.ConfigMap{Name: ca.Name, Namespace: otherNamespace, Data: map[string]string{workload.CABundleKey: string(otherBundle)}}
 		profile := &cfztv1alpha1.CloudflareExposureProfile{
-			Name: "secure", Namespace: name,
+			Name: name,
 			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
 				RequireAccess: true,
 				Origin: &cfztv1alpha1.ExposureProfileOrigin{
@@ -133,8 +155,8 @@ var _ = Describe("Exposure profile integration", func() {
 			},
 		}
 		Expect(k8sClient.Create(ctx, profile)).To(Succeed())
-		waitForProfileReady(profile, metav1.ConditionTrue)
-		exposure := newProfileTestExposure(tunnel, profile)
+		waitForProfileReady(profile)
+		exposure := newProfileTestExposure(name, tunnel, profile)
 		exposure.Spec.Origin.Protocol = testHTTPSProtocol
 		exposure.Spec.Access.Enabled = true
 		exposure.Spec.Access.Applications = defaultAccessApplications(exposure.Spec.Hostname)
@@ -146,18 +168,34 @@ var _ = Describe("Exposure profile integration", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(apps).To(BeEmpty())
 
-		By("publishing only after the explicit root app and verified HTTPS are configured")
+		By("requiring the CA in the consumer namespace even when a namesake exists elsewhere")
+		Expect(k8sClient.Create(ctx, otherCA)).To(Succeed())
 		updateProfileTestObject(exposure, func() { exposure.Spec.Access.Applications = defaultAccessApplications(exposure.Spec.Hostname) })
+		waitForProfileWithdrawal(fake, exposure, ca.Name)
 		wantSpec := exposure.Spec.DeepCopy()
-		Eventually(func(g Gomega) {
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ds), ds)).To(Succeed())
-			g.Expect(projectedTunnelCAs(ds, tunnel)).To(ConsistOf(digest))
-		}, profileTestTimeout).Should(Succeed())
+		other := newProfileTestExposure(otherNamespace, tunnel, profile)
+		other.Spec.Origin.Protocol = testHTTPSProtocol
+		other.Spec.Access.Enabled = true
+		other.Spec.Access.Applications = defaultAccessApplications(other.Spec.Hostname)
+		Expect(k8sClient.Create(ctx, other)).To(Succeed())
+
+		waitForCAProjection := func(digests ...string) {
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ds), ds)).To(Succeed())
+				g.Expect(projectedTunnelCAs(ds, tunnel)).To(ConsistOf(digests))
+			}, profileTestTimeout).Should(Succeed())
+		}
+		By("publishing each route with its namespace's CA")
+		Expect(k8sClient.Create(ctx, ca)).To(Succeed())
+		waitForCAProjection(digest, otherDigest)
 		createCATestPod(ctx, ds, "ready")
 		setCATestDaemonSetReady(ctx, ds)
 		target := "https://" + exposure.Spec.Origin.Host + ":8096"
 		request := &cloudflare.OriginRequest{CAPool: workload.CAMountPath + "/" + digest + ".pem"}
+		otherRequest := &cloudflare.OriginRequest{CAPool: workload.CAMountPath + "/" + otherDigest + ".pem"}
 		waitForGatewayRoute(fake, exposure, target, request)
+		waitForGatewayRoute(fake, other, target, otherRequest)
+		otherHash := other.Status.Cloudflare.PublicHostnameRouteHash
 		expectGatewayDNS(fake, exposure)
 		apps, err = fake.AccessApplications().List(ctx, exposure.Spec.Hostname)
 		Expect(err).NotTo(HaveOccurred())
@@ -165,19 +203,18 @@ var _ = Describe("Exposure profile integration", func() {
 		Expect(apps[0].PolicyUUIDs).To(Equal([]string{testUUID1}))
 		Expect(exposure.Spec).To(Equal(*wantSpec))
 
-		By("withdrawing ingress when a ConfigMap used only by the profile becomes invalid")
+		By("withdrawing just the route with an invalid local CA")
 		updateProfileTestObject(ca, func() { ca.Data[workload.CABundleKey] = "invalid PEM" })
-		waitForProfileReady(profile, metav1.ConditionFalse)
 		waitForProfileWithdrawal(fake, exposure, ca.Name)
+		waitForProfileReady(profile)
+		waitForGatewayRoute(fake, other, target, otherRequest)
+		Expect(other.Status.Cloudflare.PublicHostnameRouteHash).To(Equal(otherHash))
 		Expect(exposure.Spec).To(Equal(*wantSpec))
+		waitForCAProjection(otherDigest)
 
 		By("recovering through the ConfigMap watch")
 		updateProfileTestObject(ca, func() { ca.Data[workload.CABundleKey] = string(bundle) })
-		waitForProfileReady(profile, metav1.ConditionTrue)
-		Eventually(func(g Gomega) {
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ds), ds)).To(Succeed())
-			g.Expect(projectedTunnelCAs(ds, tunnel)).To(ConsistOf(digest))
-		}, profileTestTimeout).Should(Succeed())
+		waitForCAProjection(digest, otherDigest)
 		setCATestDaemonSetReady(ctx, ds)
 		waitForGatewayRoute(fake, exposure, target, request)
 		Expect(exposure.Spec).To(Equal(*wantSpec))
@@ -203,14 +240,14 @@ var _ = Describe("Exposure profile integration", func() {
 		}}
 		ds := startProfileTestManager(name, fake, gates, scheduler)
 		profile := &cfztv1alpha1.CloudflareExposureProfile{
-			Name: "monitored", Namespace: name,
+			Name: name,
 			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{HealthCheck: &cfztv1alpha1.ExposureProfileHealthCheck{}},
 		}
 		Expect(k8sClient.Create(ctx, profile)).To(Succeed())
-		waitForProfileReady(profile, metav1.ConditionTrue)
+		waitForProfileReady(profile)
 		want := (cfztv1alpha1.HealthCheckSpec{}).Effective()
 		Expect(cfztv1alpha1.HealthCheckSpec(*profile.Spec.HealthCheck)).To(Equal(want))
-		exposure := newProfileTestExposure(tunnel, profile)
+		exposure := newProfileTestExposure(name, tunnel, profile)
 		exposure.Spec.Failover = &cfztv1alpha1.FailoverSpec{
 			Group: name, PromotionPolicy: cfztv1alpha1.PromotionHealthAware,
 			ReadinessGates: []cfztv1alpha1.ReadinessGate{{APIVersion: promotionSignalAPIVersion, Kind: promotionSignalKind, Name: gateName, Condition: ConditionReady}},
@@ -270,13 +307,17 @@ var _ = Describe("Exposure profile integration", func() {
 	})
 })
 
-func startProfileTestManager(name string, fake *cloudflare.FakeClient, gates *readiness.Evaluator, scheduler *HealthReconciler) *appsv1.DaemonSet {
+func startProfileTestManager(name string, fake *cloudflare.FakeClient, gates *readiness.Evaluator, scheduler *HealthReconciler, extraNamespaces ...string) *appsv1.DaemonSet {
 	GinkgoHelper()
+	namespaces := map[string]cache.Config{name: {}}
+	for _, namespace := range extraNamespaces {
+		namespaces[namespace] = cache.Config{}
+	}
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: k8sClient.Scheme(), Metrics: metricsserver.Options{BindAddress: "0"},
 		Controller: config.Controller{SkipNameValidation: new(true)},
 		Cache: cache.Options{
-			DefaultNamespaces: map[string]cache.Config{name: {}},
+			DefaultNamespaces: namespaces,
 			ByObject: map[client.Object]cache.ByObject{
 				&cfztv1alpha1.CloudflareTunnel{}: {Field: fields.OneTermEqualSelector("metadata.name", name)},
 			},
@@ -308,9 +349,9 @@ func startProfileTestManager(name string, fake *cloudflare.FakeClient, gates *re
 	return ds
 }
 
-func newProfileTestExposure(tunnel *cfztv1alpha1.CloudflareTunnel, profile *cfztv1alpha1.CloudflareExposureProfile) *cfztv1alpha1.CloudflareExposure {
-	exposure := validAdmissionExposure(tunnel.Name)
-	exposure.Namespace = profile.Namespace
+func newProfileTestExposure(namespace string, tunnel *cfztv1alpha1.CloudflareTunnel, profile *cfztv1alpha1.CloudflareExposureProfile) *cfztv1alpha1.CloudflareExposure {
+	exposure := validAdmissionExposure(namespace)
+	exposure.Namespace = namespace
 	exposure.Spec.TunnelRef.Name = tunnel.Name
 	exposure.Spec.ProfileRef = &cfztv1alpha1.ExposureProfileRef{Name: profile.Name}
 	exposure.Spec.Access = cfztv1alpha1.AccessSpec{}
@@ -328,18 +369,18 @@ func updateProfileTestObject(object client.Object, change func()) {
 	})).To(Succeed())
 }
 
-func waitForProfileReady(profile *cfztv1alpha1.CloudflareExposureProfile, status metav1.ConditionStatus) {
+func waitForProfileReady(profile *cfztv1alpha1.CloudflareExposureProfile) {
 	GinkgoHelper()
 	Eventually(func(g Gomega) {
 		g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(profile), profile)).To(Succeed())
 		ready := meta.FindStatusCondition(profile.Status.Conditions, ConditionReady)
 		g.Expect(ready).NotTo(BeNil())
 		g.Expect(ready.ObservedGeneration).To(Equal(profile.Generation))
-		g.Expect(ready.Status).To(Equal(status), "%+v", ready)
+		g.Expect(ready.Status).To(Equal(metav1.ConditionTrue), "%+v", ready)
 		progressing := meta.FindStatusCondition(profile.Status.Conditions, ConditionProgressing)
 		g.Expect(progressing).NotTo(BeNil())
 		g.Expect(progressing.ObservedGeneration).To(Equal(profile.Generation))
-		g.Expect(progressing.Status).NotTo(Equal(status), "%+v", progressing)
+		g.Expect(progressing.Status).To(Equal(metav1.ConditionFalse), "%+v", progressing)
 	}, profileTestTimeout).Should(Succeed())
 }
 

@@ -52,8 +52,16 @@ func applyExposureProfile(ctx context.Context, reader client.Reader, exposure *c
 	} else if err := applySingleOriginProfile(ctx, reader, exposure, profile); err != nil {
 		return "", err
 	}
+	exposure.Spec.Access.Authentication = profileAccessAuthentication(exposure, profile)
 	revision := fmt.Sprintf("exposure-profile %q %q %d", sourceHash, profile.UID, profile.Generation)
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(revision))), nil
+}
+
+func profileAccessAuthentication(exposure *cfztv1alpha1.CloudflareExposure, profile *cfztv1alpha1.CloudflareExposureProfile) *cfztv1alpha1.AccessAuthentication {
+	if exposure.Spec.Access.Enabled && exposure.Spec.Access.Authentication == nil && profile.Spec.Access != nil {
+		return profile.Spec.Access.Authentication.DeepCopy()
+	}
+	return exposure.Spec.Access.Authentication
 }
 
 func applySingleOriginProfile(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure, profile *cfztv1alpha1.CloudflareExposureProfile) error {
@@ -119,31 +127,39 @@ func effectiveProfileHealth(ctx context.Context, reader client.Reader, exposure 
 }
 
 func loadExposureProfile(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure) (*cfztv1alpha1.CloudflareExposureProfile, error) {
-	key := client.ObjectKey{Namespace: exposure.Namespace, Name: exposure.Spec.ProfileRef.Name}
+	key := client.ObjectKey{Name: exposure.Spec.ProfileRef.Name}
 	if len(validation.IsDNS1123Subdomain(key.Name)) != 0 {
 		return nil, profileValidationError(errors.New("profileRef.name must be a valid profile name"))
 	}
 	var profile cfztv1alpha1.CloudflareExposureProfile
 	if err := reader.Get(ctx, key, &profile); err != nil {
-		err = fmt.Errorf("read CloudflareExposureProfile %s: %w", key, err)
+		err = fmt.Errorf("read CloudflareExposureProfile %q: %w", key.Name, err)
 		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || meta.IsNoMatchError(err) {
 			err = profileValidationError(err)
 		}
 		return nil, err
 	}
 	if !profile.DeletionTimestamp.IsZero() {
-		return nil, profileValidationError(fmt.Errorf("CloudflareExposureProfile %s is being deleted", key))
+		return nil, profileValidationError(fmt.Errorf("CloudflareExposureProfile %q is being deleted", key.Name))
 	}
 	if err := validateExposureProfile(&profile); err != nil {
-		return nil, fmt.Errorf("CloudflareExposureProfile %s: %w", key, err)
+		return nil, fmt.Errorf("CloudflareExposureProfile %q: %w", key.Name, err)
 	}
 	return &profile, nil
 }
 
 func validateExposureProfile(profile *cfztv1alpha1.CloudflareExposureProfile) error {
 	spec := &profile.Spec
-	if spec.Origin == nil && spec.HealthCheck == nil && !spec.RequireAccess {
+	if spec.Origin == nil && spec.HealthCheck == nil && spec.Access == nil && !spec.RequireAccess {
 		return profileValidationError(errors.New("profile must configure at least one setting"))
+	}
+	if spec.Access != nil {
+		if spec.Access.Authentication == nil {
+			return profileValidationError(errors.New("profile access must configure authentication"))
+		}
+		if err := validateAccessAuthentication(spec.Access.Authentication); err != nil {
+			return profileValidationError(err)
+		}
 	}
 	if settings := spec.Origin; settings != nil {
 		if settings.TLS == nil && settings.Timeouts == nil {
@@ -264,7 +280,7 @@ func validateRequiredProfileAccess(ctx context.Context, reader client.Reader, ex
 
 	// Resolve the same domains and policy references used for publication.
 	resolver := &CloudflareExposureReconciler{APIReader: reader}
-	_, err := resolver.desiredAccessApplications(ctx, exposure)
+	_, err := resolver.desiredAccessPolicyApplications(ctx, exposure)
 	if errors.Is(err, errHostnameConflict) || errors.Is(err, errAccessApplicationsUnsupported) ||
 		errors.Is(err, errPolicyNotFound) || errors.Is(err, errPolicyNotReady) {
 		return profileValidationError(err)

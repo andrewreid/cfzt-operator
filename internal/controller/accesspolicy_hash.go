@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"sort"
+	"strings"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
@@ -17,19 +18,21 @@ type canonicalAccessRules struct {
 }
 
 type canonicalAccessRule struct {
-	Email          string `json:"email,omitempty"`
-	EmailDomain    string `json:"emailDomain,omitempty"`
-	Everyone       bool   `json:"everyone,omitempty"`
-	GeoCountryCode string `json:"geoCountryCode,omitempty"`
-	IP             string `json:"ip,omitempty"`
-	ServiceToken   string `json:"serviceToken,omitempty"`
+	Email                string `json:"email,omitempty"`
+	EmailDomain          string `json:"emailDomain,omitempty"`
+	Everyone             bool   `json:"everyone,omitempty"`
+	GeoCountryCode       string `json:"geoCountryCode,omitempty"`
+	IP                   string `json:"ip,omitempty"`
+	ServiceToken         string `json:"serviceToken,omitempty"`
+	LoginMethod          string `json:"loginMethod,omitempty"`
+	AuthenticationMethod string `json:"authenticationMethod,omitempty"`
 }
 
-func accessPolicyRulesHash(policy *cfztv1alpha1.CloudflareAccessPolicy) (string, error) {
+func accessPolicyRulesHash(in cloudflare.AccessPolicyInput) (string, error) {
 	canonical := canonicalAccessRules{
-		Include: canonicalize(translateRules(policy.Spec.Rules.Include)),
-		Exclude: canonicalize(translateRules(policy.Spec.Rules.Exclude)),
-		Require: canonicalize(translateRules(policy.Spec.Rules.Require)),
+		Include: canonicalize(in.Include),
+		Exclude: canonicalize(in.Exclude),
+		Require: canonicalize(in.Require),
 	}
 	b, err := json.Marshal(canonical)
 	if err != nil {
@@ -39,9 +42,8 @@ func accessPolicyRulesHash(policy *cfztv1alpha1.CloudflareAccessPolicy) (string,
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
-// translateRules converts api/v1alpha1 rules to the internal cloudflare shape.
-// Both sides are discriminated unions with exactly one field set per item (CEL
-// guarantees this on the API side); a straight copy is sufficient.
+// translateRules copies scalar rules. LoginMethod is populated separately after
+// the coordinator resolves the configured name or UUID in the account.
 func translateRules(in []cfztv1alpha1.AccessRule) []cloudflare.AccessRule {
 	if len(in) == 0 {
 		return nil
@@ -49,12 +51,13 @@ func translateRules(in []cfztv1alpha1.AccessRule) []cloudflare.AccessRule {
 	out := make([]cloudflare.AccessRule, 0, len(in))
 	for _, r := range in {
 		out = append(out, cloudflare.AccessRule{
-			Email:          r.Email,
-			EmailDomain:    r.EmailDomain,
-			IP:             r.IP,
-			Everyone:       r.Everyone,
-			ServiceToken:   r.ServiceToken,
-			GeoCountryCode: r.GeoCountryCode,
+			Email:                r.Email,
+			EmailDomain:          r.EmailDomain,
+			IP:                   r.IP,
+			Everyone:             r.Everyone,
+			ServiceToken:         r.ServiceToken,
+			GeoCountryCode:       r.GeoCountryCode,
+			AuthenticationMethod: r.AuthenticationMethod,
 		})
 	}
 	return out
@@ -67,12 +70,14 @@ func canonicalize(in []cloudflare.AccessRule) []canonicalAccessRule {
 	out := make([]canonicalAccessRule, 0, len(in))
 	for _, r := range in {
 		out = append(out, canonicalAccessRule{
-			Email:          r.Email,
-			EmailDomain:    r.EmailDomain,
-			GeoCountryCode: r.GeoCountryCode,
-			IP:             r.IP,
-			ServiceToken:   r.ServiceToken,
-			Everyone:       r.Everyone,
+			Email:                r.Email,
+			EmailDomain:          r.EmailDomain,
+			GeoCountryCode:       r.GeoCountryCode,
+			IP:                   r.IP,
+			ServiceToken:         r.ServiceToken,
+			Everyone:             r.Everyone,
+			LoginMethod:          strings.ToLower(r.LoginMethod),
+			AuthenticationMethod: r.AuthenticationMethod,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return accessRuleSortKey(out[i]) < accessRuleSortKey(out[j]) })
@@ -91,6 +96,10 @@ func accessRuleSortKey(r canonicalAccessRule) string {
 		return "ip\x00" + r.IP
 	case r.ServiceToken != "":
 		return "serviceToken\x00" + r.ServiceToken
+	case r.LoginMethod != "":
+		return "loginMethod\x00" + r.LoginMethod
+	case r.AuthenticationMethod != "":
+		return "authenticationMethod\x00" + r.AuthenticationMethod
 	case r.Everyone:
 		return "everyone\x00true"
 	default:

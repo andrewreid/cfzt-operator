@@ -1,6 +1,9 @@
 package cloudflare
 
-import "context"
+import (
+	"context"
+	"slices"
+)
 
 const dnsTypeCNAME = "CNAME"
 
@@ -15,13 +18,26 @@ type DNSRecord struct {
 }
 
 type DNSRecordInput struct {
-	ZoneID       string
-	Name         string
-	Type         string
-	Content      string
-	Proxied      bool
-	Comment      string
-	AccessAppIDs []string `json:",omitempty"`
+	ZoneID                  string
+	Name                    string
+	Type                    string
+	Content                 string
+	Proxied                 bool
+	Comment                 string
+	AccessAppIDs            []string                                     `json:",omitempty"`
+	AccessAppAuthentication []AccessApplicationAuthenticationExpectation `json:",omitempty"`
+}
+
+func validDNSAccessAppAuthentication(in DNSRecordInput) bool {
+	seen := make(map[string]bool, len(in.AccessAppAuthentication))
+	for _, app := range in.AccessAppAuthentication {
+		if app.ID == "" || seen[app.ID] || !slices.Contains(in.AccessAppIDs, app.ID) ||
+			app.Authentication == nil || !validAccessAuthentication(app.Authentication, true) {
+			return false
+		}
+		seen[app.ID] = true
+	}
+	return true
 }
 
 // DNSRecords discovers and manages public-hostname CNAME records.

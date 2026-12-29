@@ -62,6 +62,8 @@ kubectl --context home -n media get cfr jellyfin-move-to-backup -w
 
 The coordinator verifies the source endpoint, then waits for an eligible decision from the target while the primary still renews. It can transfer ownership without waiting for expiry, election or cooldown. The destination reconciles Access and DNS and confirms publication. The coordinator verifies that specific generation, CNAME and destination endpoint before reporting success.
 
+A healthy standby can take up to 24 seconds to send its next decision. The minimum 30-second timeout leaves little time for queueing, publication and endpoint checks. Use the default five minutes for planned moves.
+
 | Phase | Action |
 | --- | --- |
 | `Pending`, `AwaitingTarget` | Keep both sites running. Check the request status, site permissions and target eligibility. |

@@ -36,6 +36,10 @@ import (
 
 var _ = Describe("CloudflareAccessPolicy Controller", func() {
 	const credsNamespace = "cfzt-system"
+	const testAMRMFA = "mfa"
+	const testAMROTP = "otp"
+	const providerA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const providerB = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 
 	var (
 		ctx        context.Context
@@ -90,6 +94,195 @@ var _ = Describe("CloudflareAccessPolicy Controller", func() {
 		cfPolicy, err := fakeCF.AccessPolicies().Get(ctx, got.Status.PolicyId)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cfPolicy.Name).To(Equal("custom-policy-name-cfzt"))
+	})
+
+	It("TestAccessPolicyIdentitySelectorsResolveAndCorrectDrift", func() {
+		fakeCF.AddIdentityProvider(providerA, testKanidmName)
+		fakeCF.AddIdentityProvider(providerB, "alternate")
+		policy := createAccessPolicy(ctx, "identity-selector-policy", "")
+		policy.Spec.Rules = cfztv1alpha1.AccessRules{
+			Include: []cfztv1alpha1.AccessRule{{LoginMethod: &cfztv1alpha1.IdentityProviderRef{Name: testKanidmName}}, {EmailDomain: testZoneName}},
+			Require: []cfztv1alpha1.AccessRule{{AuthenticationMethod: testAMRMFA}},
+			Exclude: []cfztv1alpha1.AccessRule{{LoginMethod: &cfztv1alpha1.IdentityProviderRef{UUID: providerB}}},
+		}
+		Expect(k8sClient.Update(ctx, policy)).To(Succeed())
+		reconcileAccessPolicy(ctx, reconciler, policy.Name)
+
+		current := fetchAccessPolicy(ctx, policy.Name)
+		Expect(meta.IsStatusConditionTrue(current.Status.Conditions, ConditionReady)).To(BeTrue())
+		initialHash := current.Status.ObservedRulesHash
+		id := current.Status.PolicyId
+		Expect(id).NotTo(BeEmpty())
+		live, err := fakeCF.AccessPolicies().Get(ctx, id)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.Include).To(ConsistOf(cloudflare.AccessRule{LoginMethod: providerA}, cloudflare.AccessRule{EmailDomain: testZoneName}))
+		Expect(live.Require).To(Equal([]cloudflare.AccessRule{{AuthenticationMethod: testAMRMFA}}))
+		Expect(live.Exclude).To(Equal([]cloudflare.AccessRule{{LoginMethod: providerB}}))
+
+		// Equivalent reference forms and list order resolve to the same policy rules.
+		current.Spec.Rules.Include = []cfztv1alpha1.AccessRule{{EmailDomain: testZoneName}, {LoginMethod: &cfztv1alpha1.IdentityProviderRef{UUID: providerA}}}
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		reconcileAccessPolicy(ctx, reconciler, policy.Name)
+		current = fetchAccessPolicy(ctx, policy.Name)
+		Expect(current.Status.ObservedRulesHash).To(Equal(initialHash))
+
+		_, err = fakeCF.AccessPolicies().Update(ctx, id, cloudflare.AccessPolicyInput{
+			Name: live.Name, Decision: live.Decision, Include: live.Include, Exclude: live.Exclude,
+			Require: []cloudflare.AccessRule{{AuthenticationMethod: testAMROTP}},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		reconcileAccessPolicy(ctx, reconciler, policy.Name)
+		live, err = fakeCF.AccessPolicies().Get(ctx, id)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.Require).To(Equal([]cloudflare.AccessRule{{AuthenticationMethod: testAMRMFA}}))
+
+		current = fetchAccessPolicy(ctx, policy.Name)
+		current.Spec.Rules.Include[1].LoginMethod = &cfztv1alpha1.IdentityProviderRef{Name: testKanidmName}
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		fakeCF.AddIdentityProvider(providerA, "former-kanidm")
+		fakeCF.AddIdentityProvider(providerB, testKanidmName)
+		reconcileAccessPolicy(ctx, reconciler, policy.Name)
+		current = fetchAccessPolicy(ctx, policy.Name)
+		Expect(current.Status.ObservedRulesHash).NotTo(Equal(initialHash))
+		live, err = fakeCF.AccessPolicies().Get(ctx, id)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.Include).To(ContainElement(cloudflare.AccessRule{LoginMethod: providerB}))
+
+		current.Spec.Rules = cfztv1alpha1.AccessRules{Include: []cfztv1alpha1.AccessRule{{EmailDomain: testZoneName}}}
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		reconcileAccessPolicy(ctx, reconciler, policy.Name)
+		live, err = fakeCF.AccessPolicies().Get(ctx, id)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cloudflare.HasIdentitySelectors(live.Include, live.Exclude, live.Require)).To(BeFalse())
+	})
+
+	It("TestAccessPolicyIdentitySelectorResolutionFailure", func() {
+		policy := createAccessPolicy(ctx, "missing-identity-selector-policy", "")
+		policy.Spec.Rules.Include = []cfztv1alpha1.AccessRule{{LoginMethod: &cfztv1alpha1.IdentityProviderRef{Name: testKanidmName}}}
+		Expect(k8sClient.Update(ctx, policy)).To(Succeed())
+		reconcileAccessPolicy(ctx, reconciler, policy.Name)
+		current := fetchAccessPolicy(ctx, policy.Name)
+		Expect(current.Status.PolicyId).To(BeEmpty())
+		ready := meta.FindStatusCondition(current.Status.Conditions, ConditionReady)
+		Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+		Expect(ready.Reason).To(Equal(reasonPolicyIdentityProviderResolutionFailed))
+		Expect(ready.Message).To(ContainSubstring("could not be found"))
+
+		fakeCF.AddIdentityProvider(providerA, testKanidmName)
+		fakeCF.AddIdentityProvider(providerB, testKanidmName)
+		reconcileAccessPolicy(ctx, reconciler, policy.Name)
+		current = fetchAccessPolicy(ctx, policy.Name)
+		ready = meta.FindStatusCondition(current.Status.Conditions, ConditionReady)
+		Expect(ready.Reason).To(Equal(reasonPolicyIdentityProviderResolutionFailed))
+		Expect(ready.Message).To(ContainSubstring("more than one"))
+		all, err := fakeCF.AccessPolicies().List(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(all).To(BeEmpty())
+
+		current.Spec.Rules.Include[0].LoginMethod = &cfztv1alpha1.IdentityProviderRef{UUID: providerA}
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		reconcileAccessPolicy(ctx, reconciler, policy.Name)
+		current = fetchAccessPolicy(ctx, policy.Name)
+		Expect(meta.IsStatusConditionTrue(current.Status.Conditions, ConditionReady)).To(BeTrue())
+		Expect(current.Status.PolicyId).NotTo(BeEmpty())
+	})
+
+	It("TestAccessPolicyIdentitySelectorAdmission", func() {
+		policy := createAccessPolicy(ctx, "identity-selector-admission", "")
+		for _, decision := range []string{"bypass", "non_identity"} {
+			invalid := policy.DeepCopy()
+			invalid.Spec.Decision = decision
+			invalid.Spec.Rules.Require = []cfztv1alpha1.AccessRule{{AuthenticationMethod: testAMRMFA}}
+			Expect(k8sClient.Update(ctx, invalid)).To(MatchError(ContainSubstring("require an allow or deny decision")))
+		}
+		for _, rule := range []cfztv1alpha1.AccessRule{
+			{LoginMethod: &cfztv1alpha1.IdentityProviderRef{Name: testKanidmName}, AuthenticationMethod: testAMRMFA},
+			{LoginMethod: &cfztv1alpha1.IdentityProviderRef{Name: testKanidmName, UUID: providerA}},
+			{LoginMethod: &cfztv1alpha1.IdentityProviderRef{}},
+			{AuthenticationMethod: "contains whitespace"},
+		} {
+			invalid := policy.DeepCopy()
+			invalid.Spec.Rules.Exclude = []cfztv1alpha1.AccessRule{rule}
+			Expect(k8sClient.Update(ctx, invalid)).To(MatchError(apierrors.IsInvalid, "IsInvalid"))
+		}
+		policy.Spec.Decision = "deny"
+		policy.Spec.Rules.Exclude = []cfztv1alpha1.AccessRule{{AuthenticationMethod: testAMRMFA}}
+		Expect(k8sClient.Update(ctx, policy)).To(Succeed())
+	})
+
+	It("TestAccessPolicyIdentityLookupOutagePreservesConfirmedPolicy", func() {
+		fakeCF.AddIdentityProvider(providerA, testKanidmName)
+		policy := createAccessPolicy(ctx, "transient-identity-lookup-policy", "")
+		policy.Spec.Rules.Include = []cfztv1alpha1.AccessRule{{LoginMethod: &cfztv1alpha1.IdentityProviderRef{Name: testKanidmName}}}
+		Expect(k8sClient.Update(ctx, policy)).To(Succeed())
+		reconcileAccessPolicy(ctx, reconciler, policy.Name)
+		confirmed := fetchAccessPolicy(ctx, policy.Name)
+		Expect(meta.IsStatusConditionTrue(confirmed.Status.Conditions, ConditionReady)).To(BeTrue())
+
+		for _, lookupErr := range []error{cloudflare.ErrUnavailable, cloudflare.ErrRateLimited, context.DeadlineExceeded, cloudflare.ErrForbidden} {
+			reconciler.NewCloudflareClient = func(context.Context, CredentialsRef) (cloudflare.Client, error) {
+				return failingPolicyIdentityLookup{Client: fakeCF, err: lookupErr}, nil
+			}
+			result, err := reconciler.Reconcile(ctx, reconcile.Request{Name: policy.Name})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+			Expect(fetchAccessPolicy(ctx, policy.Name).Status).To(Equal(confirmed.Status))
+		}
+
+		current := fetchAccessPolicy(ctx, policy.Name)
+		current.Spec.Rules.Require = []cfztv1alpha1.AccessRule{{AuthenticationMethod: testAMRMFA}}
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		reconciler.NewCloudflareClient = func(context.Context, CredentialsRef) (cloudflare.Client, error) {
+			return failingPolicyIdentityLookup{Client: fakeCF, err: cloudflare.ErrForbidden}, nil
+		}
+		reconcileAccessPolicy(ctx, reconciler, policy.Name)
+		current = fetchAccessPolicy(ctx, policy.Name)
+		ready := meta.FindStatusCondition(current.Status.Conditions, ConditionReady)
+		Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+		Expect(ready.ObservedGeneration).To(Equal(current.Generation))
+		Expect(ready.Message).To(ContainSubstring("could not read Cloudflare identity providers"))
+
+		reconciler.NewCloudflareClient = newFakeCloudflareClient(indexedClient, fakeCF)
+		fakeCF.RemoveIdentityProvider(providerA)
+		reconcileAccessPolicy(ctx, reconciler, policy.Name)
+		current = fetchAccessPolicy(ctx, policy.Name)
+		Expect(current.Status.PolicyId).To(Equal(confirmed.Status.PolicyId))
+		ready = meta.FindStatusCondition(current.Status.Conditions, ConditionReady)
+		Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+		Expect(ready.Message).To(ContainSubstring("could not be found"))
+	})
+
+	It("TestAccessPolicyIdentityWriteKeepsIDWhenGenerationChanges", func() {
+		policy := createAccessPolicy(ctx, "identity-policy-create-race", "")
+		policy.Spec.Rules.Require = []cfztv1alpha1.AccessRule{{AuthenticationMethod: testAMRMFA}}
+		Expect(k8sClient.Update(ctx, policy)).To(Succeed())
+		req := reconcile.Request{Name: policy.Name}
+		_, err := reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		reconciler.NewCloudflareClient = func(context.Context, CredentialsRef) (cloudflare.Client, error) {
+			return interleavedPolicyClient{Client: fakeCF, afterCreate: func() {
+				current := fetchAccessPolicy(ctx, policy.Name)
+				current.Spec.Rules.Require = []cfztv1alpha1.AccessRule{{AuthenticationMethod: testAMROTP}}
+				Expect(k8sClient.Update(ctx, current)).To(Succeed())
+			}}, nil
+		}
+		_, err = reconciler.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		current := fetchAccessPolicy(ctx, policy.Name)
+		id := current.Status.PolicyId
+		Expect(id).NotTo(BeEmpty())
+		Expect(current.Status.ObservedRulesHash).To(BeEmpty())
+		Expect(meta.FindStatusCondition(current.Status.Conditions, ConditionReady)).To(BeNil())
+
+		reconciler.NewCloudflareClient = newFakeCloudflareClient(indexedClient, fakeCF)
+		reconcileAccessPolicy(ctx, reconciler, policy.Name)
+		current = fetchAccessPolicy(ctx, policy.Name)
+		Expect(current.Status.PolicyId).To(Equal(id))
+		Expect(meta.IsStatusConditionTrue(current.Status.Conditions, ConditionReady)).To(BeTrue())
+		live, err := fakeCF.AccessPolicies().Get(ctx, id)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(live.Require).To(Equal([]cloudflare.AccessRule{{AuthenticationMethod: testAMROTP}}))
 	})
 
 	It("TestAccessPolicyForeignRefuses", func() {
@@ -436,6 +629,41 @@ var _ = Describe("CloudflareAccessPolicy Controller", func() {
 		Expect(meta.FindStatusCondition(ready.Status.Conditions, ConditionProgressing).Status).To(Equal(metav1.ConditionFalse))
 	})
 })
+
+type failingPolicyIdentityLookup struct {
+	cloudflare.Client
+	err error
+}
+
+func (f failingPolicyIdentityLookup) IdentityProviders() cloudflare.IdentityProviders {
+	return f
+}
+
+func (f failingPolicyIdentityLookup) Resolve(context.Context, []cloudflare.IdentityProviderRef) ([]string, error) {
+	return nil, f.err
+}
+
+type interleavedPolicyClient struct {
+	cloudflare.Client
+	afterCreate func()
+}
+
+func (c interleavedPolicyClient) AccessPolicies() cloudflare.AccessPolicies {
+	return interleavedPolicyCreate{AccessPolicies: c.Client.AccessPolicies(), afterCreate: c.afterCreate}
+}
+
+type interleavedPolicyCreate struct {
+	cloudflare.AccessPolicies
+	afterCreate func()
+}
+
+func (p interleavedPolicyCreate) Create(ctx context.Context, in cloudflare.AccessPolicyInput) (*cloudflare.AccessPolicy, error) {
+	policy, err := p.AccessPolicies.Create(ctx, in)
+	if err == nil {
+		p.afterCreate()
+	}
+	return policy, err
+}
 
 // Embedding only Client makes the coordinator-only cleanup operation unavailable.
 type ambiguousPolicyClient struct {

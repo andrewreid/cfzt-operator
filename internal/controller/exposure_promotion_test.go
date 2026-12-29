@@ -88,7 +88,7 @@ func TestPromotionRejectsSupersededSnapshots(t *testing.T) {
 				builder.WithObjects(current)
 			}
 			r := &CloudflareExposureReconciler{APIReader: builder.Build()}
-			if err := r.verifyPromotionAcquisition(t.Context(), snapshot, nil, "resolved", snapshot.Annotations[annotationForcePromote]); !errors.Is(err, errPromotionInputsChanged) {
+			if err := r.verifyPromotionAcquisition(t.Context(), nil, snapshot, nil, "resolved", snapshot.Annotations[annotationForcePromote]); !errors.Is(err, errPromotionInputsChanged) {
 				t.Errorf("acquisition accepted a superseded snapshot, error = %v", err)
 			}
 			if err := r.updateExposureStatus(t.Context(), snapshot, true, func(*cfztv1alpha1.CloudflareExposure) {

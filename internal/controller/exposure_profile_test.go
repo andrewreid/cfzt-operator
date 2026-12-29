@@ -306,8 +306,6 @@ func TestApplyExposureProfileRequiresCurrentNamedAccessPolicies(t *testing.T) {
 func TestEffectiveProfileHealthClassifiesReadFailures(t *testing.T) {
 	exposure, profile := resolverProfileObjects()
 	exposure.Spec.HealthCheck = &cfztv1alpha1.HealthCheckSpec{}
-	other := profile.DeepCopy()
-	other.Namespace = "different-apps"
 	deleting := profile.DeepCopy()
 	now := metav1.Now()
 	deleting.DeletionTimestamp, deleting.Finalizers = &now, []string{"profile.example.com/hold"}
@@ -318,7 +316,7 @@ func TestEffectiveProfileHealthClassifiesReadFailures(t *testing.T) {
 		reader      client.Reader
 		wantInvalid bool
 	}{
-		{"profile in other namespace", resolverProfileClient(t, other), true},
+		{"missing profile", resolverProfileClient(t), true},
 		{"deleting profile", resolverProfileClient(t, deleting), true},
 		{"forbidden profile", &failedProfileRead{err: apierrors.NewForbidden(resource, profile.Name, errors.New("denied"))}, true},
 		{"transient API error", &failedProfileRead{err: unavailable}, false},
@@ -386,7 +384,7 @@ func resolverProfileObjects() (*cfztv1alpha1.CloudflareExposure, *cfztv1alpha1.C
 		},
 	}
 	profile := &cfztv1alpha1.CloudflareExposureProfile{
-		Namespace: exposure.Namespace, Name: exposure.Spec.ProfileRef.Name, UID: "defaults-uid", Generation: 1,
+		Name: exposure.Spec.ProfileRef.Name, UID: "defaults-uid", Generation: 1,
 		Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
 			HealthCheck: &cfztv1alpha1.ExposureProfileHealthCheck{},
 		},

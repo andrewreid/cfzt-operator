@@ -16,6 +16,16 @@ Run the Worker and Durable Object tests with Node.js 24. The build command bundl
 (cd coordinator && npm ci && npm test && npm run build)
 ```
 
+### Coordinator request budget
+
+The budget regression test counts coordinator operations from the Exposure and Tunnel reconcilers using fake clocks and clients. It covers standalone publication, profile-managed identity providers and healthy two-site failover. It measures three 30-minute windows, counts startup once and projects the remaining day using the higher rate from the two steady windows.
+
+```sh
+go test ./internal/controller -run '^TestCoordinatorDailyRequestBudget$' -count=1 -v
+```
+
+For the full simulated day, set `CFZT_COORDINATOR_BUDGET_FULL_DAY=1` and add `-timeout=30m`. The test logs per-operation counts. [Monitor live request rates](operations.md#coordinator-request-budget)
+
 ### Gateway API
 
 The default controller suite uses local Gateway API fixtures. To run the same cases against the upstream standard CRDs after `make test` has installed envtest binaries, use `jq` and the repository's `setup-envtest`.
@@ -67,6 +77,8 @@ hack/live-cloudflare-local.sh failover
 ```
 
 Set `CF_SMOKE_WILDCARD_ACCESS_OVERLAP=1` to test Access conflicts. To enable `CF_SMOKE_FEATURES=1`, use the helper's `up` command and install the Gateway API v1.5.1 standard CRDs before running `lifecycle`. The feature cases cover Gateway sources, profiles and [native path routing](#native-path-routing).
+
+The feature lifecycle also runs `AccessIdentityProviders`. It checks an MFA rule round-trip and verifies that an unknown provider prevents Access application and DNS publication. With **Access: Identity Providers: Read** on both the harness and Worker tokens, it discovers an existing uniquely named provider, preferring OIDC, then Google Workspace, then One-Time PIN. If no eligible provider is available or the harness token lacks read access, the case logs that positive provider coverage was unavailable. With a provider, it checks a Login Methods rule, profile inheritance, an application override by UUID, and reset to account defaults. It checks unauthenticated browser challenges after publication. During the reset, the test stops its dedicated origin and waits 30 seconds after reading back the updated settings. It then checks both challenges before restoring the origin and again once the origin is healthy. [Verify sign-in with your provider](access.md#verify-authentication-changes)
 
 Load the test settings in Bash. This check verifies an HTTPS configuration write by reading it back from Cloudflare without Kubernetes.
 

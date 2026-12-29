@@ -126,6 +126,119 @@ var _ = Describe("CloudflareExposure Controller", func() {
 		}
 	})
 
+	It("gates DNS on resolved authentication, repairs owned drift and preserves an unconfigured app", func() {
+		const name = "idp-single-origin"
+		now := time.Now()
+		exposureReconciler.geoClock = func() time.Time { return now }
+		tunnel := readyTunnel(ctx, tunnelReconciler, name, name)
+		exposure := createExposure(ctx, name, tunnel.Name, name+".example.com", true)
+		exposure.Spec.Access.Authentication = testAuthentication(cfztv1alpha1.IdentityProviderRef{Name: testKanidmName}, true)
+		pathApp := defaultAccessApplications(exposure.Spec.Hostname + "/health")[0]
+		pathApp.Name = "health-path"
+		pathApp.Authentication = testAuthentication(cfztv1alpha1.IdentityProviderRef{UUID: testUUID2}, false)
+		exposure.Spec.Access.Applications = append(exposure.Spec.Access.Applications, pathApp)
+		Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
+
+		factory := exposureReconciler.NewCloudflareClient
+		exposureReconciler.NewCloudflareClient = func(ctx context.Context, ref CredentialsRef) (cloudflare.Client, error) {
+			cfClient, err := factory(ctx, ref)
+			return failingIdentityProviderClient{Client: cfClient, err: cloudflare.ErrForbidden}, err
+		}
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		exposure = fetchExposure(ctx, name)
+		ready := meta.FindStatusCondition(exposure.Status.Conditions, ConditionReady)
+		Expect(ready.Reason).To(Equal(ReasonIdentityProvidersUnresolved))
+		Expect(ready.Message).To(Equal(messageIdentityProviderLookupDenied))
+		exposureReconciler.NewCloudflareClient = factory
+
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		exposure = fetchExposure(ctx, name)
+		Expect(meta.FindStatusCondition(exposure.Status.Conditions, ConditionReady).Reason).To(Equal(ReasonIdentityProvidersUnresolved))
+		Expect(exposure.Status.Cloudflare.AccessApplications).To(BeEmpty())
+		Expect(fakeCF.DNSWriteCalls()).To(BeZero())
+
+		fakeCF.AddIdentityProvider(testUUID1, testKanidmName)
+		fakeCF.AddIdentityProvider(testUUID2, testOtherIDP)
+		gate := &pendingAccessDNSRecords{DNSRecords: fakeCF.DNSRecords()}
+		exposureReconciler.NewCloudflareClient = func(ctx context.Context, ref CredentialsRef) (cloudflare.Client, error) {
+			cfClient, err := factory(ctx, ref)
+			return pendingAccessDNSClient{Client: cfClient, dns: gate}, err
+		}
+
+		waitForIndexedTunnelExposures(ctx, tunnelReconciler, tunnel.Name, exposure)
+		reconcileTunnel(ctx, tunnelReconciler, tunnel.Name)
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		exposure = fetchExposure(ctx, name)
+		Expect(meta.FindStatusCondition(exposure.Status.Conditions, ConditionReady).Status).To(Equal(metav1.ConditionTrue))
+		statuses := exposure.Status.Cloudflare.AccessApplications
+		Expect(statuses).To(HaveLen(2))
+		Expect(statuses[0].AuthenticationManaged).To(BeTrue())
+		Expect(statuses[1].AuthenticationManaged).To(BeTrue())
+		rootID, subpathID := statuses[1].AppID, statuses[0].AppID
+		wantRoot := &cloudflare.AccessAuthentication{AllowedIdPs: []string{testUUID1}, InstantAuth: true}
+		wantPath := &cloudflare.AccessAuthentication{AllowedIdPs: []string{testUUID2}}
+		Expect(gate.inputs).To(HaveLen(1))
+		Expect(gate.inputs[0].AccessAppAuthentication).To(ConsistOf(
+			cloudflare.AccessApplicationAuthenticationExpectation{ID: rootID, Authentication: wantRoot},
+			cloudflare.AccessApplicationAuthenticationExpectation{ID: subpathID, Authentication: wantPath},
+		))
+
+		By("repairing drift with no DNS replacement")
+		Expect(fakeCF.SetAccessApplicationAuthentication(rootID, nil)).To(Succeed())
+		now = now.Add(publicationRefreshInterval)
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		apps, err := fakeCF.AccessApplications().List(ctx, exposure.Spec.Hostname)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apps).To(ContainElement(And(HaveField("ID", rootID), HaveField("Authentication", wantRoot))))
+		Expect(gate.inputs).To(HaveLen(1))
+
+		By("clearing only explicitly managed authentication, even without local status evidence")
+		exposure = fetchExposure(ctx, name)
+		for i := range exposure.Status.Cloudflare.AccessApplications {
+			exposure.Status.Cloudflare.AccessApplications[i].AuthenticationManaged = false
+		}
+		Expect(k8sClient.Status().Update(ctx, exposure)).To(Succeed())
+		exposure.Spec.Access.Authentication = nil
+		exposure.Spec.Access.Applications[1].Authentication = nil
+		legacy := defaultAccessApplications(exposure.Spec.Hostname + "/legacy")[0]
+		legacy.Name = "legacy"
+		exposure.Spec.Access.Applications = append(exposure.Spec.Access.Applications, legacy)
+		Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		exposure = fetchExposure(ctx, name)
+		Expect(exposure.Status.Cloudflare.AccessApplications).To(ContainElement(And(HaveField("Name", "legacy"), HaveField("AuthenticationManaged", false))))
+		legacyID := exposure.Status.Cloudflare.AccessApplications[1].AppID
+		Expect(fakeCF.SetAccessApplicationAuthentication(legacyID, wantPath)).To(Succeed())
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		apps, err = fakeCF.AccessApplications().List(ctx, exposure.Spec.Hostname)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apps).To(ContainElement(And(HaveField("ID", rootID), HaveField("Authentication", BeNil()))))
+		Expect(apps).To(ContainElement(And(HaveField("ID", subpathID), HaveField("Authentication", BeNil()))))
+		Expect(apps).To(ContainElement(And(
+			HaveField("ID", legacyID), HaveField("Authentication", wantPath), HaveField("AuthenticationManaged", false),
+		)))
+
+		By("recording shared ownership when the desired authentication already matches live settings")
+		exposure = fetchExposure(ctx, name)
+		exposure.Spec.Access.Applications[2].Authentication = testAuthentication(cfztv1alpha1.IdentityProviderRef{UUID: testUUID2}, false)
+		Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		apps, err = fakeCF.AccessApplications().List(ctx, exposure.Spec.Hostname)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apps).To(ContainElement(And(
+			HaveField("ID", legacyID), HaveField("Authentication", wantPath), HaveField("AuthenticationManaged", true),
+		)))
+
+		By("deleting managed applications even though the configured provider is unavailable")
+		exposure = fetchExposure(ctx, name)
+		exposure.Spec.Access.Authentication = testAuthentication(cfztv1alpha1.IdentityProviderRef{Name: testKanidmName}, true)
+		Expect(k8sClient.Update(ctx, exposure)).To(Succeed())
+		fakeCF.RemoveIdentityProvider(testUUID1)
+		Expect(k8sClient.Delete(ctx, exposure)).To(Succeed())
+		reconcileExposure(ctx, exposureReconciler, exposure)
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(exposure), exposure)).To(MatchError(apierrors.IsNotFound, "deleted exposure"))
+	})
+
 	It("TestExposureWaitsForAccessToPublishManagedDNS", func() {
 		const zoneID = "zone-example"
 		tunnel := readyTunnel(ctx, tunnelReconciler, "access-pending", "access-pending")
@@ -642,7 +755,7 @@ var _ = Describe("CloudflareExposure Controller", func() {
 				},
 			},
 		}
-		_, err := exposureReconciler.desiredAccessApplications(ctx, exposure)
+		_, err := exposureReconciler.desiredAccessApplications(ctx, nil, exposure)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("both cover \"dup-canon.example.com\""))
 	})
@@ -986,6 +1099,8 @@ var _ = Describe("CloudflareExposure Controller", func() {
 	})
 
 	It("TestExposureAccessApplicationsPolicyOrderAndDomainDriftUpdate", func() {
+		now := time.Now()
+		exposureReconciler.geoClock = func() time.Time { return now }
 		tunnel := readyTunnel(ctx, tunnelReconciler, "policy-drift-tunnel", "policy-drift-tunnel")
 		policy := createAccessPolicy(ctx, "drift-policy-multiapp", "")
 		reconcileAccessPolicy(ctx, policyReconciler, policy.Name)
@@ -1032,6 +1147,7 @@ var _ = Describe("CloudflareExposure Controller", func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 
+		now = now.Add(publicationRefreshInterval)
 		reconcileExposure(ctx, exposureReconciler, exposure)
 		expectRecordedEvent(exposureRecorder, EventUpdatedAccessApp)
 

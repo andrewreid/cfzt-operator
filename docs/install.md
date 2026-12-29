@@ -79,7 +79,7 @@ Next, [publish a hostname](publish.md) through `homelab`.
 If your operators still use DNS TXT leases or direct Cloudflare credentials, follow the [migration procedure](../coordinator/MIGRATION.md) before starting upgraded operators.
 
 1. Check out the source tag that matches the target chart. [Update the account's Worker](../coordinator/README.md#upgrade-the-worker) before updating any operators. Preserve its Durable Object state, Worker secrets, and site identities.
-2. Apply the CRDs from the target chart on every cluster. Helm skips CRD upgrades. Upgrade the chart and its RBAC with the same version, retaining your release name, namespace, and configured site ID and coordinator URL. These commands upgrade the example release to `0.5.2`.
+2. Apply the CRDs from the target chart on every cluster. Helm skips CRD upgrades. If upgrading to v0.7.0 with the namespaced profile CRD installed, follow the [Exposure profile migration](#migrate-exposure-profiles-for-v070) for this step. Upgrade the chart and its RBAC with the same version, retaining your release name, namespace, and configured site ID and coordinator URL. These commands upgrade the example release to `0.5.2`.
 
    ```sh
    helm show crds oci://ghcr.io/andrewreid/charts/cfzt-operator --version 0.5.2 \
@@ -90,4 +90,14 @@ If your operators still use DNS TXT leases or direct Cloudflare credentials, fol
 
 3. Verify tunnel and connector readiness on each cluster. For existing Exposures, verify `Ready`, the managed DNS target, and the expected public response and Access enforcement.
 
+For the [identity provider settings planned for v0.7.0](access.md#choose-identity-providers), grant the matching Worker's runtime token **Account / Access: Identity Providers: Read** before using either provider names or UUIDs.
+
 Keep explicit group lists during the upgrade. To switch to wildcard groups or downgrade a Worker that uses them, follow [Failover group access](../coordinator/README.md#failover-group-access).
+
+### Migrate Exposure profiles for v0.7.0
+
+v0.7.0 makes `CloudflareExposureProfile` cluster-scoped. Kubernetes treats CRD scope as immutable. On each cluster with the old `Namespaced` CRD, replace it even if it has no profiles. Check the installed scope with `kubectl get crd cloudflareexposureprofiles.cfzt.reid.ee -o jsonpath='{.spec.scope}'`.
+
+1. Save the desired profile manifests and remove `metadata.namespace` from each. Use `kubectl get cloudflareexposureprofiles.cfzt.reid.ee -A` to inventory existing profiles. Give distinct profiles unique cluster-wide names and review every Exposure's `spec.profileRef.name`. A formerly unresolved name can now match a profile from another namespace. Keep CA ConfigMaps in the namespaces of their consuming Exposures.
+2. After updating the Worker, pause the operator and any GitOps sync of the affected resources if profiles are in use. Run `kubectl delete crd cloudflareexposureprofiles.cfzt.reid.ee`. This deletes every existing profile on the cluster. A running operator can withdraw routes while their profiles are missing.
+3. Apply all CRDs from the v0.7.0 chart, apply the prepared profiles and updated Exposure references, then upgrade the operator chart. Resume reconciliation with the updated manifests and verify that consuming Exposures are `Ready` and their hostnames respond as expected.

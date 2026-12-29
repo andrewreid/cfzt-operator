@@ -22,7 +22,7 @@ func TestRoutedAccessBypassIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	bindings[1].Bypass = true
-	desired, after, err := routedAccessIntent(t.Context(), nil, exposure)
+	desired, after, err := routedAccessIntent(t.Context(), nil, nil, exposure)
 	if err != nil || before == after {
 		t.Fatalf("marking the same binding as bypass produced %q, %v (original %q)", after, err, before)
 	}

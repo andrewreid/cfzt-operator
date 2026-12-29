@@ -71,6 +71,49 @@ spec:
                         AccessApplicationTarget describes one Cloudflare Access self-hosted
                         application owned by a CloudflareExposure.
                       properties:
+                        authentication:
+                          description: Authentication replaces the Exposure and profile
+                            defaults for this application.
+                          properties:
+                            allowedIdPs:
+                              description: AllowedIdPs are the identity providers
+                                the application permits.
+                              items:
+                                description: IdentityProviderRef selects an existing
+                                  identity provider in the Cloudflare account.
+                                properties:
+                                  name:
+                                    description: Name is the exact display name of
+                                      an identity provider in Cloudflare.
+                                    maxLength: 253
+                                    minLength: 1
+                                    type: string
+                                  uuid:
+                                    description: UUID is the canonical Cloudflare
+                                      identity provider ID.
+                                    pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                                    type: string
+                                type: object
+                                x-kubernetes-map-type: atomic
+                                x-kubernetes-validations:
+                                - message: identity provider reference requires exactly
+                                    one of name or uuid
+                                  rule: has(self.name) != has(self.uuid)
+                              maxItems: 50
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-type: set
+                            instantAuth:
+                              description: InstantAuth redirects directly to the only
+                                allowed identity provider.
+                              type: boolean
+                          required:
+                          - allowedIdPs
+                          type: object
+                          x-kubernetes-validations:
+                          - message: instantAuth requires exactly one allowedIdP
+                            rule: '!has(self.instantAuth) || !self.instantAuth ||
+                              size(self.allowedIdPs) == 1'
                         domains:
                           description: |-
                             Domains is the ordered list of self-hosted domain targets for this Access
@@ -142,6 +185,49 @@ spec:
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
+                  authentication:
+                    description: Authentication sets the default for Access applications
+                      on the hostname.
+                    properties:
+                      allowedIdPs:
+                        description: AllowedIdPs are the identity providers the application
+                          permits.
+                        items:
+                          description: IdentityProviderRef selects an existing identity
+                            provider in the Cloudflare account.
+                          properties:
+                            name:
+                              description: Name is the exact display name of an identity
+                                provider in Cloudflare.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            uuid:
+                              description: UUID is the canonical Cloudflare identity
+                                provider ID.
+                              pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                              type: string
+                          type: object
+                          x-kubernetes-map-type: atomic
+                          x-kubernetes-validations:
+                          - message: identity provider reference requires exactly
+                              one of name or uuid
+                            rule: has(self.name) != has(self.uuid)
+                        maxItems: 50
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
+                      instantAuth:
+                        description: InstantAuth redirects directly to the only allowed
+                          identity provider.
+                        type: boolean
+                    required:
+                    - allowedIdPs
+                    type: object
+                    x-kubernetes-validations:
+                    - message: instantAuth requires exactly one allowedIdP
+                      rule: '!has(self.instantAuth) || !self.instantAuth || size(self.allowedIdPs)
+                        == 1'
                   enabled:
                     default: false
                     type: boolean
@@ -595,8 +681,7 @@ spec:
                     && d <= duration(''1h'') && (d - duration(''1ns'')).getSeconds()
                     < d.getSeconds())'
               profileRef:
-                description: ProfileRef names a CloudflareExposureProfile in this
-                  namespace.
+                description: ProfileRef names a cluster-scoped CloudflareExposureProfile.
                 properties:
                   name:
                     maxLength: 253
@@ -618,6 +703,50 @@ spec:
                         Access inherits the closest enclosing prefix's policy or the hostname
                         default when omitted.
                       properties:
+                        authentication:
+                          description: |-
+                            Authentication replaces the Exposure and profile defaults for this prefix.
+                            When policies are omitted, the application uses the enclosing policies.
+                          properties:
+                            allowedIdPs:
+                              description: AllowedIdPs are the identity providers
+                                the application permits.
+                              items:
+                                description: IdentityProviderRef selects an existing
+                                  identity provider in the Cloudflare account.
+                                properties:
+                                  name:
+                                    description: Name is the exact display name of
+                                      an identity provider in Cloudflare.
+                                    maxLength: 253
+                                    minLength: 1
+                                    type: string
+                                  uuid:
+                                    description: UUID is the canonical Cloudflare
+                                      identity provider ID.
+                                    pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                                    type: string
+                                type: object
+                                x-kubernetes-map-type: atomic
+                                x-kubernetes-validations:
+                                - message: identity provider reference requires exactly
+                                    one of name or uuid
+                                  rule: has(self.name) != has(self.uuid)
+                              maxItems: 50
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-type: set
+                            instantAuth:
+                              description: InstantAuth redirects directly to the only
+                                allowed identity provider.
+                              type: boolean
+                          required:
+                          - allowedIdPs
+                          type: object
+                          x-kubernetes-validations:
+                          - message: instantAuth requires exactly one allowedIdP
+                            rule: '!has(self.instantAuth) || !self.instantAuth ||
+                              size(self.allowedIdPs) == 1'
                         policies:
                           description: Policies replace the inherited policy bindings
                             for this prefix.
@@ -663,8 +792,11 @@ spec:
                           type: boolean
                       type: object
                       x-kubernetes-validations:
-                      - message: 'route access requires either public: true or policies'
-                        rule: (has(self.public) && self.public) != has(self.policies)
+                      - message: 'route access requires either public: true or policies
+                          or authentication, and public routes cannot configure policies
+                          or authentication'
+                        rule: (has(self.public) && self.public) != (has(self.policies)
+                          || has(self.authentication))
                     healthCheck:
                       description: HealthCheck overrides the probe default from the
                         exposure profile.
@@ -1059,6 +1191,8 @@ spec:
               rule: '!has(self.routes) || !has(self.healthCheck) || has(self.origin)'
             - message: routes and access.applications are mutually exclusive
               rule: '!has(self.routes) || !has(self.access) || !has(self.access.applications)'
+            - message: access.authentication requires access.enabled=true
+              rule: '!has(self.access) || !has(self.access.authentication) || self.access.enabled'
             - message: access.policies requires routes and access.enabled=true
               rule: '!has(self.access) || !has(self.access.policies) || (has(self.routes)
                 && self.access.enabled)'
@@ -1084,6 +1218,11 @@ spec:
                       properties:
                         appId:
                           type: string
+                        authenticationManaged:
+                          description: |-
+                            AuthenticationManaged records that this application ID has had its
+                            identity provider settings managed by the Exposure.
+                          type: boolean
                         canonicalDomainHash:
                           type: string
                         name:
@@ -1111,10 +1250,19 @@ spec:
                       generation whose Access was verified.
                     format: int64
                     type: integer
+                  routesAccessObservedGeneration:
+                    description: RoutesAccessObservedGeneration is the exposure generation
+                      whose route Access was verified.
+                    format: int64
+                    type: integer
                   routesAccessReady:
                     description: RoutesAccessReady reports whether the desired native
                       route Access configuration is ready.
                     type: boolean
+                  routesAccessRouteHash:
+                    description: RoutesAccessRouteHash binds verification to the accepted
+                      logical route and profile revision.
+                    type: string
                   routesAccessTunnelId:
                     description: RoutesAccessTunnelID is the tunnel whose ingress
                       publication was verified.

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -23,6 +24,7 @@ import (
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
 	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
+	cf "github.com/cloudflare/cloudflare-go/v4"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -123,6 +125,8 @@ type smokeHarness struct {
 	foreignRecordID  string
 	foreignRouteID   string
 	createdTunnelUID types.UID
+	// Fixtures with identity provider references must omit object and operator dumps.
+	redactFixtureDetails bool
 	// failoverPolicy is stamped onto the failover Exposure spec by
 	// failoverExposureObject so it survives the repeated noop spec updates the
 	// failover phases use to trigger reconciles. Empty => Automatic (default).
@@ -306,9 +310,16 @@ func (h *smokeHarness) localChartDir() (string, bool) {
 
 func (h *smokeHarness) deployEcho() {
 	h.t.Log("deploying echo workload")
-	labels := map[string]string{"app": echoName}
+	deploy, service := echoOriginFixtures(h.cfg.smokeNamespace, echoName)
+	h.createOrUpdate(deploy, func() {})
+	h.createOrUpdate(service, func() {})
+	h.waitDeploymentAvailable(h.cfg.smokeNamespace, echoName, echoReadyTimeout)
+}
+
+func echoOriginFixtures(namespace, name string) (*appsv1.Deployment, *corev1.Service) {
+	labels := map[string]string{"app": name}
 	deploy := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: echoName, Namespace: h.cfg.smokeNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: ptr(int32(1)),
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
@@ -325,10 +336,8 @@ func (h *smokeHarness) deployEcho() {
 			},
 		},
 	}
-	h.createOrUpdate(deploy, func() {})
-
 	service := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: echoName, Namespace: h.cfg.smokeNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec: corev1.ServiceSpec{
 			Selector: labels,
 			Ports: []corev1.ServicePort{{
@@ -338,8 +347,7 @@ func (h *smokeHarness) deployEcho() {
 			}},
 		},
 	}
-	h.createOrUpdate(service, func() {})
-	h.waitDeploymentAvailable(h.cfg.smokeNamespace, echoName, echoReadyTimeout)
+	return deploy, service
 }
 
 func (h *smokeHarness) createAccessPolicy() {
@@ -558,7 +566,7 @@ func (h *smokeHarness) waitAccessPolicyReady(timeout time.Duration) cfztv1alpha1
 	var policy cfztv1alpha1.CloudflareAccessPolicy
 	h.waitFor("CloudflareAccessPolicy ready", timeout, func() (bool, error) {
 		if err := h.k8s.Get(h.ctx, types.NamespacedName{Name: h.cfg.accessPolicy}, &policy); err != nil {
-			return false, client.IgnoreNotFound(err)
+			return false, h.fixtureError(client.IgnoreNotFound(err))
 		}
 		ready := meta.FindStatusCondition(policy.Status.Conditions, conditionReady)
 		return policy.Status.PolicyId != "" && ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == policy.Generation, nil
@@ -582,7 +590,7 @@ func (h *smokeHarness) waitExposureReady(name string, timeout time.Duration) cfz
 	var exposure cfztv1alpha1.CloudflareExposure
 	h.waitFor("CloudflareExposure "+name+" ready", timeout, func() (bool, error) {
 		if err := h.k8s.Get(h.ctx, types.NamespacedName{Namespace: h.cfg.smokeNamespace, Name: name}, &exposure); err != nil {
-			return false, client.IgnoreNotFound(err)
+			return false, h.fixtureError(client.IgnoreNotFound(err))
 		}
 		ready := meta.FindStatusCondition(exposure.Status.Conditions, conditionReady)
 		return ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == exposure.Generation, nil
@@ -590,14 +598,14 @@ func (h *smokeHarness) waitExposureReady(name string, timeout time.Duration) cfz
 	return exposure
 }
 
-func (h *smokeHarness) waitAccessPublicationPending(timeout time.Duration) string {
+func (h *smokeHarness) waitAccessPublicationPending(name, hostname string, timeout time.Duration) string {
 	h.t.Helper()
 	var recordID string
 	h.waitFor("CloudflareExposure Access publication pending", timeout, func() (bool, error) {
 		var exposure cfztv1alpha1.CloudflareExposure
-		key := types.NamespacedName{Namespace: h.cfg.smokeNamespace, Name: accessExposure}
+		key := types.NamespacedName{Namespace: h.cfg.smokeNamespace, Name: name}
 		if err := h.k8s.Get(h.ctx, key, &exposure); err != nil {
-			return false, client.IgnoreNotFound(err)
+			return false, h.fixtureError(client.IgnoreNotFound(err))
 		}
 		ready := meta.FindStatusCondition(exposure.Status.Conditions, conditionReady)
 		if ready == nil || ready.ObservedGeneration != exposure.Generation {
@@ -612,12 +620,12 @@ func (h *smokeHarness) waitAccessPublicationPending(timeout time.Duration) strin
 		if exposure.Status.Cloudflare.DnsRecordId != "" {
 			return false, errors.New("exposure recorded a DNS publication while AccessPending")
 		}
-		records, err := h.cf.DNSRecords().List(h.ctx, h.cfg.zoneID, h.cfg.accessHostname, "CNAME")
+		records, err := h.cf.DNSRecords().List(h.ctx, h.cfg.zoneID, hostname, "CNAME")
 		if err != nil || len(records) == 0 {
-			return false, err
+			return false, h.fixtureError(err)
 		}
 		if len(records) != 1 || records[0].Content != accessPendingDNSContent || !records[0].Proxied || records[0].ID == "" {
-			return false, fmt.Errorf("expected one proxied CNAME to the disconnected tunnel, got %v", records)
+			return false, errors.New("expected one proxied CNAME to the disconnected tunnel")
 		}
 		recordID = records[0].ID
 		return true, nil
@@ -779,9 +787,9 @@ func (h *smokeHarness) waitAccessReadyAndChallenged(
 				allChallenged = false
 				continue
 			}
-			_ = resp.Body.Close()
 			lastResponses[path] = fmt.Sprintf("HTTP %d", resp.StatusCode)
-			audience, err := accessChallengeAudience(hostname, resp.StatusCode, resp.Header.Get("Location"))
+			audience, err := checkAccessChallengeResponse(hostname, resp)
+			_ = resp.Body.Close()
 			if err != nil {
 				return false, fmt.Errorf("request to Access path %s: %w", path, err)
 			}
@@ -836,6 +844,38 @@ func (h *smokeHarness) waitAccessReadyAndChallenged(
 	}
 	h.t.Logf("Cloudflare Access login challenges received for %v", paths)
 	return exposure
+}
+
+func checkAccessChallengeResponse(hostname string, resp *http.Response) (string, error) {
+	audience, err := accessChallengeAudience(hostname, resp.StatusCode, resp.Header.Get("Location"))
+	if err == nil {
+		return audience, nil
+	}
+
+	// Keep every anonymous 2xx terminal. Record only fixed classifications:
+	// Access and origin response data can include fixture and account details.
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	content := "other"
+	switch mediaType {
+	case "text/html", "text/plain", "application/json":
+		content = mediaType
+	}
+	const bodyLimit = 1024
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
+	payload := strings.TrimSpace(string(body))
+	bodyKind := "other"
+	switch {
+	case readErr != nil:
+		bodyKind = "read failed"
+	case len(body) > bodyLimit:
+		bodyKind = "over limit"
+	case payload == "":
+		bodyKind = "empty"
+	case strings.HasPrefix(payload, echoName+"-") && len(validation.IsDNS1123Label(payload)) == 0:
+		bodyKind = "echo workload hostname"
+	}
+	return "", fmt.Errorf("%w (content=%s, body=%s, cf-mitigated challenge=%t)",
+		err, content, bodyKind, resp.Header.Get("Cf-Mitigated") == "challenge")
 }
 
 func accessChallengeAudience(hostname string, status int, rawLocation string) (string, error) {
@@ -1157,7 +1197,7 @@ func (h *smokeHarness) waitDNSAbsent(ctx context.Context, description, hostname 
 	h.waitForContext(ctx, description+" absent", timeout, func() (bool, error) {
 		records, err := h.cf.DNSRecords().List(ctx, h.cfg.zoneID, hostname, "CNAME")
 		if err != nil {
-			return false, err
+			return false, h.fixtureError(err)
 		}
 		return len(records) == 0, nil
 	})
@@ -1179,7 +1219,7 @@ func (h *smokeHarness) waitDNSCNAME(ctx context.Context, description, hostname, 
 	h.waitForContext(ctx, description+" ready", timeout, func() (bool, error) {
 		records, err := h.cf.DNSRecords().List(ctx, h.cfg.zoneID, hostname, "CNAME")
 		if err != nil {
-			return false, err
+			return false, h.fixtureError(err)
 		}
 		if len(records) > 1 {
 			return false, fmt.Errorf("expected at most one CNAME for %s, got %d", hostname, len(records))
@@ -1202,7 +1242,7 @@ func (h *smokeHarness) waitAccessApplicationsAbsentFor(ctx context.Context, host
 	h.waitForContext(ctx, "Access application absent for "+hostname, timeout, func() (bool, error) {
 		apps, err := h.cf.AccessApplications().List(ctx, hostname)
 		if err != nil {
-			return false, err
+			return false, h.fixtureError(err)
 		}
 		return len(apps) == 0, nil
 	})
@@ -1213,7 +1253,7 @@ func (h *smokeHarness) waitAccessPolicyAbsent(ctx context.Context, timeout time.
 	h.waitForContext(ctx, "Access policy absent", timeout, func() (bool, error) {
 		policies, err := h.cf.AccessPolicies().List(ctx)
 		if err != nil {
-			return false, err
+			return false, h.fixtureError(err)
 		}
 		for _, policy := range policies {
 			if policy.Name == h.expectedAccessPolicyName() {
@@ -1376,6 +1416,9 @@ func (h *smokeHarness) run(name string, args ...string) {
 
 func (h *smokeHarness) dumpDiagnostics(description string) {
 	h.t.Helper()
+	if h.redactFixtureDetails {
+		return
+	}
 	h.t.Logf("diagnostics after waiting for %s", description)
 	commands := [][]string{
 		{"kubectl", "get", "cloudflareaccesspolicies", "-o", "yaml"},
@@ -1389,6 +1432,21 @@ func (h *smokeHarness) dumpDiagnostics(description string) {
 	for _, command := range commands {
 		h.logCommandOutput(command[0], command[1:]...)
 	}
+}
+
+func (h *smokeHarness) fixtureError(err error) error {
+	if err == nil || !h.redactFixtureDetails {
+		return err
+	}
+	var kubeErr apierrors.APIStatus
+	if errors.As(err, &kubeErr) {
+		return fmt.Errorf("Kubernetes returned %s", kubeErr.Status().Reason)
+	}
+	var cloudflareErr *cf.Error
+	if errors.As(err, &cloudflareErr) {
+		return fmt.Errorf("Cloudflare returned HTTP %d", cloudflareErr.StatusCode)
+	}
+	return fmt.Errorf("request failed (%T)", err)
 }
 
 func (h *smokeHarness) logCommandOutput(name string, args ...string) {

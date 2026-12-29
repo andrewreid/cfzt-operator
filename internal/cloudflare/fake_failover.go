@@ -197,6 +197,36 @@ func prepareFakeFailoverDecision(scope Scope, in *FailoverInput, now time.Time) 
 	return seconds, nil
 }
 
+func (f fakeFailover) Renew(ctx context.Context, in FailoverRenewalInput) (*FailoverState, error) {
+	scope := scopeFromContext(ctx)
+	if !in.valid(scope) || in.SiteID == "" {
+		return nil, ErrInvalid
+	}
+	f.fc.mu.Lock()
+	defer f.fc.mu.Unlock()
+	group, err := f.fc.failoverGroupLocked(scope, in.SiteID)
+	if err != nil {
+		return nil, err
+	}
+	now := f.fc.failoverNow()
+	if !group.matches(scope, in.SiteID) || !group.live(now.Unix()) || group.state.Generation != scope.Generation ||
+		group.evidence.confirmed != in.ConfigurationFingerprint || group.evidence.proposed != in.ConfigurationFingerprint ||
+		group.evidence.pending || group.resources&fakeDNS == 0 || group.health.cutoverPending || !group.health.canPublish(now.UnixMilli()) {
+		return nil, ErrConflict
+	}
+	if switchover := group.switchover; switchover != nil && switchover.active() &&
+		switchover.input.DeadlineMillis > now.UnixMilli() && max(switchover.scope.Generation, switchover.state.TargetGeneration) == scope.Generation {
+		return nil, ErrConflict
+	}
+	renewedAt, expiresAt := group.state.RenewedAt, group.state.ExpiresAt
+	action, retry := group.renew(now.Unix(), int64(in.LeaseSeconds))
+	if action == FailoverRenew && group.state.ExpiresAt <= expiresAt {
+		group.state.RenewedAt, group.state.ExpiresAt = renewedAt, expiresAt
+		return group.result(FailoverHold, min(retry, expiresAt-now.Unix())), nil
+	}
+	return group.result(action, retry), nil
+}
+
 func (f fakeFailover) Inspect(ctx context.Context, in FailoverInput) (*FailoverState, error) {
 	f.fc.mu.Lock()
 	defer f.fc.mu.Unlock()

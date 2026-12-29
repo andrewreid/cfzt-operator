@@ -196,6 +196,41 @@ func TestCoordinatorProtectedDNSRequiresProtectedOperation(t *testing.T) {
 	}
 }
 
+func TestCoordinatorFailoverRenewalWire(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var request struct {
+			Op    string
+			Scope Scope
+			Input json.RawMessage
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		wantInput := `{"LeaseSeconds":60,"ConfigurationFingerprint":"` + evidenceA + `"}`
+		if request.Op != "Failover.Renew" || request.Scope.Generation != 8 ||
+			request.Scope.ConfigurationFingerprint != "" || string(request.Input) != wantInput {
+			t.Errorf("renewal request = %#v with input %s", request, request.Input)
+		}
+		_, _ = io.WriteString(w, `{"Result":{"Owner":"home","TunnelID":"tunnel-id","Generation":8,"Action":"Renew","RenewedAt":140,"ExpiresAt":200}}`)
+	}))
+	defer server.Close()
+	client := coordinatorForTest(t, server, "account", testSiteHome, wireTestCredential)
+	scope := Scope{Kind: scopeKindExposure, UID: testHomeExposureUID, Hostname: testFailoverHostname,
+		Group: testFailoverGroup, TunnelID: testWireTunnelID, Generation: 8}
+	ctx := WithScope(t.Context(), scope)
+	input := FailoverRenewalInput{SiteID: testSiteHome, LeaseSeconds: 60, ConfigurationFingerprint: evidenceA}
+	state, err := client.Failover().Renew(ctx, input)
+	if err != nil || state.Action != FailoverRenew || state.ExpiresAt != 200 {
+		t.Fatalf("renewal = %#v, %v", state, err)
+	}
+	input.ConfigurationFingerprint = ""
+	if _, err := client.Failover().Renew(ctx, input); !errors.Is(err, ErrInvalid) || requests.Load() != 1 {
+		t.Fatalf("renewal without a confirmed fingerprint = %v after %d requests", err, requests.Load())
+	}
+}
+
 func TestCoordinatorFailoverEvidenceRequiresVersionedResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

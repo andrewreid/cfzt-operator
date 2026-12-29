@@ -8,7 +8,7 @@ Use this as the stable authoring contract for `cfzt.reid.ee/v1alpha1` manifests.
 |---|---|---|---|
 | `CloudflareTunnel` | Cluster | `cft` | Reconciles one coordinator-owned Cloudflare Tunnel, stores its token, and runs `cloudflared`. |
 | `CloudflareExposure` | Namespaced | `cfe` | Publishes one hostname through a tunnel, with optional proxied DNS and Cloudflare Access. |
-| `CloudflareExposureProfile` | Namespaced | `cfep` | Shares origin, health and Access settings with Exposures in the same namespace. |
+| `CloudflareExposureProfile` | Cluster | `cfep` | Shares origin, health and Access settings with Exposures across namespaces. |
 | `CloudflareAccessPolicy` | Cluster | `cfap` | Manages one reusable account-level Cloudflare Access policy. |
 | `CloudflareTunnelRoute` | Cluster | `cftr` | Registers one private-network CIDR route on a tunnel. |
 | `CloudflareFailoverRequest` | Namespaced | `cfr` | Requests a planned switchover from a HealthAware primary in the same namespace. |
@@ -35,7 +35,7 @@ For an Exposure with `spec.failover`, shared Access apps and the DNS CNAME carry
 
 ## Conditions
 
-Start with `Ready` and its reason and message. `Progressing` describes pending reconciliation on tunnels, Exposures, profiles, policies and tunnel routes. A profile's `Ready` covers its own settings and CA availability. Read a failover request's `status.phase` and `Ready` to check the verified outcome.
+Start with `Ready` and its reason and message. `Progressing` describes pending reconciliation on tunnels, Exposures, profiles, policies and tunnel routes. A profile's `Ready` covers the validity of its own settings. Each Exposure reports CA bundle availability in its namespace. Read a failover request's `status.phase` and `Ready` to check the verified outcome.
 
 Common waiting or conflict reasons include the following.
 
@@ -44,6 +44,9 @@ Common waiting or conflict reasons include the following.
 - `PolicyNotReady`
 - `ProfileInvalid`
 - `AccessPending`
+- `IdentityProvidersUnresolved` for an Exposure whose provider references could not be resolved
+- `IdentityProviderResolutionFailed` for a policy's `loginMethod` lookup failure
+- `IdentitySelectorsPending` for policy identity rules Cloudflare could not confirm
 - `HostnameConflict`
 - `ForeignResource`
 - `ForeignTunnel`
@@ -54,6 +57,8 @@ Common waiting or conflict reasons include the following.
 - `NetworkInvalid`
 
 Health checks expose separate conditions for publication, connector readiness and origin health. An Exposure with failover can also report `ConfigurationMatch`, `ReadinessGatesReady` and `FailoverEligible`. Read conditions for the current generation. A `Ready` standby with reason `Standby` has warm local ingress and a peer lease owner.
+
+`status.cloudflare.accessApplications[].authenticationManaged` tracks application IDs whose provider settings the operator has managed. Removing the last effective authentication block restores Cloudflare defaults for those applications. Existing manually configured restrictions persist on legacy applications without operator-managed authentication. [Choose identity providers](../../../docs/access.md#choose-identity-providers)
 
 For failover, `AwaitingPromotion` indicates a Manual group awaiting a force token. `LeaseConflict` indicates a rejected scope or generation. `FailoverRequiresManagedDNS` indicates DNS management is disabled. `FailoverGroupConflict` indicates duplicate local group membership.
 
@@ -76,4 +81,4 @@ For cleanup plans, delete Exposures and TunnelRoutes before deleting their Tunne
 
 ## Upgrade the CRDs
 
-Deploy the matching coordinator first, then apply the CRDs before upgrading the operator. Path routing requires v0.6 or later. Conditional Bypass requires the v0.6.1 Worker, Exposure and Tunnel CRDs, and operator. Helm installs CRDs from `charts/cfzt-operator/crds/` and skips updates during `helm upgrade`. For migration from DNS leases, keep existing CRs, UIDs and status and follow the repository's coordinator migration procedure. [Upgrade procedure](../../../docs/install.md#upgrade)
+Deploy the matching coordinator first, then apply the CRDs before upgrading the operator. For path routing and conditional Bypass, use components with the relevant Exposure and Tunnel CRDs. For v0.7.0, replace any namespaced ExposureProfile CRD before applying the target chart's CRDs. Helm installs CRDs from `charts/cfzt-operator/crds/` and skips updates during `helm upgrade`. For migration from DNS leases, keep existing CRs, UIDs and status and follow the repository's coordinator migration procedure. [Upgrade procedure](../../../docs/install.md#upgrade)

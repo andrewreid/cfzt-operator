@@ -17,7 +17,7 @@ For your first deployment, [install the operator and create a tunnel](install.md
 | --- | --- |
 | Choose a Service or external origin and configure DNS | [Publish a hostname](publish.md) |
 | Send paths on one hostname to different origins with separate Access policies | [Path routing](path-routing.md) |
-| Bind Access policies to hostnames and paths | [Cloudflare Access](access.md) |
+| Bind Access policies and choose identity providers for hostnames and paths | [Cloudflare Access](access.md) |
 | Reuse defaults and enforce Access or verified TLS | [Exposure profiles](exposure-profiles.md) |
 | Set the origin certificate name, private CA or HTTP Host header | [HTTPS origins](https-origins.md) |
 | Select a Gateway listener or connect directly to a route backend | [Gateway API](gateway-api.md) |
@@ -36,7 +36,7 @@ All resources use `cfzt.reid.ee/v1alpha1`. Follow a resource link for its schema
 | [CloudflareTunnel](../charts/cfzt-operator/crds/cloudflaretunnel.yaml) | `cft` | Cluster | Run connectors and manage tunnel ingress. |
 | [CloudflareExposure](../charts/cfzt-operator/crds/cloudflareexposure.yaml) | `cfe` | Namespace | Publish one hostname through a tunnel. |
 | [CloudflareAccessPolicy](../charts/cfzt-operator/crds/cloudflareaccesspolicy.yaml) | `cfap` | Cluster | Manage a reusable account policy. |
-| [CloudflareExposureProfile](../charts/cfzt-operator/crds/cloudflareexposureprofile.yaml) | `cfep` | Namespace | Share settings across Exposures. |
+| [CloudflareExposureProfile](../charts/cfzt-operator/crds/cloudflareexposureprofile.yaml) | `cfep` | Cluster | Share settings across Exposures. |
 | [CloudflareTunnelRoute](../charts/cfzt-operator/crds/cloudflaretunnelroute.yaml) | `cftr` | Cluster | Route a private IP range through a tunnel. |
 | [CloudflareFailoverRequest](../charts/cfzt-operator/crds/cloudflarefailoverrequest.yaml) | `cfr` | Namespace | Request a planned switchover. |
 

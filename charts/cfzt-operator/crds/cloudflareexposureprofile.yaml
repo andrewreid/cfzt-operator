@@ -14,7 +14,7 @@ spec:
     shortNames:
     - cfep
     singular: cloudflareexposureprofile
-  scope: Namespaced
+  scope: Cluster
   versions:
   - additionalPrinterColumns:
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
@@ -27,7 +27,7 @@ spec:
     schema:
       openAPIV3Schema:
         description: CloudflareExposureProfile shares defaults and requirements across
-          exposures in a namespace.
+          exposures in the cluster.
         properties:
           apiVersion:
             description: |-
@@ -50,6 +50,55 @@ spec:
             description: CloudflareExposureProfileSpec configures shared defaults
               and requirements.
             properties:
+              access:
+                description: Access provides defaults for Exposures that enable Access.
+                properties:
+                  authentication:
+                    description: Authentication configures the default identity providers
+                      for Access applications.
+                    properties:
+                      allowedIdPs:
+                        description: AllowedIdPs are the identity providers the application
+                          permits.
+                        items:
+                          description: IdentityProviderRef selects an existing identity
+                            provider in the Cloudflare account.
+                          properties:
+                            name:
+                              description: Name is the exact display name of an identity
+                                provider in Cloudflare.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            uuid:
+                              description: UUID is the canonical Cloudflare identity
+                                provider ID.
+                              pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                              type: string
+                          type: object
+                          x-kubernetes-map-type: atomic
+                          x-kubernetes-validations:
+                          - message: identity provider reference requires exactly
+                              one of name or uuid
+                            rule: has(self.name) != has(self.uuid)
+                        maxItems: 50
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
+                      instantAuth:
+                        description: InstantAuth redirects directly to the only allowed
+                          identity provider.
+                        type: boolean
+                    required:
+                    - allowedIdPs
+                    type: object
+                    x-kubernetes-validations:
+                    - message: instantAuth requires exactly one allowedIdP
+                      rule: '!has(self.instantAuth) || !self.instantAuth || size(self.allowedIdPs)
+                        == 1'
+                required:
+                - authentication
+                type: object
               healthCheck:
                 description: HealthCheck is used when the exposure omits spec.healthCheck.
                 properties:
@@ -156,8 +205,9 @@ spec:
                     description: TLS requires a verified HTTPS origin when present.
                     properties:
                       caBundleRef:
-                        description: CABundleRef requires the origin to verify using
-                          this same-namespace bundle.
+                        description: |-
+                          CABundleRef requires each consuming exposure to verify its origin using
+                          the named ConfigMap and key in the exposure's namespace.
                         properties:
                           key:
                             default: ca.crt
@@ -195,13 +245,13 @@ spec:
                 type: boolean
             type: object
             x-kubernetes-validations:
-            - message: 'spec must configure origin, healthCheck, or requireAccess:
+            - message: 'spec must configure origin, healthCheck, access, or requireAccess:
                 true'
-              rule: has(self.origin) || has(self.healthCheck) || (has(self.requireAccess)
-                && self.requireAccess)
+              rule: has(self.origin) || has(self.healthCheck) || has(self.access)
+                || (has(self.requireAccess) && self.requireAccess)
           status:
-            description: CloudflareExposureProfileStatus records whether a profile
-              is usable.
+            description: CloudflareExposureProfileStatus records whether the profile's
+              own configuration is valid.
             properties:
               conditions:
                 description: Conditions includes Ready and Progressing.

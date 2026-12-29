@@ -26,7 +26,7 @@ failover:
   cooldown: 10m
 ```
 
-Use priority 50 at backup. Higher values win among eligible sites. Priority defaults to 0 and ranges from 0 through 1000. The hold durations and cooldown shown are the defaults. They accept whole seconds from 1s through 24h. Failback policy is `Manual`.
+Use priority 50 at backup. Priority defaults to 0 and ranges from 0 through 1000. The hold durations and cooldown shown are the defaults. They accept whole seconds from 1s through 24h. Failback policy is `Manual`.
 
 HealthAware requires an effective health check and always enforces configuration matching, even with `configurationPolicy` omitted. Keep the effective probe settings, hold durations, cooldown and failback policy the same across sites. Priority and maintenance are local. Use readiness gates if a trusted controller can attest application readiness, including verified replica freshness where needed. [Health checks](health-checks.md) · [Promotion evidence](promotion-evidence.md)
 
@@ -48,7 +48,7 @@ Apply the example at both sites with the appropriate local priorities. Once ingr
 
 ## What happens during a failure
 
-Probe thresholds apply before the healthy or unhealthy hold starts. A changed generation or route, or a gap in reports, can reset the window. The coordinator rechecks deadlines when it processes the request. Keep clocks in sync across the clusters and evidence producers.
+Probe thresholds apply before the healthy or unhealthy hold starts. A changed generation or route, or a gap in reports, can reset the window. Local probes run on their own schedule, and changes in health or acquisition inputs can trigger a decision before the next scheduled poll. A healthy standby schedules its next coordinator poll within 24 seconds and follows any earlier lease expiry or election deadline. The coordinator rechecks deadlines when it processes the request. Keep clocks in sync across the clusters and evidence producers.
 
 | Evidence or event | Result |
 | --- | --- |
@@ -59,7 +59,7 @@ Probe thresholds apply before the healthy or unhealthy hold starts. A changed ge
 | All sites are ineligible | The last public assignment stays in place until a site qualifies and publishes. |
 | The coordinator or Cloudflare API becomes unavailable | Reconciliation retries. Check the lease and public routing independently. |
 
-A recorded drain lasts for the current lease epoch even if the site recovers. After expiry, the first eligible contender opens a five-second election. The highest priority wins, then the lowest site ID alphabetically. The winner must return with fresh evidence. The coordinator waits at most another five seconds for it. The displaced site's cooldown starts at transfer and limits its next automatic takeover.
+A recorded drain lasts for the current lease epoch even if the site recovers. After expiry, the first eligible contender opens a five-second election. Among candidates that check in during that window, highest priority wins, with the lowest site ID breaking ties. The winner must return with fresh evidence within another five seconds. A standby can miss the election if the lease is released ahead of its known expiry. Use a planned switchover before deleting the primary. The displaced site's cooldown starts at transfer and limits its next automatic takeover. [Planned switchover](switchover.md)
 
 A new primary must confirm publication. While its cutover is pending, it still needs fresh health, passing gates, matching acquisition settings and maintenance off, even if DNS already points at the new tunnel. Unknown health, missing or mismatched settings, a failed gate or maintenance suspend shared writes and leave the lease's expiry in place. Passing evidence can resume publication before expiry. After expiry, eligible sites can contend using the last confirmed baseline. If the group has an unconfirmed configuration proposal, recover the original site, Exposure and tunnel with the proposed settings.
 

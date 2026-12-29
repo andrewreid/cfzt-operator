@@ -18,7 +18,7 @@ package v1alpha1
 
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-// ExposureProfileRef identifies a CloudflareExposureProfile in the exposure's namespace.
+// ExposureProfileRef identifies a cluster-scoped CloudflareExposureProfile by name.
 type ExposureProfileRef struct {
 	// +required
 	// +kubebuilder:validation:MaxLength=253
@@ -27,7 +27,7 @@ type ExposureProfileRef struct {
 }
 
 // CloudflareExposureProfileSpec configures shared defaults and requirements.
-// +kubebuilder:validation:XValidation:rule="has(self.origin) || has(self.healthCheck) || (has(self.requireAccess) && self.requireAccess)",message="spec must configure origin, healthCheck, or requireAccess: true"
+// +kubebuilder:validation:XValidation:rule="has(self.origin) || has(self.healthCheck) || has(self.access) || (has(self.requireAccess) && self.requireAccess)",message="spec must configure origin, healthCheck, access, or requireAccess: true"
 type CloudflareExposureProfileSpec struct {
 	// Origin configures defaults and TLS requirements for the resolved origin.
 	// +optional
@@ -41,6 +41,17 @@ type CloudflareExposureProfileSpec struct {
 	// application covering the bare hostname with at least one policy.
 	// +optional
 	RequireAccess bool `json:"requireAccess,omitempty"`
+
+	// Access provides defaults for Exposures that enable Access.
+	// +optional
+	Access *ExposureProfileAccess `json:"access,omitempty"`
+}
+
+// ExposureProfileAccess sets defaults for Cloudflare Access applications.
+type ExposureProfileAccess struct {
+	// Authentication configures the default identity providers for Access applications.
+	// +required
+	Authentication *AccessAuthentication `json:"authentication"`
 }
 
 // ExposureProfileOrigin configures shared origin settings.
@@ -67,12 +78,13 @@ type ExposureProfileTLS struct {
 	// +kubebuilder:default=true
 	Verify *bool `json:"verify,omitempty"`
 
-	// CABundleRef requires the origin to verify using this same-namespace bundle.
+	// CABundleRef requires each consuming exposure to verify its origin using
+	// the named ConfigMap and key in the exposure's namespace.
 	// +optional
 	CABundleRef *CABundleRef `json:"caBundleRef,omitempty"`
 }
 
-// CloudflareExposureProfileStatus records whether a profile is usable.
+// CloudflareExposureProfileStatus records whether the profile's own configuration is valid.
 type CloudflareExposureProfileStatus struct {
 	// Conditions includes Ready and Progressing.
 	// +listType=map
@@ -83,11 +95,11 @@ type CloudflareExposureProfileStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Namespaced,shortName=cfep
+// +kubebuilder:resource:scope=Cluster,shortName=cfep
 // +kubebuilder:printcolumn:name=Ready,type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name=Age,type=date,JSONPath=`.metadata.creationTimestamp`
 
-// CloudflareExposureProfile shares defaults and requirements across exposures in a namespace.
+// CloudflareExposureProfile shares defaults and requirements across exposures in the cluster.
 type CloudflareExposureProfile struct {
 	metav1.TypeMeta `json:",inline"`
 	// +optional

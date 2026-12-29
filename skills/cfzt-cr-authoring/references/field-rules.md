@@ -33,8 +33,8 @@ Native path routing (v0.6)
 
 - Use one Exposure per hostname. Choose `spec.routes` at creation. Omit `sourceRef`. Supply one to eight routes with unique names (`default` is reserved), explicit `origin` and one of `match.pathPrefix` or `match.exactPath`. The optional `spec.origin` handles unmatched requests. Without it the tunnel returns 404.
 - Select unique absolute paths up to 128 characters. Segments allow ASCII letters, digits, dots, underscores, tildes and hyphens. Reject empty segments and dot segments. Use `exactPath: /` for the root. The longest matching literal wins. A prefix covers itself and descendants. Prefixes remain on the forwarded request.
-- For Access, require managed DNS, `spec.access.enabled: true` and one to three distinct, ordered bindings in `spec.access.policies`. Omit `applications`. Prefix overrides use `spec.routes[].access.policies`. Omitted overrides inherit the nearest enclosing prefix override or the hostname defaults. Exact matches always inherit.
-- With matching v0.6.1 components, mark a reusable conditional Bypass policy with `bypass: true` alongside `policyRef` in a routed policy list. Cloudflare enforces the whole application's policies at the edge. Cloudflared skips JWT checks for that application even when it also has an Allow policy. Check other applications and all inherited routes. `access.public: true` on a prefix instead uses the Worker's configured Bypass Everyone policy for unrestricted access. Both options are incompatible with `requireAccess: true`. [Conditional Bypass example](../../../docs/path-routing.md#allow-anonymous-access-from-australia) · [Worker settings](../../../coordinator/README.md#configure-access-for-path-routing)
+- For Access, require managed DNS, `spec.access.enabled: true` and one to three distinct, ordered bindings in `spec.access.policies`. Omit `applications`. A prefix override can set `spec.routes[].access.policies`, `spec.routes[].access.authentication`, or both. With just authentication, the new application inherits the nearest enclosing policies or the hostname policies. Supply explicit protected policies under a public prefix. With just policies, the new application uses the Exposure or profile authentication default. A route without an override inherits its covering application. Exact matches always inherit.
+- With components that support conditional Bypass, mark a reusable conditional Bypass policy with `bypass: true` alongside `policyRef` in a routed policy list. Cloudflare enforces the whole application's policies at the edge. Cloudflared skips JWT checks for that application even when it also has an Allow policy. Check other applications and all inherited routes. `access.public: true` on a prefix instead uses the Worker's configured Bypass Everyone policy for unrestricted access. A public override must omit authentication and policies. Both Bypass options are incompatible with `requireAccess: true`. [Conditional Bypass example](../../../docs/path-routing.md#allow-anonymous-access-from-australia) · [Worker settings](../../../coordinator/README.md#configure-access-for-path-routing)
 - Set `healthCheck` on the route whose origin serves the check. A top-level check needs a fallback origin. `HealthAware` and `failover.health` require effective checks on each participating path and any explicit fallback. `requiredForFailover` defaults to true on routes. At least one required check must remain. Failover moves the whole hostname.
 
 Origin trust and HTTP options
@@ -55,6 +55,7 @@ Access and sources
 - `spec.access.enabled` defaults to `false`.
 - For single-origin Access, declare an explicit hostname and one to three `spec.access.applications` entries keyed by `name`. Each has one to three ordered `domains` under the Exposure hostname and one to three ordered `policies`. The first domain is the primary domain. A bare hostname and `hostname/*` count as duplicate coverage.
 - Each `policies[]` entry uses `policyRef.uuid` for an existing Cloudflare policy or `policyRef.name` for a managed `CloudflareAccessPolicy`. Use exactly one of these fields per binding.
+- With v0.7.0 authentication, set `spec.access.authentication` for the hostname's Access applications and `spec.access.applications[].authentication` for single-origin overrides. Replace the entire block at each override. List 1–50 distinct `allowedIdPs` with exactly one case-sensitive display `name` or canonical lowercase `uuid` per item. Use `instantAuth: true` with exactly one provider. Avoid referencing the same provider by both name and UUID. Match the resolved provider IDs and `instantAuth` across failover sites. [Choose identity providers](../../../docs/access.md#choose-identity-providers)
 - Use same-namespace sources. A `Service` source with `apiVersion: v1` defaults the protocol to HTTP and the host to the Service DNS name. It fills in `origin.port` for a single-port Service. Use the Service port for an explicit setting.
 - A `Gateway`, `HTTPRoute`, or `TLSRoute` source uses `apiVersion: gateway.networking.k8s.io/v1`. Install the applicable Gateway API CRDs before starting the operator. Use `origin.routingMode: Gateway` to select a listener, including for supported `HTTPRoute` rewrite filters. An `HTTPRoute` or `TLSRoute` can use `Backend` to resolve a Service backend directly. This bypasses Gateway routing, filters and authorization. [Gateway prefix rewrite](../../../docs/gateway-api.md#strip-a-path-prefix)
 - Native modes require `origin.protocol`. Use HTTPS for TLSRoute. Use `sourceRef.sectionName` to disambiguate the listener. For `Backend`, an explicit destination requires both `origin.host` and `origin.port`. For `Gateway`, any explicit port must match the listener. With mode omitted, an HTTPRoute source can derive the hostname but needs a fully explicit origin and skips attachment checks.
@@ -83,10 +84,11 @@ Failover
 
 ## CloudflareExposureProfile
 
-- Match the consumer's namespace and set `spec.profileRef.name` on the Exposure.
-- Configure at least one of `origin`, `healthCheck`, or `requireAccess: true`.
-- `origin.tls` requires verified HTTPS. A profile CA reference fixes the ConfigMap and key. `origin.timeouts` supplies per-field defaults, and inline values take precedence.
+- Omit `metadata.namespace` on the profile and set `spec.profileRef.name` on each Exposure, in any namespace.
+- Configure at least one of `origin`, `healthCheck`, `access.authentication`, or `requireAccess: true`.
+- `origin.tls` requires verified HTTPS. A profile CA reference fixes the ConfigMap name and key in each consuming Exposure's namespace. `origin.timeouts` supplies per-field defaults, and inline values take precedence.
 - A profile supplies the whole `healthCheck` when an origin omits it. An inline check replaces the profile check for that origin.
+- `access.authentication` supplies the complete authentication default when an Access-enabled Exposure omits it. An explicit Exposure default replaces the profile block.
 - `requireAccess: true` requires a bare-host application and policy bindings. For a routed Exposure, `spec.access.policies` supplies these bindings and every route must stay protected. Named policies must be Ready for their current generation.
 
 ## CloudflareAccessPolicy
@@ -121,6 +123,10 @@ Set exactly one of these selectors in each rule item.
 - `everyone: true`
 - `serviceToken`
 - `geoCountryCode`
+- `loginMethod` matches an existing identity provider by exact display `name` or canonical lowercase `uuid`.
+- `authenticationMethod` matches an AMR value supplied by a provider that supports it in Cloudflare Access. Use 1–128 characters, with an ASCII letter or digit first, followed by letters, digits, `.`, `_`, `:`, or `-`.
+
+Use `loginMethod` and `authenticationMethod` only with `allow` or `deny`. Both name and UUID references require **Access: Identity Providers: Read** on the Worker's Cloudflare token. [Identity selectors example](../../../docs/access.md#require-a-particular-provider-or-sign-in-method)
 
 `CloudflareAccessPolicy` is cluster-scoped. Set the credentials namespace in `spec.credentialsSecretRef`.
 

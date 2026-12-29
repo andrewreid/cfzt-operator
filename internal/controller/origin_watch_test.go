@@ -68,7 +68,7 @@ var _ = Describe("Origin CA ConfigMap mapping", func() {
 		))
 	})
 
-	It("enqueues a profile and its same-namespace consumers, deduplicating inline CA references", func() {
+	It("fans profile events out across namespaces and limits CA events to the ConfigMap namespace", func() {
 		ctx := context.Background()
 		const namespace = "profile-watch-home"
 		const otherNamespace = "profile-watch-other"
@@ -77,30 +77,30 @@ var _ = Describe("Origin CA ConfigMap mapping", func() {
 		const tunnelName = "profile-watch-tunnel"
 		const inheritedName = "profile-watch-inherited"
 		const duplicateName = "profile-watch-duplicate"
-		const otherName = "profile-watch-neighbor"
+		const otherTunnelName = "other-profile-tunnel"
 		for _, ns := range []string{namespace, otherNamespace} {
 			ensureNamespace(ctx, ns)
-			profile := &cfztv1alpha1.CloudflareExposureProfile{
-				Name: profileName, Namespace: ns,
-				Spec: cfztv1alpha1.CloudflareExposureProfileSpec{Origin: &cfztv1alpha1.ExposureProfileOrigin{
-					TLS: &cfztv1alpha1.ExposureProfileTLS{CABundleRef: &cfztv1alpha1.CABundleRef{Name: caName}},
-				}},
-			}
-			Expect(k8sClient.Create(ctx, profile)).To(Succeed())
 		}
+		profile := &cfztv1alpha1.CloudflareExposureProfile{
+			Name: profileName,
+			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{Origin: &cfztv1alpha1.ExposureProfileOrigin{
+				TLS: &cfztv1alpha1.ExposureProfileTLS{CABundleRef: &cfztv1alpha1.CABundleRef{Name: caName}},
+			}},
+		}
+		Expect(k8sClient.Create(ctx, profile)).To(Succeed())
 		for _, item := range []struct {
 			name, namespace, profile, tunnel string
 			inlineCA                         bool
 		}{
 			{inheritedName, namespace, profileName, tunnelName, false},
 			{duplicateName, namespace, profileName, tunnelName, true},
-			{otherName, otherNamespace, profileName, "other-profile-tunnel", false},
+			{inheritedName, otherNamespace, profileName, otherTunnelName, false},
 			{"profile-watch-unrelated", namespace, "unrelated", "unrelated-profile-tunnel", false},
 		} {
 			exposure := &cfztv1alpha1.CloudflareExposure{
 				Name: item.name, Namespace: item.namespace,
 				Spec: cfztv1alpha1.CloudflareExposureSpec{
-					Hostname:   item.name + ".example.com",
+					Hostname:   item.name + "." + item.namespace + ".example.com",
 					TunnelRef:  cfztv1alpha1.TunnelRef{Name: item.tunnel},
 					ProfileRef: &cfztv1alpha1.ExposureProfileRef{Name: item.profile},
 					Origin:     &cfztv1alpha1.OriginSpec{Protocol: testHTTPSProtocol, Host: "profile-origin.example.com", Port: 443},
@@ -112,26 +112,29 @@ var _ = Describe("Origin CA ConfigMap mapping", func() {
 			Expect(k8sClient.Create(ctx, exposure)).To(Succeed())
 		}
 
-		profiles := &CloudflareExposureProfileReconciler{Client: indexedClient}
 		exposures := &CloudflareExposureReconciler{Client: indexedClient}
 		tunnels := &CloudflareTunnelReconciler{Client: indexedClient}
 		health := &HealthReconciler{Client: indexedClient}
-		profile := &cfztv1alpha1.CloudflareExposureProfile{Name: profileName, Namespace: namespace}
 		cm := &corev1.ConfigMap{Name: caName, Namespace: namespace}
+		otherCM := &corev1.ConfigMap{Name: caName, Namespace: otherNamespace}
 		inherited := reconcile.Request{Namespace: namespace, Name: inheritedName}
 		duplicate := reconcile.Request{Namespace: namespace, Name: duplicateName}
+		other := reconcile.Request{Namespace: otherNamespace, Name: inheritedName}
 		tunnel := reconcile.Request{Name: tunnelName}
+		otherTunnel := reconcile.Request{Name: otherTunnelName}
 		Eventually(func() []reconcile.Request {
-			return profiles.requestsForProfileCA(ctx, cm)
-		}).Should(ConsistOf(reconcile.Request{Namespace: namespace, Name: profileName}))
+			return exposures.requestsForProfile(ctx, profile)
+		}).Should(ConsistOf(inherited, duplicate, other))
+		Expect(tunnels.requestsForProfile(ctx, profile)).To(ConsistOf(tunnel, otherTunnel))
+		Expect(health.requestsForHealthProfile(ctx, profile)).To(ConsistOf(inherited, duplicate, other))
 		Eventually(func() []reconcile.Request {
-			return exposures.requestsForCAConfigMap(ctx, cm)
-		}).Should(ConsistOf(inherited, duplicate))
-		Expect(exposures.requestsForProfile(ctx, profile)).To(ConsistOf(inherited, duplicate))
+			return exposures.requestsForCAConfigMap(ctx, otherCM)
+		}).Should(ConsistOf(other))
+		Expect(exposures.requestsForCAConfigMap(ctx, cm)).To(ConsistOf(inherited, duplicate))
 		Expect(tunnels.requestsForCAConfigMap(ctx, cm)).To(ConsistOf(tunnel))
-		Expect(tunnels.requestsForProfile(ctx, profile)).To(ConsistOf(tunnel))
+		Expect(tunnels.requestsForCAConfigMap(ctx, otherCM)).To(ConsistOf(otherTunnel))
 		Expect(health.requestsForHealthCA(ctx, cm)).To(ConsistOf(inherited, duplicate))
-		Expect(health.requestsForHealthProfile(ctx, profile)).To(ConsistOf(inherited, duplicate))
+		Expect(health.requestsForHealthCA(ctx, otherCM)).To(ConsistOf(other))
 	})
 })
 

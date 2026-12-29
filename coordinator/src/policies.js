@@ -1,9 +1,11 @@
 import { api, list } from "./api.js";
 import { conditionalBypassRules, sharedBypassPolicyPrefix } from "./bypass-policy.js";
 import { Fault } from "./fault.js";
+import { isProviderID } from "./identity-providers.js";
 import { isID, isObject } from "./validation.js";
 
 const decisions = new Set(["allow", "deny", "bypass", "non_identity"]);
+const isAuthenticationMethod = (value) => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$(?![\s\S])/.test(value);
 const variants = [
   ["Email", "email", "email"],
   ["EmailDomain", "email_domain", "domain"],
@@ -11,6 +13,8 @@ const variants = [
   ["Everyone", "everyone"],
   ["ServiceToken", "service_token", "token_id"],
   ["GeoCountryCode", "geo", "country_code"],
+  ["LoginMethod", "login_method", "id", isProviderID],
+  ["AuthenticationMethod", "auth_method", "auth_method", isAuthenticationMethod],
 ];
 const ruleGroups = [["Include", "include"], ["Exclude", "exclude"], ["Require", "require"]];
 
@@ -18,7 +22,7 @@ function managedName(name) {
   return typeof name === "string" && /^[a-zA-Z0-9._ -]{1,253}-cfzt$/.test(name);
 }
 
-function encodeRules(rules) {
+function encodeRules(rules, allowIdentity) {
   if (rules == null) return [];
   if (!Array.isArray(rules)) throw new Fault("Invalid");
   return rules.map((rule) => {
@@ -27,14 +31,15 @@ function encodeRules(rules) {
     if (selected.length !== 1 || Object.keys(rule).some((field) => !variants.some(([known]) => known === field))) {
       throw new Fault("Invalid");
     }
-    const [[field, variant, property]] = selected;
+    const [[field, variant, property, identityValidator]] = selected;
     const value = rule[field];
     if (property ? typeof value !== "string" : value !== true) throw new Fault("Invalid");
-    return { [variant]: property ? { [property]: value } : {} };
+    if (identityValidator && (!allowIdentity || !identityValidator(value))) throw new Fault("Invalid");
+    return { [variant]: property ? { [property]: field === "LoginMethod" ? value.toLowerCase() : value } : {} };
   });
 }
 
-function decodeRules(rules) {
+function decodeRules(rules, allowIdentity) {
   if (rules == null) return [];
   if (!Array.isArray(rules)) throw new Fault("UnsupportedAccessRule");
   return rules.map((rule) => {
@@ -42,16 +47,23 @@ function decodeRules(rules) {
     const keys = Object.keys(rule);
     const selected = variants.find(([, variant]) => keys[0] === variant);
     if (keys.length !== 1 || !selected) throw new Fault("UnsupportedAccessRule");
-    const [field, variant, property] = selected;
+    const [field, variant, property, identityValidator] = selected;
     const value = rule[variant];
     if (!isObject(value) || property && (typeof value[property] !== "string" || !value[property])) {
       throw new Fault("UnsupportedAccessRule");
     }
-    return { [field]: property ? value[property] : true };
+    if (identityValidator && (!allowIdentity || Object.keys(value).length !== 1 || !identityValidator(value[property]))) {
+      throw new Fault("UnsupportedAccessRule");
+    }
+    return { [field]: property ? field === "LoginMethod" ? value[property].toLowerCase() : value[property] : true };
   });
 }
 
-function policyBody(input) {
+function usesIdentity(decision) {
+  return decision === "allow" || decision === "deny";
+}
+
+function policyBody(input, withIdentity) {
   if (!isObject(input) || !managedName(input.Name) || !decisions.has(input.Decision)
     || typeof input.SessionDuration !== "string" && input.SessionDuration !== undefined
     || typeof input.PurposeJustificationRequired !== "boolean" && input.PurposeJustificationRequired !== undefined
@@ -65,23 +77,29 @@ function policyBody(input) {
     purpose_justification_required: input.PurposeJustificationRequired ?? false,
     purpose_justification_prompt: input.PurposeJustificationPrompt ?? "",
   };
-  for (const [field, group] of ruleGroups) body[group] = encodeRules(input[field]);
+  for (const [field, group] of ruleGroups) body[group] = encodeRules(input[field], withIdentity && usesIdentity(input.Decision));
   return body;
 }
 
 function policyResult(policy, metadata = false) {
+  const {decision, session_duration: duration, purpose_justification_required: justification,
+    purpose_justification_prompt: prompt} = policy;
+  if (!metadata && (decision != null && !decisions.has(decision) || duration != null && typeof duration !== "string" ||
+      justification != null && typeof justification !== "boolean" || prompt != null && typeof prompt !== "string")) {
+    throw new Fault("UnsupportedAccessRule");
+  }
   const result = {
     ID: policy.id,
     Name: policy.name,
-    Decision: policy.decision ?? "",
-    SessionDuration: policy.session_duration ?? "",
-    PurposeJustificationRequired: policy.purpose_justification_required === true,
-    PurposeJustificationPrompt: policy.purpose_justification_prompt ?? "",
+    Decision: typeof decision === "string" ? decision : "",
+    SessionDuration: typeof duration === "string" ? duration : "",
+    PurposeJustificationRequired: justification === true,
+    PurposeJustificationPrompt: typeof prompt === "string" ? prompt : "",
   };
   if (!metadata && (policy.approval_required || policy.approval_groups?.length || policy.isolation_required)) {
     throw new Fault("UnsupportedAccessRule");
   }
-  for (const [field, group] of ruleGroups) result[field] = metadata ? null : decodeRules(policy[group]);
+  for (const [field, group] of ruleGroups) result[field] = metadata ? null : decodeRules(policy[group], usesIdentity(decision));
   return result;
 }
 
@@ -306,7 +324,10 @@ export async function policies(storage, env, req, site) {
   }
   const uid = req.Scope.UID;
   if (req.Op === "AccessPolicies.CleanupPending") return cleanupPending(storage, env, path, site, uid);
-  if (req.Op === "AccessPolicies.Create") return createPolicy(storage, env, path, policyBody(req.Input), site, uid);
+  if (req.Op === "AccessPolicies.Create" || req.Op === "AccessPolicies.CreateWithIdentity") {
+    const withIdentity = req.Op === "AccessPolicies.CreateWithIdentity";
+    return createPolicy(storage, env, path, policyBody(req.Input, withIdentity), site, uid);
+  }
   if (!isID(req.ID)) throw new Fault("Invalid");
   const current = await ownedPolicy(storage, env, path, req.ID, site, uid);
   const url = `${path}/${req.ID}`;
@@ -315,10 +336,15 @@ export async function policies(storage, env, req, site) {
       return policyResult(current);
     case "AccessPolicies.GetMetadata":
       return policyResult(current, true);
-    case "AccessPolicies.Update": {
-      const body = policyBody(req.Input);
+    case "AccessPolicies.Update":
+    case "AccessPolicies.UpdateWithIdentity": {
+      const withIdentity = req.Op === "AccessPolicies.UpdateWithIdentity";
+      const body = policyBody(req.Input, withIdentity);
       if (body.name !== current.name) throw new Fault("Conflict");
-      policyResult(current);
+      const before = policyResult(current);
+      if (!withIdentity && ruleGroups.some(([field]) => before[field].some((rule) => rule.LoginMethod || rule.AuthenticationMethod))) {
+        throw new Fault("UnsupportedAccessRule");
+      }
       await guardSharedBypassUpdate(storage, env, current, body);
       const result = await api(env, url, "PUT", body);
       verifyLive(result, req.ID, body.name);

@@ -44,6 +44,11 @@ metrics:
   prometheusRule:
     enabled: false
     labels: {}
+    coordinatorBudget:
+      enabled: false
+      dailyRequests: 100000
+      # Exact metric label matches to select all sites for one coordinator.
+      metricLabels: {}
 
 healthProbe:
   bindAddress: ":8081"

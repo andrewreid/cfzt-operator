@@ -59,6 +59,7 @@ var _ = Describe("CloudflareFailoverRequest switchover", func() {
 		target := f.peer.lease(f.fake)
 		Expect(target.Generation).To(Equal(original.Generation + 1))
 		Expect(f.publications(f.peer)).To(Equal(sharedIDs))
+		f.nextProbeRound()
 		expectGeoRole(f.home.reconcile(), roleStandby, cloudflare.HealthDecisionCooldown)
 
 		verifying := request.advanceTo(cfztv1alpha1.FailoverRequestVerifying)
@@ -85,12 +86,67 @@ var _ = Describe("CloudflareFailoverRequest switchover", func() {
 		reverse := f.newRequest(f.peer, f.home)
 		Expect(reverse.key.Namespace).To(Equal(geoPeerSite))
 		reverse.advanceTo(cfztv1alpha1.FailoverRequestAwaitingTarget)
+		f.nextProbeRound()
 		expectGeoRole(f.home.reconcile(), rolePrimary, cloudflare.HealthDecisionServing)
 		target = f.home.lease(f.fake)
 		Expect(target.Generation).To(Equal(verified.Status.TargetGeneration + 1))
 		expectSwitchoverSuccess(reverse.advanceTo(cfztv1alpha1.FailoverRequestSucceeded), f.home, target.Generation)
 		Expect(request.current().Status).To(Equal(verified.Status))
 		Expect(f.publications(f.home)).To(Equal(sharedIDs))
+	})
+
+	It("verifies a target that learns about the switchover near the thirty-second deadline", func() {
+		f := newSwitchoverFixture("switch-late-target", func(f *switchoverFixture) {
+			for _, site := range []*promotionTestSite{f.home, f.peer} {
+				current := site.current()
+				current.Spec.Failover.LeaseSeconds = 60
+				Expect(k8sClient.Update(ctx, current)).To(Succeed())
+			}
+		})
+		expectGeoRole(f.peer.reconcile(), roleStandby, cloudflare.HealthDecisionWaiting)
+		start := f.now
+		sourceLease := f.home.lease(f.fake)
+		request := f.newRequest(f.home, f.peer)
+		request.advanceTo(cfztv1alpha1.FailoverRequestAwaitingTarget)
+
+		// Run the primary at its lease and freshness deadlines as well as
+		// on probe updates so its publication grant stays valid.
+		probeAt, primaryAt := start.Add(geoRoundGap), start.Add(geographicPollInterval)
+		pollAt := start.Add(4 * geoRoundGap)
+		primaryRequest := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.home.exposure)}
+		for f.now.Before(pollAt) {
+			f.now = probeAt
+			if primaryAt.Before(f.now) {
+				f.now = primaryAt
+			}
+			probeUpdated := f.now.Equal(probeAt)
+			if probeUpdated {
+				observeGeoRound(f.home, f.now, true)
+				observeGeoRound(f.peer, f.now, true)
+				expectGeoRole(f.peer.reconcile(), roleStandby, cloudflare.HealthDecisionWaiting)
+				probeAt = probeAt.Add(geoRoundGap)
+			}
+			if probeUpdated || f.now.Equal(primaryAt) {
+				result, err := f.home.reconciler.Reconcile(ctx, primaryRequest)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(result.RequeueAfter).To(BeNumerically(">", time.Duration(0)))
+				next := f.now.Add(result.RequeueAfter)
+				if f.now.Equal(primaryAt) || next.Before(primaryAt) {
+					primaryAt = next
+				}
+			}
+		}
+		Expect(f.home.lease(f.fake).Generation).To(Equal(sourceLease.Generation))
+		poll, err := request.reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: request.key})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(request.current().Status.Phase).To(Equal(cfztv1alpha1.FailoverRequestAwaitingTarget))
+		Expect(poll.RequeueAfter).To(Equal(time.Second))
+
+		f.now = start.Add(geographicStandbyInterval)
+		Expect(f.now.Before(request.current().Status.Deadline.Time)).To(BeTrue())
+		expectGeoRole(f.peer.reconcile(), rolePrimary, cloudflare.HealthDecisionServing)
+		target := f.peer.lease(f.fake)
+		expectSwitchoverSuccess(request.advanceTo(cfztv1alpha1.FailoverRequestSucceeded), f.peer, target.Generation)
 	})
 
 	It("keeps the original lease and publication when source endpoint verification fails", func() {
@@ -209,6 +265,12 @@ func newSwitchoverFixture(group string, prepare func(*switchoverFixture)) *switc
 	}
 	expectGeoRole(f.home.reconcile(), rolePrimary, cloudflare.HealthDecisionServing)
 	return f
+}
+
+func (f *switchoverFixture) nextProbeRound() {
+	f.now = f.now.Add(geoRoundGap)
+	observeGeoRound(f.home, f.now, true)
+	observeGeoRound(f.peer, f.now, true)
 }
 
 type switchoverPublicationIDs struct {

@@ -1,0 +1,62 @@
+{{- $rule := .Values.metrics.prometheusRule | default dict -}}
+{{- $budget := $rule.coordinatorBudget | default dict -}}
+{{- if $budget.enabled -}}
+{{- if not $rule.enabled -}}
+{{- fail "metrics.prometheusRule.coordinatorBudget.enabled requires metrics.prometheusRule.enabled=true" -}}
+{{- end -}}
+{{- $dailyRequests := toJson $budget.dailyRequests -}}
+{{- if kindIs "string" $budget.dailyRequests -}}
+{{- $dailyRequests = $budget.dailyRequests -}}
+{{- end -}}
+{{- if not (regexMatch `^[1-9][0-9]*$` $dailyRequests) -}}
+{{- fail "metrics.prometheusRule.coordinatorBudget.dailyRequests must be a positive integer" -}}
+{{- end -}}
+{{- $matchers := list -}}
+{{- $metricLabels := $budget.metricLabels | default dict -}}
+{{- range $label, $value := $metricLabels -}}
+{{- if not (regexMatch `^[A-Za-z_][A-Za-z0-9_]*$` $label) -}}
+{{- fail "metrics.prometheusRule.coordinatorBudget.metricLabels must use valid Prometheus label names" -}}
+{{- end -}}
+{{- $matchers = append $matchers (printf "%s=%q" $label (toString $value)) -}}
+{{- end -}}
+{{- $metric := "cfzt_coordinator_requests_total" -}}
+{{- if $matchers -}}
+{{- $metric = printf "%s{%s}" $metric (join "," $matchers) -}}
+{{- end -}}
+{{- $labels := mergeOverwrite (include "cfzt-operator.labels" . | fromYaml) ($rule.labels | default dict) -}}
+{{- $coordinator := get $metricLabels "cfzt_coordinator" -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ printf "%s-coordinator-budget" (include "cfzt-operator.fullname" .) | quote }}
+  namespace: {{ include "cfzt-operator.namespace" . | quote }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  groups:
+    - name: cfzt-operator.coordinator-budget
+      rules:
+        - alert: CfztCoordinatorRequestBudgetProjected
+          expr: >-
+            sum(rate({{ $metric }}[1h])) * 86400 > {{ $dailyRequests }} * 0.8
+          for: 30m
+          labels:
+            severity: warning
+            {{- with $coordinator }}
+            cfzt_coordinator: {{ . | toString | quote }}
+            {{- end }}
+          annotations:
+            summary: Coordinator request rate projects above 80% of the daily budget
+            description: At the average rate over the last hour, operators would attempt approximately {{ `{{ $value | humanize }}` }} coordinator requests per day.
+        - alert: CfztCoordinatorRequestBudgetExceeded
+          expr: >-
+            sum(increase({{ $metric }}[24h])) > {{ $dailyRequests }}
+          labels:
+            severity: warning
+            {{- with $coordinator }}
+            cfzt_coordinator: {{ . | toString | quote }}
+            {{- end }}
+          annotations:
+            summary: Coordinator requests exceed the configured rolling 24-hour budget
+            description: Operators attempted approximately {{ `{{ $value | humanize }}` }} coordinator requests over the last 24 hours.
+{{- end }}

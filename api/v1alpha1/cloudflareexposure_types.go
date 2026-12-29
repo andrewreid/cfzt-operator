@@ -168,6 +168,37 @@ func (r AccessPolicyRef) IsZero() bool {
 	return r.UUID == "" && r.Name == ""
 }
 
+// IdentityProviderRef selects an existing identity provider in the Cloudflare account.
+// +structType=atomic
+// +kubebuilder:validation:XValidation:rule="has(self.name) != has(self.uuid)",message="identity provider reference requires exactly one of name or uuid"
+type IdentityProviderRef struct {
+	// Name is the exact display name of an identity provider in Cloudflare.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	Name string `json:"name,omitempty"`
+
+	// UUID is the canonical Cloudflare identity provider ID.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`
+	// +optional
+	UUID string `json:"uuid,omitempty"`
+}
+
+// AccessAuthentication controls which identity providers an Access application offers.
+// +kubebuilder:validation:XValidation:rule="!has(self.instantAuth) || !self.instantAuth || size(self.allowedIdPs) == 1",message="instantAuth requires exactly one allowedIdP"
+type AccessAuthentication struct {
+	// AllowedIdPs are the identity providers the application permits.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=50
+	// +listType=set
+	// +required
+	AllowedIdPs []IdentityProviderRef `json:"allowedIdPs"`
+
+	// InstantAuth redirects directly to the only allowed identity provider.
+	// +optional
+	InstantAuth bool `json:"instantAuth,omitempty"`
+}
+
 // AccessApplicationPolicyBinding references one policy attached to an Access
 // application. The policy ref shape stays shared with the legacy top-level
 // access.policyRef field. Supply policy references in a policies list.
@@ -215,6 +246,10 @@ type AccessApplicationTarget struct {
 	// +kubebuilder:validation:MaxItems=3
 	// +kubebuilder:validation:XValidation:rule="self.all(binding, !has(binding.bypass) || !binding.bypass)",message="bypass is only supported in routed Access policies"
 	Policies []AccessApplicationPolicyBinding `json:"policies"`
+
+	// Authentication replaces the Exposure and profile defaults for this application.
+	// +optional
+	Authentication *AccessAuthentication `json:"authentication,omitempty"`
 }
 
 // AccessSpec controls Cloudflare Access protection.
@@ -238,6 +273,10 @@ type AccessSpec struct {
 	// +kubebuilder:validation:MaxItems=3
 	// +optional
 	Policies []AccessApplicationPolicyBinding `json:"policies,omitempty"`
+
+	// Authentication sets the default for Access applications on the hostname.
+	// +optional
+	Authentication *AccessAuthentication `json:"authentication,omitempty"`
 }
 
 // RouteMatch selects an absolute literal path. Prefix matches include a path
@@ -259,7 +298,7 @@ type RouteMatch struct {
 
 // RouteAccessSpec overrides the inherited Access rules for a path prefix.
 //
-// +kubebuilder:validation:XValidation:rule="(has(self.public) && self.public) != has(self.policies)",message="route access requires either public: true or policies"
+// +kubebuilder:validation:XValidation:rule="(has(self.public) && self.public) != (has(self.policies) || has(self.authentication))",message="route access requires either public: true or policies or authentication, and public routes cannot configure policies or authentication"
 type RouteAccessSpec struct {
 	// Public allows unauthenticated requests to this prefix.
 	// +optional
@@ -270,6 +309,11 @@ type RouteAccessSpec struct {
 	// +kubebuilder:validation:MaxItems=3
 	// +optional
 	Policies []AccessApplicationPolicyBinding `json:"policies,omitempty"`
+
+	// Authentication replaces the Exposure and profile defaults for this prefix.
+	// When policies are omitted, the application uses the enclosing policies.
+	// +optional
+	Authentication *AccessAuthentication `json:"authentication,omitempty"`
 }
 
 // ExposureRoute publishes requests for one path or path prefix to an origin.
@@ -568,6 +612,7 @@ func (g ReadinessGate) EffectiveMaxAge() time.Duration {
 // +kubebuilder:validation:XValidation:rule="!has(self.routes) || (has(self.hostname) && !self.hostname.startsWith('*.'))",message="routes require a concrete hostname"
 // +kubebuilder:validation:XValidation:rule="!has(self.routes) || !has(self.healthCheck) || has(self.origin)",message="spec.healthCheck requires the fallback origin when routes are configured"
 // +kubebuilder:validation:XValidation:rule="!has(self.routes) || !has(self.access) || !has(self.access.applications)",message="routes and access.applications are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="!has(self.access) || !has(self.access.authentication) || self.access.enabled",message="access.authentication requires access.enabled=true"
 // +kubebuilder:validation:XValidation:rule="!has(self.access) || !has(self.access.policies) || (has(self.routes) && self.access.enabled)",message="access.policies requires routes and access.enabled=true"
 // +kubebuilder:validation:XValidation:rule="!has(self.routes) || !has(self.access) || !self.access.enabled || has(self.access.policies)",message="access.enabled=true requires access.policies when routes are configured"
 // +kubebuilder:validation:XValidation:rule="!has(self.routes) || (has(self.access) && self.access.enabled) || self.routes.all(route, !has(route.access))",message="route access overrides require access.enabled=true"
@@ -594,7 +639,7 @@ type CloudflareExposureSpec struct {
 	// +kubebuilder:validation:Optional
 	SourceRef *SourceRef `json:"sourceRef,omitempty"`
 
-	// ProfileRef names a CloudflareExposureProfile in this namespace.
+	// ProfileRef names a cluster-scoped CloudflareExposureProfile.
 	// +optional
 	ProfileRef *ExposureProfileRef `json:"profileRef,omitempty"`
 
@@ -648,6 +693,14 @@ type ExposureCloudflareStatus struct {
 	// +optional
 	RoutesAccessReady bool `json:"routesAccessReady,omitempty"`
 
+	// RoutesAccessObservedGeneration is the exposure generation whose route Access was verified.
+	// +optional
+	RoutesAccessObservedGeneration int64 `json:"routesAccessObservedGeneration,omitempty"`
+
+	// RoutesAccessRouteHash binds verification to the accepted logical route and profile revision.
+	// +optional
+	RoutesAccessRouteHash string `json:"routesAccessRouteHash,omitempty"`
+
 	// RoutesAccessTunnelID is the tunnel whose ingress publication was verified.
 	// +optional
 	RoutesAccessTunnelID string `json:"routesAccessTunnelId,omitempty"`
@@ -675,6 +728,11 @@ type ExposureAccessApplicationStatus struct {
 
 	// +kubebuilder:validation:Optional
 	PolicyHash string `json:"policyHash,omitempty"`
+
+	// AuthenticationManaged records that this application ID has had its
+	// identity provider settings managed by the Exposure.
+	// +optional
+	AuthenticationManaged bool `json:"authenticationManaged,omitempty"`
 }
 
 // ExposureFailoverStatus records the last observed coordinator lease state.

@@ -147,14 +147,14 @@ func runFeatureLifecycle(h *smokeHarness, tunnelID string) {
 func createFeatureObject(h *smokeHarness, obj client.Object) {
 	h.t.Helper()
 	key := client.ObjectKeyFromObject(obj)
-	must(h.t, h.k8s.Create(h.ctx, obj), fmt.Sprintf("create %T %s", obj, key))
+	must(h.t, h.fixtureError(h.k8s.Create(h.ctx, obj)), fmt.Sprintf("create %T %s", obj, key))
 	created := obj.DeepCopyObject().(client.Object)
 	uid := created.GetUID()
 	h.t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), cleanupWaitTimeout)
 		defer cancel()
 		if err := client.IgnoreNotFound(h.k8s.Delete(ctx, created, client.Preconditions{UID: &uid})); err != nil {
-			h.t.Errorf("delete feature fixture %T %s: %v", created, key, err)
+			h.t.Errorf("delete feature fixture %T %s: %v", created, key, h.fixtureError(err))
 			return
 		}
 		err := wait.PollUntilContextCancel(ctx, time.Second, true, func(ctx context.Context) (bool, error) {
@@ -162,7 +162,7 @@ func createFeatureObject(h *smokeHarness, obj client.Object) {
 			return apierrors.IsNotFound(err) || (err == nil && created.GetUID() != uid), client.IgnoreNotFound(err)
 		})
 		if err != nil {
-			h.t.Errorf("waiting for feature fixture %T %s deletion: %v", created, key, err)
+			h.t.Errorf("waiting for feature fixture %T %s deletion: %v", created, key, h.fixtureError(err))
 		}
 	})
 }
@@ -170,13 +170,14 @@ func createFeatureObject(h *smokeHarness, obj client.Object) {
 func updateFeatureObject(h *smokeHarness, obj client.Object, change func()) {
 	h.t.Helper()
 	key := client.ObjectKeyFromObject(obj)
-	must(h.t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := h.k8s.Get(h.ctx, key, obj); err != nil {
 			return err
 		}
 		change()
 		return h.k8s.Update(h.ctx, obj)
-	}), fmt.Sprintf("update %T %s", obj, key))
+	})
+	must(h.t, h.fixtureError(err), fmt.Sprintf("update %T %s", obj, key))
 }
 
 func createFeatureGateway(h *smokeHarness, name, hostname string) *unstructured.Unstructured {
@@ -336,8 +337,7 @@ func newFeatureCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey, string) {
 func createFeatureProfile(h *smokeHarness, name string) *cfztv1alpha1.CloudflareExposureProfile {
 	h.t.Helper()
 	profile := &cfztv1alpha1.CloudflareExposureProfile{
-		Name:      name,
-		Namespace: h.cfg.smokeNamespace,
+		Name: name,
 		Spec: cfztv1alpha1.CloudflareExposureProfileSpec{
 			Origin: &cfztv1alpha1.ExposureProfileOrigin{
 				TLS: &cfztv1alpha1.ExposureProfileTLS{CABundleRef: &cfztv1alpha1.CABundleRef{Name: name}},
