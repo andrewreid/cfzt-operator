@@ -14,10 +14,13 @@ Create a separate API token for the Worker's runtime. Scope it to this Cloudflar
 | --- | --- | --- |
 | Account | Cloudflare Tunnel: Edit | Always, including private-network routes |
 | Account | Access: Apps and Policies: Edit | Managing Access apps or reusable policies |
+| Account | Access: Identity Providers: Read | Resolving identity provider names or UUIDs for application authentication and Login Methods rules |
 | Zone | Zone: Read | Resolving zones for managed DNS |
 | Zone | DNS: Edit | Managing DNS records |
 
-Grant all four permissions for the [publishing example](../docs/publish.md) with managed DNS and Access.
+For the publishing example, grant Tunnel Edit, Apps and Policies Edit, Zone Read, and DNS Edit. [Publish a hostname](../docs/publish.md)
+
+Grant Identity Providers Read when using `authentication.allowedIdPs` or `loginMethod`, including references written as UUIDs. Configure the providers separately in Cloudflare Zero Trust. [Choose identity providers](../docs/access.md#choose-identity-providers)
 
 ```sh
 cd coordinator
@@ -112,7 +115,7 @@ npm exec wrangler -- secret put ACCESS_TEAM_NAME
 npm exec wrangler -- secret put PUBLIC_BYPASS_POLICY_ID
 ```
 
-Conditional Bypass uses a routed policy binding marked `bypass: true` and needs no `PUBLIC_BYPASS_POLICY_ID` setting. Deploy the matching v0.6.1 Worker before applying the Exposure and Tunnel CRDs and upgrading the operator. The Worker verifies the live reusable policies before permitting ingress without a JWT for that application. [Conditional Bypass example](../docs/path-routing.md#allow-anonymous-access-from-australia)
+Conditional Bypass uses a routed policy binding marked `bypass: true` and needs no `PUBLIC_BYPASS_POLICY_ID` setting. The Worker verifies the live reusable policies before permitting ingress without a JWT for that application. [Conditional Bypass example](../docs/path-routing.md#allow-anonymous-access-from-australia)
 
 [Path routing guide](../docs/path-routing.md) · [Protected path publication](../docs/coordinator.md#protected-path-publication)
 
@@ -153,4 +156,4 @@ npm ci
 npm exec wrangler -- deploy --var "ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID:?}"
 ```
 
-For v0.6 path routing, deploy the compatible Worker before applying the Exposure and Tunnel CRDs and upgrading the operator. For troubleshooting, see [protected DNS publication](../docs/access.md#first-publication-and-recovery) and [coordinator operating limits](../docs/coordinator.md#operating-limits).
+For path routing and conditional Bypass, deploy the compatible Worker before applying the Exposure and Tunnel CRDs and upgrading the operator. For the identity provider settings planned for v0.7.0, deploy the matching Worker before applying the Exposure, ExposureProfile, and AccessPolicy CRDs and upgrading the operator. [Upgrade procedure](../docs/install.md#upgrade) · [Protected DNS publication](../docs/access.md#first-publication-and-recovery)

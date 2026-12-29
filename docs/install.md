@@ -90,4 +90,6 @@ If your operators still use DNS TXT leases or direct Cloudflare credentials, fol
 
 3. Verify tunnel and connector readiness on each cluster. For existing Exposures, verify `Ready`, the managed DNS target, and the expected public response and Access enforcement.
 
+For the [identity provider settings planned for v0.7.0](access.md#choose-identity-providers), deploy the matching Worker first. Apply the target chart's `CloudflareExposure`, `CloudflareExposureProfile`, and `CloudflareAccessPolicy` CRDs on every cluster before upgrading the operator. Apply all chart CRDs when upgrading across releases. Grant the Worker's runtime token **Account / Access: Identity Providers: Read** before using either provider names or UUIDs.
+
 Keep explicit group lists during the upgrade. To switch to wildcard groups or downgrade a Worker that uses them, follow [Failover group access](../coordinator/README.md#failover-group-access).

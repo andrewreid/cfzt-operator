@@ -53,7 +53,7 @@ jobs:
         run: make test
 
       - name: live harness unit tests
-        run: go test -tags=live -mod=readonly ./test/live -run '^Test(AccessChallenge|SmokeConnectorCleanup)$'
+        run: go test -tags=live -mod=readonly ./test/live -run '^Test(DiscoverSmokeIdentityProvider|AccessChallenge|SmokeConnectorCleanup)$'
 
       - name: connector HTTPS transport tests
         working-directory: test/connector

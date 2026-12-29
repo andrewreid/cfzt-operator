@@ -66,7 +66,11 @@ The original path goes to the backend. Configure each application to serve its p
 
 ## Control access
 
-Set `spec.access.enabled: true` and use `spec.access.policies` for hostname defaults. A prefix override in `spec.routes[].access.policies` replaces the inherited list. A route without an override inherits the closest enclosing prefix's Access settings or the hostname defaults if none apply. Each application accepts one to three distinct reusable policies in list order. The operator derives the application domains from the matches. Use `spec.access.applications` for single-origin Exposures.
+Set `spec.access.enabled: true` and use `spec.access.policies` for hostname defaults. Each application accepts one to three distinct reusable policies in list order. The operator derives the application domains from the matches. Use `spec.access.applications` for single-origin Exposures.
+
+A prefix override creates an application for that prefix. Use `spec.routes[].access.policies` to replace the policy list. With v0.7.0, use `spec.routes[].access.authentication` to replace the [Exposure or profile authentication default](access.md#choose-identity-providers) for that application. An override with only `authentication` uses the closest enclosing policy list, or the hostname policies if no prefix overrides them. Under a public prefix, supply protected policies alongside the authentication block. A prefix with just a policy override uses the Exposure or profile default for authentication.
+
+A route without an Access override uses the closest covering application's policies and authentication, or the hostname application if no prefix applies.
 
 Cloudflare Access applies a [path policy](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/app-paths/) to descendants too. An exact route therefore always inherits. For example, an exact route for `/test/report` can select a different backend while remaining under the family policy.
 
@@ -76,7 +80,7 @@ Protected routes require `spec.dns.manage: true` on the tunnel. New DNS starts o
 
 ### Allow anonymous access from Australia
 
-Conditional Bypass is planned for v0.6.1, which has yet to be published. Before using `bypass: true`, deploy the matching Worker first, apply both the `CloudflareExposure` and `CloudflareTunnel` CRDs, then upgrade the operator. Conditional Bypass needs no `PUBLIC_BYPASS_POLICY_ID` setting. [Upgrade procedure](install.md#upgrade)
+Before using `bypass: true`, deploy a Worker that supports conditional Bypass first, apply the matching `CloudflareExposure` and `CloudflareTunnel` CRDs, then upgrade the operator. Conditional Bypass needs no `PUBLIC_BYPASS_POLICY_ID` setting. [Upgrade procedure](install.md#upgrade)
 
 To allow anonymous requests from Australian source IPs on `/test`, create this reusable policy in the tunnel's Cloudflare account. Use the [managed policy credentials and permissions](access.md#bind-a-reusable-policy) and wait for `cfap/australia-anonymous` to be Ready.
 

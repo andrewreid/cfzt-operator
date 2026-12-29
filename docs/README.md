@@ -17,7 +17,7 @@ For your first deployment, [install the operator and create a tunnel](install.md
 | --- | --- |
 | Choose a Service or external origin and configure DNS | [Publish a hostname](publish.md) |
 | Send paths on one hostname to different origins with separate Access policies | [Path routing](path-routing.md) |
-| Bind Access policies to hostnames and paths | [Cloudflare Access](access.md) |
+| Bind Access policies and choose identity providers for hostnames and paths | [Cloudflare Access](access.md) |
 | Reuse defaults and enforce Access or verified TLS | [Exposure profiles](exposure-profiles.md) |
 | Set the origin certificate name, private CA or HTTP Host header | [HTTPS origins](https-origins.md) |
 | Select a Gateway listener or connect directly to a route backend | [Gateway API](gateway-api.md) |

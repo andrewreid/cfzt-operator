@@ -38,6 +38,7 @@ profileRef:
 | Profile setting | Effect on an Exposure |
 | --- | --- |
 | `requireAccess: true` | Requires Access enabled, an application listing the bare hostname, and policy bindings. Named policies must be ready for their current generation. |
+| `access.authentication` | Supplies a default for Exposures with Access enabled. An Exposure's `spec.access.authentication` replaces it as a whole. Applications and prefix overrides can select their own identity providers. [Choose identity providers](access.md#choose-identity-providers) |
 | `origin.timeouts` | Supplies a default for `connect` or `tlsHandshake` where the Exposure omits that field. Both take whole seconds from 1 to 3600. The handshake timeout requires HTTPS. |
 | `origin.tls` | Requires an HTTPS origin with certificate verification. Set `caBundleRef` to require a ConfigMap name and key in the same namespace. An inline CA reference must match both. The default key is `ca.crt`. [HTTPS origins](https-origins.md) |
 | `healthCheck` | Supplies the entire check when the Exposure omits it. A check on the Exposure replaces the entire profile check, including timings and thresholds. [Health checks](health-checks.md) |
@@ -46,7 +47,7 @@ For routed Exposures, the profile applies origin settings and check defaults to 
 
 ## Verify and change a profile
 
-Read each Exposure's conditions with `kubectl -n media describe cfe jellyfin`. The profile's `Ready` condition covers its own configuration and CA availability. Verify publication and the Access challenge on each hostname. Before applying an Access requirement to an already public hostname, follow the [Access recovery procedure](access.md#first-publication-and-recovery).
+Read each Exposure's conditions with `kubectl -n media describe cfe jellyfin`. The profile's `Ready` condition covers its own configuration and CA availability. Consuming Exposures resolve identity provider references in their tunnel's account and report lookup results in their own status. Verify publication and the Access challenge on each hostname. Before applying an Access requirement to an already public hostname, follow the [Access recovery procedure](access.md#first-publication-and-recovery).
 
 A missing, deleting or incompatible profile blocks publication and causes the operator to withdraw the affected ingress rule. DNS and Access resources can still exist. Withdrawal depends on a successful Cloudflare write, so check live routing during coordinator outages. Move consumers to a replacement profile before deleting the old one. For [failover](failover.md), wait for fresh probe observations after changing a profile and verify configuration matching on each site.
 

@@ -137,6 +137,30 @@ routes:
 
 For health checks, add `healthCheck` under each route or supply the default through `profileRef`. Read results in `status.routeHealth`. [Routed health and failover](../../../docs/path-routing.md#check-health-and-configure-failover)
 
+## Use an existing identity provider
+
+With the v0.7.0 identity provider fields, extend the managed Access example above for an existing Cloudflare provider named `Kanidm`. Under the policy's `spec.rules`, keep the domain check and require that the user signed in through that provider. Replace `example.com` with your allowed email domain.
+
+```yaml
+rules:
+  include:
+    - emailDomain: example.com
+  require:
+    - loginMethod:
+        name: Kanidm
+```
+
+Under the Exposure's `spec.access`, add the following default to offer Kanidm and redirect users to it directly. To share the block, put it under `spec.access` on a `CloudflareExposureProfile` and reference the profile from each Exposure.
+
+```yaml
+authentication:
+  allowedIdPs:
+    - name: Kanidm
+  instantAuth: true
+```
+
+For a single Access application, place `authentication` on an `applications` entry. For a routed prefix, put it under that route's `access` and include protected policies if the parent is public. Use `uuid` in place of `name` if more than one provider has the same name. [Choose identity providers](../../../docs/access.md#choose-identity-providers)
+
 ## Exposure with a Service source
 
 Use this when a same-namespace Service has exactly one port. The Exposure still needs `hostname`. The Service supplies its host and port, and the protocol defaults to HTTP.

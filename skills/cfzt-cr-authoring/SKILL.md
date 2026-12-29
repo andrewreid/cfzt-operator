@@ -1,6 +1,6 @@
 ---
 name: cfzt-cr-authoring
-description: Create, review, or validate cfzt.reid.ee/v1alpha1 Kubernetes manifests for tunnels, Exposures, Exposure profiles, Access applications and reusable policies, Service and Gateway API sources, external origins, private CIDR routes, failover and planned switchovers.
+description: Create, review, or validate cfzt.reid.ee/v1alpha1 Kubernetes manifests for tunnels, Exposures, Exposure profiles, Access applications, identity providers and reusable policies, Service and Gateway API sources, external origins, private CIDR routes, failover and planned switchovers.
 ---
 
 # Author CFZT manifests
@@ -32,7 +32,8 @@ Check the manifests before returning them.
 - Confirm `apiVersion: cfzt.reid.ee/v1alpha1` on every CFZT CR.
 - Confirm Access-enabled Exposures have an explicit hostname. Single-origin Exposures use `spec.access.applications`. Routed Exposures use `spec.access.policies` and optional prefix overrides. Set exactly one of `policyRef.uuid` or `policyRef.name` per binding.
 - For multiple path backends, check that the Worker, operator and Exposure and Tunnel CRDs support `spec.routes`. Use unique literal matches, explicit origins and managed DNS for protected routes. Check inherited Access and any profile requirements. Use a Gateway listener for rewrites.
-- For conditional Bypass, check for matching v0.6.1 components and mark each intended reusable Bypass binding with `bypass: true`. Keep the policy on the narrowest intended prefix. Cloudflared skips JWT validation for the entire application. Reserve `public: true` and the Worker's `PUBLIC_BYPASS_POLICY_ID` for unrestricted prefixes. [Conditional Bypass example](../../docs/path-routing.md#allow-anonymous-access-from-australia)
+- For conditional Bypass, check that the Worker, operator, Exposure and Tunnel CRDs support it and mark each intended reusable Bypass binding with `bypass: true`. Keep the policy on the narrowest intended prefix. Cloudflared skips JWT validation for the entire application. Reserve `public: true` and the Worker's `PUBLIC_BYPASS_POLICY_ID` for unrestricted prefixes. [Conditional Bypass example](../../docs/path-routing.md#allow-anonymous-access-from-australia)
+- For v0.7.0 application authentication and Login Methods or Authentication Method policy rules, check support in the Worker, operator, and Exposure, ExposureProfile and AccessPolicy CRDs. Confirm that each provider already exists in the account and the Worker can read identity providers for either name or UUID references. Use Access authentication to choose the offered providers, `loginMethod` to match the provider used to sign in, and `authenticationMethod` to match a supported AMR value. [Choose identity providers](../../docs/access.md#choose-identity-providers)
 - Confirm Service sources include `hostname` and set `origin.port` for a multiport Service. The protocol defaults to HTTP for Service sources.
 - Confirm Gateway API sources use served v1 kinds and the requested routing mode. Use `Gateway` to preserve listener routing and security controls. `Backend` sends traffic directly to the backend. An HTTPRoute source with mode omitted requires an explicit origin and skips attachment checks.
 - Confirm the configured origin is reachable from the connectors. Set `spec.cloudflared.hostNetwork: true` on the tunnel if the connectors need node networking.
