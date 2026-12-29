@@ -45,12 +45,17 @@ import (
 	"github.com/andrewreid/cfzt-operator/internal/workload"
 )
 
+const tunnelScopeKind = "Tunnel"
+
 // CloudflareTunnelReconciler reconciles a CloudflareTunnel object
 type CloudflareTunnelReconciler struct {
 	Base
-	APIReader  client.Reader
-	ProbeImage string
-	GatewayAPI GatewayAPIAvailability
+	APIReader       client.Reader
+	ProbeImage      string
+	GatewayAPI      GatewayAPIAvailability
+	SiteID          string
+	tunnelClock     func() time.Time
+	remoteSchedules map[types.NamespacedName]*tunnelRemoteSchedule
 }
 
 func (r *CloudflareTunnelReconciler) tunnelReader() client.Reader {
@@ -69,14 +74,21 @@ func (r *CloudflareTunnelReconciler) tunnelReader() client.Reader {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl.Result, reconcileErr error) {
+	defer func() {
+		if reconcileErr != nil {
+			delete(r.remoteSchedules, req.NamespacedName)
+		}
+	}()
 	var tunnel cfztv1alpha1.CloudflareTunnel
 	if err := r.tunnelReader().Get(ctx, req.NamespacedName, &tunnel); err != nil {
+		delete(r.remoteSchedules, req.NamespacedName)
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	ctx = cloudflare.WithScope(ctx, cloudflare.Scope{Kind: "Tunnel", UID: string(tunnel.UID)})
+	ctx = cloudflare.WithScope(ctx, cloudflare.Scope{Kind: tunnelScopeKind, UID: string(tunnel.UID)})
 
 	if !tunnel.DeletionTimestamp.IsZero() {
+		delete(r.remoteSchedules, req.NamespacedName)
 		return r.reconcileDelete(ctx, &tunnel)
 	}
 
@@ -92,6 +104,7 @@ func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	cfClient, err := r.CloudflareClient(ctx, credentialsRefFromTunnel(&tunnel))
 	if err != nil {
+		delete(r.remoteSchedules, req.NamespacedName)
 		if statusErr := r.setTunnelStatus(ctx, &tunnel, tunnel.Status.TunnelId, naming.TokenSecretName(tunnel.Name), false, ReasonCredentialsMissing, err.Error()); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
@@ -101,8 +114,15 @@ func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	schedule := r.tunnelRemoteSchedule(&tunnel, cfClient)
+	if token := r.scheduledTunnelToken(ctx, &tunnel, schedule); token != "" {
+		cloudflare.RecordCoordinatorCacheHit(cloudflare.CoordinatorCacheTunnelRemoteIdentity, tunnelScopeKind, r.SiteID)
+		return r.reconcileTunnelOnSchedule(ctx, &tunnel, cfClient, schedule, token)
+	}
+	cloudflare.RecordCoordinatorCacheMiss(cloudflare.CoordinatorCacheTunnelRemoteIdentity, tunnelScopeKind, r.SiteID)
 	cfTunnel, action, err := r.reconcileCloudflareTunnel(ctx, &tunnel, cfClient)
 	if err != nil {
+		delete(r.remoteSchedules, req.NamespacedName)
 		if errors.Is(err, cloudflare.ErrConflict) {
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setTunnelStatus(ctx, &tunnel, tunnel.Status.TunnelId, naming.TokenSecretName(tunnel.Name), false, ReasonForeignTunnel, err.Error())
 		}
@@ -134,7 +154,10 @@ func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err := r.upsertTokenSecret(ctx, &tunnel, token); err != nil {
 		return ctrl.Result{}, err
 	}
-	return r.reconcileTunnelConfig(ctx, &tunnel, cfClient, token)
+	schedule = r.tunnelRemoteSchedule(&tunnel, cfClient)
+	schedule.tokenChecksum = workload.TokenChecksum(token)
+	schedule.refreshAt = r.tunnelTime().Add(publicationRefreshInterval)
+	return r.reconcileTunnelOnSchedule(ctx, &tunnel, cfClient, schedule, token)
 }
 
 func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel) (ctrl.Result, error) {

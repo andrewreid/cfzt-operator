@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -241,6 +242,8 @@ var _ = Describe("CloudflareTunnel Controller", func() {
 	})
 
 	It("TestTunnelTokenRotation", func() {
+		now := time.Now()
+		reconciler.tunnelClock = func() time.Time { return now }
 		tunnel := createTunnel(ctx, "rotate-tunnel", "rotate-me")
 		createCredentials(ctx)
 		reconcileTunnel(ctx, reconciler, tunnel.Name)
@@ -248,14 +251,29 @@ var _ = Describe("CloudflareTunnel Controller", func() {
 		current := fetchTunnel(ctx, tunnel.Name)
 		ds := &appsv1.DaemonSet{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: naming.DaemonSetName(tunnel.Name)}, ds)).To(Succeed())
+		markDaemonSetReady(ctx, ds)
+		reconcileTunnel(ctx, reconciler, tunnel.Name)
 		oldChecksum := ds.Spec.Template.Annotations[workload.TokenChecksumAnnotation]
 		fakeCF.SetTunnelToken(current.Status.TunnelId, "rotated-token")
+		reconcileTunnel(ctx, reconciler, tunnel.Name)
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: naming.DaemonSetName(tunnel.Name)}, ds)).To(Succeed())
+		Expect(ds.Spec.Template.Annotations[workload.TokenChecksumAnnotation]).To(Equal(oldChecksum))
+		now = now.Add(publicationRefreshInterval)
 
 		reconcileTunnel(ctx, reconciler, tunnel.Name)
 
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: naming.DaemonSetName(tunnel.Name)}, ds)).To(Succeed())
 		Expect(ds.Spec.Template.Annotations[workload.TokenChecksumAnnotation]).NotTo(Equal(oldChecksum))
 		Expect(ds.Spec.Template.Annotations[workload.TokenChecksumAnnotation]).To(Equal(workload.TokenChecksum("rotated-token")))
+
+		secret := &corev1.Secret{}
+		key := types.NamespacedName{Namespace: namespace, Name: naming.TokenSecretName(tunnel.Name)}
+		Expect(k8sClient.Get(ctx, key, secret)).To(Succeed())
+		secret.Data[naming.TokenSecretKey] = []byte("different-local-token")
+		Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+		reconcileTunnel(ctx, reconciler, tunnel.Name)
+		Expect(k8sClient.Get(ctx, key, secret)).To(Succeed())
+		Expect(secret.Data[naming.TokenSecretKey]).To(Equal([]byte("rotated-token")))
 	})
 
 	It("TestTunnelFinalizerNoop", func() {

@@ -23,11 +23,13 @@ import (
 )
 
 const (
-	switchoverPollInterval = 5 * time.Second
-	reasonSourceNotServing = "SourceNotServing"
-	reasonSourceChanged    = "SourceChanged"
-	reasonDeadlineExceeded = "DeadlineExceeded"
-	reasonSwitchoverDenied = "SwitchoverForbidden"
+	switchoverPollInterval      = 5 * time.Second
+	switchoverFinalPollWindow   = 10 * time.Second
+	switchoverFinalPollInterval = time.Second
+	reasonSourceNotServing      = "SourceNotServing"
+	reasonSourceChanged         = "SourceChanged"
+	reasonDeadlineExceeded      = "DeadlineExceeded"
+	reasonSwitchoverDenied      = "SwitchoverForbidden"
 )
 
 // CloudflareFailoverRequestReconciler initiates and tracks planned switchovers.
@@ -342,11 +344,14 @@ func (r *CloudflareFailoverRequestReconciler) recordSwitchover(ctx context.Conte
 	if switchoverComplete(phase) {
 		return ctrl.Result{}, r.removeSwitchoverFinalizer(ctx, request)
 	}
-	delay := min(switchoverPollInterval, deadline.Sub(r.now()))
-	if delay <= 0 {
-		// The coordinator's clock decides expiry. Poll at the normal interval
-		// when it still reports an in-progress operation at the local deadline.
-		delay = switchoverPollInterval
+	remaining := deadline.Sub(r.now())
+	// The coordinator's clock decides expiry. After the local deadline, keep
+	// the normal interval if it still reports an in-progress operation.
+	delay := switchoverPollInterval
+	if remaining > switchoverFinalPollWindow {
+		delay = min(delay, remaining-switchoverFinalPollWindow)
+	} else if remaining > 0 {
+		delay = min(switchoverFinalPollInterval, remaining)
 	}
 	return ctrl.Result{RequeueAfter: delay}, nil
 }

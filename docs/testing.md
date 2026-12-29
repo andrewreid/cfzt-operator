@@ -16,6 +16,16 @@ Run the Worker and Durable Object tests with Node.js 24. The build command bundl
 (cd coordinator && npm ci && npm test && npm run build)
 ```
 
+### Coordinator request budget
+
+The budget regression test counts coordinator operations from the Exposure and Tunnel reconcilers using fake clocks and clients. It covers standalone publication, profile-managed identity providers and healthy two-site failover. It measures three 30-minute windows, counts startup once and projects the remaining day using the higher rate from the two steady windows.
+
+```sh
+go test ./internal/controller -run '^TestCoordinatorDailyRequestBudget$' -count=1 -v
+```
+
+For the full simulated day, set `CFZT_COORDINATOR_BUDGET_FULL_DAY=1` and add `-timeout=30m`. The test logs per-operation counts. [Monitor live request rates](operations.md#coordinator-request-budget)
+
 ### Gateway API
 
 The default controller suite uses local Gateway API fixtures. To run the same cases against the upstream standard CRDs after `make test` has installed envtest binaries, use `jq` and the repository's `setup-envtest`.

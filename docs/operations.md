@@ -74,6 +74,12 @@ Watch Events in `kubectl describe` or `kubectl get events -A --sort-by=.lastTime
 
 Access applications and CNAMEs use the Exposure UID, or the group ID for failover. Reconciliation repairs supported drift on owned resources and leaves foreign resources alone. Resolve collisions at the source. Use the [import procedure](../coordinator/MIGRATION.md) for supported handovers and preserve existing CR UIDs.
 
+The operator rechecks stable Exposure DNS, Access and managed identity providers about every 15 minutes, including Exposures with inline authentication settings. It rechecks public paths and conditional Bypass every 30 seconds. Exposures bound to Gateway API resources or a profile still recheck Kubernetes inputs every minute. Changes to relevant inputs and incomplete publication can trigger earlier Cloudflare requests.
+
+The Tunnel controller rechecks the remote tunnel and connector token about every 15 minutes. It can reuse the last confirmed token from the owned Kubernetes Secret between checks. A missing or changed token, changed credentials, or an ingress update can trigger an earlier refresh. The reuse state is local to the running operator and rebuilds after a restart.
+
+Failover uses its own decision deadlines. The primary normally renews halfway through the lease. Pending cutovers and expiring evidence can require earlier checks. The coordinator decides ownership and checks every shared write against the lease generation. [Configure both clusters](failover.md#configure-both-clusters)
+
 The tunnel controller writes the full ingress document. Make changes in Kubernetes. Manual Cloudflare edits can persist through a no-op reconcile and disappear on the next write. Compare live ingress with the accepted routes in tunnel status. A previously accepted rule can survive certain origin errors. A revoked Gateway attachment or invalid profile withdraws the rule. [Recovery rules](https-origins.md#recovery)
 
 ## Remove resources safely
@@ -89,3 +95,36 @@ If deletion stalls, inspect conditions, logs and coordinator ownership. Restore 
 Set `metrics.enabled: true` in Helm to enable the manager's HTTPS `/metrics` endpoint on port 8443. For secure scraping, grant the manager ServiceAccount `create` on `tokenreviews` and `subjectaccessreviews`. Grant the scraper `get` on `/metrics` and configure its target. `metrics.prometheusRule.enabled` requires Prometheus Operator and a working scrape. [Authentication RBAC](../config/rbac/metrics_auth_role.yaml) · [Reader RBAC](../config/rbac/metrics_reader_role.yaml)
 
 Track reconciliation errors alongside `cfzt_origin_healthy`, `cfzt_failover_role` and `cfzt_failover_lease_renew_total`. For connector metrics, scrape the cloudflared pods on port 2000. [Health checks](health-checks.md#verify-and-troubleshoot) · [Health-aware failover](health-aware-failover.md)
+
+### Coordinator request budget
+
+| Metric | Measures |
+| --- | --- |
+| `cfzt_coordinator_requests_total` | Operator HTTP request attempts to the coordinator, including errors. |
+| `cfzt_coordinator_request_duration_seconds` | Time to send a request and read and decode its response. |
+| `cfzt_coordinator_errors_total` | Transport, response decoding and coordinator errors. The `result` label distinguishes expected results such as `not_found` and `access_pending` from `unavailable` and `rate_limited`. |
+| `cfzt_coordinator_cache_hits_total`, `cfzt_coordinator_cache_misses_total` | Reconciliation decisions to reuse confirmed state or perform remote work. A miss may require several requests. |
+
+The labels identify the operation, resource `kind`, configured `site_id` and, for request metrics, the `result`. Use `sum by (site_id, operation) (rate(cfzt_coordinator_requests_total[1h]))` to find the sites and operations sending the most requests. A decoded successful response can still fail reconciliation checks. Use controller errors and resource conditions to investigate those failures.
+
+`sum(increase(cfzt_coordinator_requests_total[24h]))` estimates attempts over a rolling 24 hours. `sum(rate(cfzt_coordinator_requests_total[1h])) * 86400` projects daily attempts from the last hour. Both apply counter math before summing so process restarts are handled per series. Prometheus needs two samples from a series to estimate its rate. The first attempt in a new series can be missed, which matters most for rare operations and short-lived processes.
+
+These estimates track operator attempts. Transport failures or rejected requests may never reach the Durable Object, and other callers can use the same account's quota. Compare the estimates with Cloudflare usage and leave headroom for other workloads. The example budget is 100,000 per day, the Workers Free allowance for Durable Object requests. [Cloudflare Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+
+For a shared coordinator, collect metrics from every site in one Prometheus query backend. Scrape each operator process once or enable deduplication in the backend for HA scrapers. If the backend covers several coordinators, attach a label such as `cfzt_coordinator` to each site's metrics and use the same value for every site sharing the coordinator. Evaluate the budget rules once per coordinator against that shared dataset. A Prometheus instance scraping only its local cluster sees only that cluster's contribution.
+
+Enable the optional alerts on the release whose rules are evaluated against the shared data. The projected usage alert fires above 80% of the configured budget for 30 minutes. The rolling usage alert fires above the configured budget. Omit `metricLabels` when the backend contains just one coordinator's metrics.
+
+```yaml
+metrics:
+  enabled: true
+  prometheusRule:
+    enabled: true
+    coordinatorBudget:
+      enabled: true
+      dailyRequests: 100000
+      metricLabels:
+        cfzt_coordinator: production
+```
+
+Import the Grafana dashboard and choose the shared Prometheus data source. Set the daily budget to match your alerts. The coordinator filter defaults to `.*` and can select a specific `cfzt_coordinator` label value. [Coordinator request budget dashboard](monitoring/coordinator-budget.dashboard.json)

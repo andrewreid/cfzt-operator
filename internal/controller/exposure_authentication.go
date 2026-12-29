@@ -62,7 +62,7 @@ func canonicalIdentityProviderID(value string) bool {
 
 // Resolve the union of the applications' references. A shared default needs
 // one lookup even when it is inherited by multiple applications.
-func resolveAccessAuthentication(ctx context.Context, cfClient cloudflare.Client, apps []desiredAccessApplication) error {
+func resolveAccessAuthentication(ctx context.Context, cfClient cloudflare.Client, exposure *cfztv1alpha1.CloudflareExposure, apps []desiredAccessApplication) error {
 	var refs []cloudflare.IdentityProviderRef
 	index := make(map[cfztv1alpha1.IdentityProviderRef]int)
 	for _, app := range apps {
@@ -83,7 +83,7 @@ func resolveAccessAuthentication(ctx context.Context, cfClient cloudflare.Client
 	if cfClient == nil {
 		return fmt.Errorf("%w: no Cloudflare identity provider client", errIdentityProvidersUnresolved)
 	}
-	ids, err := cfClient.IdentityProviders().Resolve(ctx, refs)
+	ids, err := resolveIdentityReferences(ctx, cfClient, exposure, refs)
 	if err != nil {
 		if errors.Is(err, cloudflare.ErrNotFound) || errors.Is(err, cloudflare.ErrConflict) || errors.Is(err, cloudflare.ErrInvalid) {
 			return fmt.Errorf("%w: %w", errIdentityProvidersUnresolved, err)
@@ -93,10 +93,8 @@ func resolveAccessAuthentication(ctx context.Context, cfClient cloudflare.Client
 	if len(ids) != len(refs) {
 		return fmt.Errorf("%w: Cloudflare returned incomplete identity provider results", errIdentityProvidersUnresolved)
 	}
-	for i, id := range ids {
-		if !canonicalIdentityProviderID(id) || (refs[i].UUID != "" && refs[i].UUID != id) {
-			return fmt.Errorf("%w: Cloudflare returned an invalid identity provider ID", errIdentityProvidersUnresolved)
-		}
+	if !validateIdentityReferences(ids, refs) {
+		return fmt.Errorf("%w: Cloudflare returned an invalid identity provider ID", errIdentityProvidersUnresolved)
 	}
 
 	for i := range apps {

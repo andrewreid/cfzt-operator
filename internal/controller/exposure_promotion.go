@@ -20,15 +20,17 @@ import (
 )
 
 type promotionEvaluation struct {
-	status          cfztv1alpha1.PromotionStatus
-	apps            []desiredAccessApplication
-	accessErr       error
-	routeReady      bool
-	tunnel          metav1.ConditionStatus
-	geoHealthExpiry time.Time
-	geoGateExpiry   int64
-	geoRouteFailure string
-	geoRouteMessage string
+	status           cfztv1alpha1.PromotionStatus
+	apps             []desiredAccessApplication
+	accessErr        error
+	routeReady       bool
+	tunnel           metav1.ConditionStatus
+	geoHealthExpiry  time.Time
+	geoProbeTime     time.Time
+	geoProbeInterval time.Duration
+	geoGateExpiry    int64
+	geoRouteFailure  string
+	geoRouteMessage  string
 	// For decisions only, direct origin probes can use a current logical
 	// path plan while a public ingress write awaits its acknowledgement.
 	pathPublicationPending bool
@@ -44,7 +46,7 @@ func (r *CloudflareExposureReconciler) evaluatePromotion(ctx context.Context, cf
 	} else {
 		result.apps, result.accessErr = r.desiredAccessApplications(ctx, cfClient, exposure)
 	}
-	now := r.promotionTime(exposure)
+	now := r.promotionTime()
 	evaluated := metav1.NewTime(now.UTC().Truncate(time.Second))
 	result.status = cfztv1alpha1.PromotionStatus{
 		ObservedGeneration:  exposure.Generation,
@@ -285,7 +287,7 @@ func (r *CloudflareExposureReconciler) confirmPromotion(ctx context.Context, exp
 		})
 	}
 	fingerprint := promotion.status.ConfigurationFingerprint
-	verifyErr := r.verifyPromotionConfirmation(ctx, cfClient, exposure, tunnel, promotion, state)
+	verifyErr := r.verifyPromotionConfirmation(withFreshIdentityLookups(ctx), cfClient, exposure, tunnel, promotion, state)
 	if verifyErr == nil && protectedPathExposure(exposure) {
 		verifyErr = r.verifyPathPublication(ctx, cfClient, exposure, tunnel, status.RoutesAccessHash, false)
 	}
@@ -325,7 +327,7 @@ func (r *CloudflareExposureReconciler) confirmPromotion(ctx context.Context, exp
 	if message := unavailablePathOrigins(tunnel, exposure); message != "" {
 		return requeue, setPublication(false, ReasonOriginInvalid, message)
 	}
-	return requeue, setPublication(true, ReasonReconciled, "Exposure reconciled")
+	return recordExposurePublication(ctx, status, confirmed, requeue, setPublication(true, ReasonReconciled, "Exposure reconciled"))
 }
 
 // Recheck the accepted route and effective settings from the API after

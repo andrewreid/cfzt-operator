@@ -128,6 +128,8 @@ var _ = Describe("CloudflareExposure Controller", func() {
 
 	It("gates DNS on resolved authentication, repairs owned drift and preserves an unconfigured app", func() {
 		const name = "idp-single-origin"
+		now := time.Now()
+		exposureReconciler.geoClock = func() time.Time { return now }
 		tunnel := readyTunnel(ctx, tunnelReconciler, name, name)
 		exposure := createExposure(ctx, name, tunnel.Name, name+".example.com", true)
 		exposure.Spec.Access.Authentication = testAuthentication(cfztv1alpha1.IdentityProviderRef{Name: testKanidmName}, true)
@@ -183,6 +185,7 @@ var _ = Describe("CloudflareExposure Controller", func() {
 
 		By("repairing drift with no DNS replacement")
 		Expect(fakeCF.SetAccessApplicationAuthentication(rootID, nil)).To(Succeed())
+		now = now.Add(publicationRefreshInterval)
 		reconcileExposure(ctx, exposureReconciler, exposure)
 		apps, err := fakeCF.AccessApplications().List(ctx, exposure.Spec.Hostname)
 		Expect(err).NotTo(HaveOccurred())
@@ -1096,6 +1099,8 @@ var _ = Describe("CloudflareExposure Controller", func() {
 	})
 
 	It("TestExposureAccessApplicationsPolicyOrderAndDomainDriftUpdate", func() {
+		now := time.Now()
+		exposureReconciler.geoClock = func() time.Time { return now }
 		tunnel := readyTunnel(ctx, tunnelReconciler, "policy-drift-tunnel", "policy-drift-tunnel")
 		policy := createAccessPolicy(ctx, "drift-policy-multiapp", "")
 		reconcileAccessPolicy(ctx, policyReconciler, policy.Name)
@@ -1142,6 +1147,7 @@ var _ = Describe("CloudflareExposure Controller", func() {
 		})
 		Expect(err).NotTo(HaveOccurred())
 
+		now = now.Add(publicationRefreshInterval)
 		reconcileExposure(ctx, exposureReconciler, exposure)
 		expectRecordedEvent(exposureRecorder, EventUpdatedAccessApp)
 

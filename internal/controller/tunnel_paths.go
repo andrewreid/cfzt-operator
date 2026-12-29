@@ -19,7 +19,7 @@ import (
 	"github.com/andrewreid/cfzt-operator/internal/tunnelconfig"
 )
 
-func (r *CloudflareTunnelReconciler) verifyTunnelPathRoute(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, expected *cfztv1alpha1.CloudflareExposure, route tunnelconfig.Route, options tunnelconfig.PlanOptions) error {
+func (r *CloudflareTunnelReconciler) verifyTunnelPathRoute(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, expected *cfztv1alpha1.CloudflareExposure, route tunnelconfig.Route, options tunnelconfig.PlanOptions, willWrite bool) error {
 	reader := r.tunnelReader()
 	var current cfztv1alpha1.CloudflareExposure
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(expected), &current); err != nil {
@@ -34,6 +34,9 @@ func (r *CloudflareTunnelReconciler) verifyTunnelPathRoute(ctx context.Context, 
 		return errTunnelPlanChanged
 	}
 	plannedAccess := options.PathAccess[route.ExposureUID]
+	if willWrite && !plannedAccess.Blocked {
+		ctx = withFreshIdentityLookups(ctx)
+	}
 	access, err := currentPathAccess(ctx, reader, cfClient, &current, tunnel, !plannedAccess.Blocked)
 	if err != nil && !access.Blocked {
 		return deferTunnelPath(route, options, err)
@@ -231,6 +234,11 @@ func currentPathAccess(ctx context.Context, reader client.Reader, cfClient cloud
 		exposure.Spec.Access.Authentication = profileAccessAuthentication(exposure, profile)
 	}
 	ctx = cloudflare.WithScope(ctx, exposureScope(exposure, tunnel.Status.TunnelId))
+	previous := tunnelRouteForExposure(tunnel, exposure)
+	if verifyOpening && (previous == nil || previous.AccessBlocked || previous.RoutesAccessHash != exposure.Status.Cloudflare.RoutesAccessHash ||
+		!pathApplicationAssignmentsMatch(previous, exposure)) {
+		ctx = withFreshIdentityLookups(ctx)
+	}
 	desired, hash, err := routedAccessIntent(ctx, reader, cfClient, exposure)
 	if err != nil {
 		return pathAccessAfterLookupError(ctx, reader, exposure, tunnel, err), err
@@ -246,7 +254,6 @@ func currentPathAccess(ctx context.Context, reader client.Reader, cfClient cloud
 		return tunnelconfig.PathAccess{Hash: hash, Blocked: true}, err
 	}
 	if verifyOpening && hasManagedApplicationAuthentication(desired, status.AccessApplications) {
-		previous := tunnelRouteForExposure(tunnel, exposure)
 		if previous == nil || previous.AccessBlocked || previous.RoutesAccessHash != hash || !pathApplicationAssignmentsMatch(previous, exposure) {
 			if err := verifyPathApplicationAuthentication(ctx, exposure, cfClient, desired); err != nil {
 				return pathAccessAfterLookupError(ctx, reader, exposure, tunnel, err), err

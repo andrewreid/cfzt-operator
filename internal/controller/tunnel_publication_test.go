@@ -171,7 +171,7 @@ var _ = Describe("Tunnel ingress publication", func() {
 		Expect(k8sClient.Create(ctx, service)).To(Succeed())
 		result, err = reconciler.Reconcile(ctx, request)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(result.RequeueAfter).To(BeZero())
+		Expect(result.RequeueAfter).To(Equal(publicationRefreshInterval))
 		Expect(fetchExposure(ctx, sourced.Name).ResourceVersion).To(Equal(sourced.ResourceVersion))
 
 		before := fetchTunnel(ctx, tunnel.Name)

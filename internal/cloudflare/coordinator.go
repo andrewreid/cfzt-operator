@@ -107,7 +107,7 @@ type coordinatorRequest struct {
 	Hostname  string `json:",omitempty"`
 }
 
-func (c *coordinatorClient) execute(ctx context.Context, req coordinatorRequest, dest any) error {
+func (c *coordinatorClient) execute(ctx context.Context, req coordinatorRequest, dest any) (requestErr error) {
 	req.AccountID, req.SiteID = c.accountID, c.siteID
 	req.Scope = scopeFromContext(ctx)
 	if req.Scope.Kind == "" || req.Scope.UID == "" {
@@ -126,6 +126,10 @@ func (c *coordinatorClient) execute(ctx context.Context, req coordinatorRequest,
 	httpReq.Header.Set("Accept", "application/json")
 	httpReq.Header.Set("Cache-Control", "no-store")
 
+	started := time.Now()
+	defer func() {
+		recordCoordinatorRequest(req.Op, req.Scope.Kind, c.siteID, time.Since(started), requestErr)
+	}()
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
 		return coordinatorTransportError(ctx, req.Op)

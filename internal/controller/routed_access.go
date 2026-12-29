@@ -126,9 +126,9 @@ func routedAccessIntent(ctx context.Context, reader client.Reader, cfClient clou
 			// Leave time to renew a live lease if the lookup stalls.
 			lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			return resolveAccessAuthentication(lookupCtx, cfClient, apps)
+			return resolveAccessAuthentication(lookupCtx, cfClient, exposure, apps)
 		}
-		return resolveAccessAuthentication(ctx, cfClient, apps)
+		return resolveAccessAuthentication(ctx, cfClient, exposure, apps)
 	})
 }
 
@@ -590,7 +590,11 @@ func (r *CloudflareExposureReconciler) reconcileVerifiedPathPublication(ctx cont
 	if message := unavailablePathOrigins(tunnel, exposure); message != "" {
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setExposureStatus(ctx, exposure, status, false, ReasonOriginInvalid, message)
 	}
-	return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setExposureStatus(ctx, exposure, status, true, ReasonReconciled, "Exposure reconciled")
+	requeue := ctrl.Result{}
+	if scheduledExposureWork(ctx) == nil {
+		requeue.RequeueAfter = 30 * time.Second
+	}
+	return r.completeExposurePublication(ctx, exposure, status, requeue)
 }
 
 func (r *CloudflareExposureReconciler) stageProtectedPathPublication(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, promotion *promotionEvaluation, desired []desiredAccessApplication, owned []ownedAccessApplication, hash string, acquisition int64) (ctrl.Result, error) {
@@ -599,7 +603,9 @@ func (r *CloudflareExposureReconciler) stageProtectedPathPublication(ctx context
 	if err := check(); err != nil {
 		return ctrl.Result{}, err
 	}
-	writeCtx := context.WithValue(ctx, publicationWriteCheckKey{}, check)
+	writeCtx := context.WithValue(ctx, publicationWriteCheckKey{}, func() error {
+		return r.verifyPathPublication(withFreshIdentityLookups(ctx), cfClient, exposure, tunnel, hash, true)
+	})
 	applications, err := r.reconcileOwnedAccessApplications(writeCtx, exposure, cfClient, desired, owned)
 	if err != nil {
 		status.AccessApplications = retainManagedAuthentication(applications, status.AccessApplications)
@@ -609,7 +615,7 @@ func (r *CloudflareExposureReconciler) stageProtectedPathPublication(ctx context
 		return ctrl.Result{}, errors.Join(err, r.setExposureStatus(ctx, exposure, status, false, ReasonAccessAppPending, err.Error()))
 	}
 	status.AccessApplications = applications
-	if healthAware(exposure) && !promotion.geoHealthExpiry.After(r.promotionTime(exposure)) {
+	if healthAware(exposure) && !promotion.geoHealthExpiry.After(r.promotionTime()) {
 		return ctrl.Result{}, r.setExposureStatus(ctx, exposure, status, false, ReasonFailoverHealthUnknown, messageGeographicHealthUnknown)
 	}
 	result, done, err := r.reconcileExposureDNS(writeCtx, exposure, tunnel, cfClient, &status, true, desired)
@@ -638,10 +644,10 @@ func (r *CloudflareExposureReconciler) stageProtectedPathPublication(ctx context
 	status.RoutesAccessTunnelID = tunnel.Status.TunnelId
 	status.RoutesAccessLeaseGeneration = acquisition
 	ctx = context.WithValue(ctx, pathApprovalCheckKey{}, func() error {
-		if err := verifyRoutedLease(ctx, cfClient, r.SiteID, tunnel.Status.TunnelId, acquisition, r.promotionTime(exposure)); err != nil {
+		if err := verifyRoutedLease(ctx, cfClient, r.SiteID, tunnel.Status.TunnelId, acquisition, r.promotionTime()); err != nil {
 			return err
 		}
-		return check()
+		return r.verifyPathPublication(withFreshIdentityLookups(ctx), cfClient, exposure, tunnel, hash, true)
 	})
 	return r.waitForRoutedAccess(ctx, exposure, status, "Waiting for the tunnel to confirm the verified path ingress")
 }

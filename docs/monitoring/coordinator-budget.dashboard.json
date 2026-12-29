@@ -1,0 +1,62 @@
+{
+  "title": "cfzt Coordinator Request Budget",
+  "schemaVersion": 39,
+  "version": 1,
+  "tags": ["cfzt"],
+  "time": {"from": "now-2d", "to": "now"},
+  "templating": {
+    "list": [
+      {
+        "name": "prometheus",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus"
+      },
+      {
+        "name": "coordinator",
+        "label": "cfzt_coordinator label regex",
+        "type": "textbox",
+        "query": ".*",
+        "current": {"text": ".*", "value": ".*"}
+      },
+      {
+        "name": "daily_budget",
+        "label": "Daily request budget",
+        "type": "textbox",
+        "query": "100000",
+        "current": {"text": "100000", "value": "100000"}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Coordinator requests per day",
+      "description": "Projected attempts use the last hour's average rate. Rolling attempts use changes in the counters over the last 24 hours. Both sum across all sites in the selected metric scope.",
+      "gridPos": {"h": 12, "w": 24, "x": 0, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"min": 0, "decimals": 0}, "overrides": []},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(cfzt_coordinator_requests_total{cfzt_coordinator=~\"${coordinator:raw}\"}[1h])) * 86400",
+          "legendFormat": "Projected daily attempts",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(cfzt_coordinator_requests_total{cfzt_coordinator=~\"${coordinator:raw}\"}[24h]))",
+          "legendFormat": "Rolling 24-hour attempts",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "vector(${daily_budget:raw})",
+          "legendFormat": "Daily budget",
+          "range": true
+        }
+      ]
+    }
+  ]
+}

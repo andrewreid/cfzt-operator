@@ -45,6 +45,8 @@ var _ = Describe("Tunnel probe workload", func() {
 	})
 
 	It("adds, renews and removes the probe without rewriting ingress", func() {
+		now := time.Now()
+		reconciler.tunnelClock = func() time.Time { return now }
 		tunnel := readyTunnel(ctx, reconciler, "probe-lifecycle", "probe-lifecycle")
 		exposure := createExposure(ctx, "probe-lifecycle", tunnel.Name, "probe.example.com", false)
 		waitForIndexedTunnelExposures(ctx, reconciler, tunnel.Name, exposure)
@@ -61,7 +63,7 @@ var _ = Describe("Tunnel probe workload", func() {
 		request := reconcile.Request{Name: tunnel.Name}
 		result, err := reconciler.Reconcile(ctx, request)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(result.RequeueAfter).To(Equal(probeCredentialCheckInterval))
+		Expect(result.RequeueAfter).To(Equal(publicationRefreshInterval))
 		var secret corev1.Secret
 		Expect(k8sClient.Get(ctx, secretKey, &secret)).To(Succeed())
 		Expect(isTunnelWorkloadOwned(&secret, tunnel)).To(BeTrue())

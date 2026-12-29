@@ -37,6 +37,7 @@ func (r *CloudflareTunnelReconciler) reconcileTunnelConfig(ctx context.Context, 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	forgetUntrackedIdentityLookups(ctx, exposures)
 	invalid, conflicts := invalidTunnelHostnames(exposures)
 	origins, err := r.resolveTunnelOrigins(ctx, exposures, invalid, tunnel, cfClient)
 	if err != nil {
@@ -161,13 +162,49 @@ func (r *CloudflareTunnelReconciler) finishTunnelPublication(ctx context.Context
 // Remove confirmed-invalid routes even when an unrelated CA rollout blocks
 // the new desired document. Keep only verified accepted routes.
 func (r *CloudflareTunnelReconciler) publishRouteWithdrawals(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, exposures []cfztv1alpha1.CloudflareExposure, desired tunnelconfig.PlanOptions) error {
-	fallback, err := planRouteWithdrawals(tunnel, exposures, desired)
+	fallback, err := r.planVerifiedRouteWithdrawals(ctx, tunnel, cfClient, exposures, desired)
 	if err != nil {
 		return err
 	}
 	err = r.publishTunnelPlan(ctx, tunnel, cfClient, fallback, false, nil)
 	_, err = r.recoverRejectedBypassRoutes(ctx, tunnel, cfClient, exposures, desired, fallback.Routes, err)
 	return err
+}
+
+// A withdrawal can publish a changed path plan while its siblings still
+// serve. Revalidate Access for those paths or block them, leaving exact
+// replays and independent withdrawals free to proceed.
+func (r *CloudflareTunnelReconciler) planVerifiedRouteWithdrawals(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, exposures []cfztv1alpha1.CloudflareExposure, desired tunnelconfig.PlanOptions) (*tunnelconfig.Result, error) {
+	desired.PathAccess = maps.Clone(desired.PathAccess)
+	for i := range exposures {
+		exposure := &exposures[i]
+		uid := exposure.UID
+		plan, ok := desired.PathPlans[uid]
+		plannedAccess := desired.PathAccess[uid]
+		if !ok || desired.Invalid[uid] || desired.Withdrawn[uid] || plannedAccess.Blocked || !plan.HasUnavailableOrigins() ||
+			!protectedPathExposure(exposure) {
+			continue
+		}
+		if !r.verifyWithdrawalPathAccess(ctx, tunnel, cfClient, exposure, plannedAccess) {
+			desired.PathAccess[uid] = tunnelconfig.PathAccess{Hash: plannedAccess.Hash, Blocked: true}
+		}
+	}
+	return planRouteWithdrawals(tunnel, exposures, desired)
+}
+
+func (r *CloudflareTunnelReconciler) verifyWithdrawalPathAccess(ctx context.Context, tunnel *cfztv1alpha1.CloudflareTunnel, cfClient cloudflare.Client, expected *cfztv1alpha1.CloudflareExposure, planned tunnelconfig.PathAccess) bool {
+	reader := r.tunnelReader()
+	var current cfztv1alpha1.CloudflareExposure
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(expected), &current); err != nil ||
+		current.UID != expected.UID || current.Generation != expected.Generation ||
+		current.Spec.TunnelRef.Name != tunnel.Name || !current.DeletionTimestamp.IsZero() {
+		return false
+	}
+	access, err := currentPathAccess(withFreshIdentityLookups(ctx), reader, cfClient, &current, tunnel, true)
+	if err != nil || access.Blocked || !equality.Semantic.DeepEqual(access, planned) {
+		return false
+	}
+	return verifyOpeningPathLease(ctx, cfClient, tunnel, &current, access) == nil
 }
 
 func planRouteWithdrawals(tunnel *cfztv1alpha1.CloudflareTunnel, exposures []cfztv1alpha1.CloudflareExposure, desired tunnelconfig.PlanOptions) (*tunnelconfig.Result, error) {
@@ -241,7 +278,7 @@ func (r *CloudflareTunnelReconciler) recoverRejectedBypassRoutes(ctx context.Con
 	if !blocked {
 		return false, errors.Join(publishErr, verifyErr)
 	}
-	fallback, err := planRouteWithdrawals(tunnel, exposures, options)
+	fallback, err := r.planVerifiedRouteWithdrawals(ctx, tunnel, cfClient, exposures, options)
 	if err != nil {
 		return false, errors.Join(publishErr, verifyErr, err)
 	}
@@ -286,6 +323,21 @@ func (r *CloudflareTunnelReconciler) publishTunnelPlan(ctx context.Context, tunn
 			}
 			// Replacing a plan before the PUT only requires replaying the
 			// accepted document if an earlier PUT might have reached Cloudflare.
+			if !publish && shouldPublish(ingressDocHash) {
+				// A verification error can replace a no-op with a changed
+				// document. Verify serving paths with fresh remote inputs.
+				verified, err := check(true)
+				if err != nil {
+					return err
+				}
+				if verified != nil {
+					plan = verified
+					ingressDocHash, err = tunnelConfigurationHash(plan.Config)
+					if err != nil {
+						return err
+					}
+				}
+			}
 			publish = shouldPublish(ingressDocHash)
 			if publish && tunnel.Status.PendingIngressDocHash != ingressDocHash {
 				if err := markPending(ingressDocHash); err != nil {
@@ -295,6 +347,7 @@ func (r *CloudflareTunnelReconciler) publishTunnelPlan(ctx context.Context, tunn
 		}
 	}
 	if publish {
+		invalidateTunnelRemoteSchedule(ctx)
 		if err := cfClient.Configurations().Update(ctx, tunnel.Status.TunnelId, plan.Config); err != nil {
 			return err
 		}
@@ -327,7 +380,7 @@ func (r *CloudflareTunnelReconciler) verifyTunnelProfilePlan(ctx context.Context
 		exposure := expected[route.ExposureUID]
 		previous := accepted[route.ExposureUID]
 		if len(route.PathOrigins) > 0 {
-			if err := r.verifyTunnelPathRoute(ctx, tunnel, cfClient, exposure, route, options); err == errTunnelPlanChanged {
+			if err := r.verifyTunnelPathRoute(ctx, tunnel, cfClient, exposure, route, options, willWrite); err == errTunnelPlanChanged {
 				pathPlanChanged = true
 			} else if err != nil {
 				pathErr = errors.Join(pathErr, err)

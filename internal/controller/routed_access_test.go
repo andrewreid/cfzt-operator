@@ -79,6 +79,9 @@ var _ = Describe("Protected native path publication", func() {
 
 	It("blocks routed ingress until the profile and prefix identity providers are verified", func() {
 		const name = "path-access-identity-providers"
+		now := time.Now()
+		exposures.geoClock = func() time.Time { return now }
+		tunnels.tunnelClock = func() time.Time { return now }
 		tunnel := readyTunnel(ctx, tunnels, name, name)
 		fakeCF.AddIdentityProvider(testUUID1, testKanidmName)
 		fakeCF.AddIdentityProvider(testUUID2, testOtherIDP)
@@ -173,6 +176,8 @@ var _ = Describe("Protected native path publication", func() {
 
 	It("verifies the named regional Bypass in a mixed policy list and blocks on confirmed live drift", func() {
 		const name = "path-access-conditional-bypass"
+		now := time.Now()
+		exposures.geoClock = func() time.Time { return now }
 		tunnel := readyTunnel(ctx, tunnels, name, name)
 		regional := createAccessPolicy(ctx, name, "")
 		regional.Spec.Decision = cloudflare.AccessDecisionBypass
@@ -235,6 +240,7 @@ var _ = Describe("Protected native path publication", func() {
 
 		By("retaining the approved ingress when the live verification request is unavailable")
 		verification.err = cloudflare.ErrUnavailable
+		now = now.Add(30 * time.Second)
 		_, err = exposures.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(exposure)})
 		Expect(err).To(MatchError(cloudflare.ErrUnavailable))
 		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare).To(Equal(exposure.Status.Cloudflare))
@@ -657,6 +663,8 @@ var _ = Describe("Protected native path publication", func() {
 	It("reblocks approved paths when a configured public policy reclassifies their applications", func() {
 		const name = "path-access-bypass-rotation"
 		const replacementPolicy = "replacement-bypass"
+		now := time.Now()
+		exposures.geoClock = func() time.Time { return now }
 		tunnel := readyTunnel(ctx, tunnels, name, name)
 		exposure := newExposure(name, tunnel)
 		route := exposure.Spec.Routes[0].DeepCopy()
@@ -671,6 +679,7 @@ var _ = Describe("Protected native path publication", func() {
 		Expect(fakeCF.AccessApplications().List(ctx, exposure.Spec.Hostname)).To(ContainElement(HaveField("Public", true), &publicApp))
 
 		fakeCF.SetPublicBypassPolicyID(replacementPolicy)
+		now = now.Add(30 * time.Second)
 		reconcileExposure(ctx, exposures, exposure)
 		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare.RoutesAccessReady).To(BeFalse())
 		reconcileTunnel(ctx, tunnels, tunnel.Name)
@@ -682,6 +691,7 @@ var _ = Describe("Protected native path publication", func() {
 		)))
 
 		fakeCF.SetPublicBypassPolicyID(testUUID2)
+		now = now.Add(30 * time.Second)
 		reconcileExposure(ctx, exposures, exposure)
 		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare.RoutesAccessReady).To(BeFalse())
 		reconcileTunnel(ctx, tunnels, tunnel.Name)
@@ -693,6 +703,8 @@ var _ = Describe("Protected native path publication", func() {
 
 	It("blocks drift before changing apps and withdraws ingress before deleting shared resources", func() {
 		const name = "path-access-withdrawal"
+		now := time.Now()
+		exposures.geoClock = func() time.Time { return now }
 		tunnel := readyTunnel(ctx, tunnels, name, name)
 		exposure := newExposure(name, tunnel)
 		Expect(k8sClient.Create(ctx, exposure)).To(Succeed())
@@ -704,6 +716,7 @@ var _ = Describe("Protected native path publication", func() {
 			Name: "drifted-cfzt", Domains: app.Domains, PolicyUUIDs: app.PolicyUUIDs, Tags: app.Tags,
 		})
 		Expect(err).NotTo(HaveOccurred())
+		now = now.Add(publicationRefreshInterval)
 		reconcileExposure(ctx, exposures, exposure)
 		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare.RoutesAccessReady).To(BeFalse())
 		Expect(fakeCF.AccessApplications().List(ctx, exposure.Spec.Hostname)).To(ContainElement(HaveField("Name", "drifted-cfzt")))
@@ -758,6 +771,8 @@ var _ = Describe("Protected native path publication", func() {
 
 	It("blocks ingress when a foreign app appears on a more specific path", func() {
 		const name = "path-access-foreign"
+		now := time.Now()
+		exposures.geoClock = func() time.Time { return now }
 		tunnel := readyTunnel(ctx, tunnels, name, name)
 		exposure := newExposure(name, tunnel)
 		Expect(k8sClient.Create(ctx, exposure)).To(Succeed())
@@ -766,6 +781,7 @@ var _ = Describe("Protected native path publication", func() {
 			Name: "foreign-path", Domains: []string{exposure.Spec.Hostname + "/api/foreign"}, PolicyUUIDs: []string{testUUID2},
 		})
 		Expect(err).NotTo(HaveOccurred())
+		now = now.Add(publicationRefreshInterval)
 		reconcileExposure(ctx, exposures, exposure)
 		current := fetchExposure(ctx, exposure.Name)
 		Expect(current.Status.Cloudflare.RoutesAccessReady).To(BeFalse())
@@ -1223,6 +1239,9 @@ var _ = Describe("Protected native path publication", func() {
 
 	It("reverifies Access after a new acquisition even if the Acquire response is lost", func() {
 		const name = "path-access-reacquire"
+		now := time.Now()
+		exposures.geoClock = func() time.Time { return now }
+		fakeCF.SetFailoverClock(func() time.Time { return now })
 		tunnel := readyTunnel(ctx, tunnels, name, name)
 		exposure := newExposure(name, tunnel)
 		exposure.Spec.Failover = &cfztv1alpha1.FailoverSpec{Group: name, LeaseSeconds: 30}
@@ -1232,7 +1251,7 @@ var _ = Describe("Protected native path publication", func() {
 		Expect(old.RoutesAccessLeaseGeneration).To(BeNumerically(">", 0))
 		Expect(meta.FindStatusCondition(exposure.Status.Conditions, ConditionReady).Status).To(Equal(metav1.ConditionTrue))
 
-		fakeCF.SetFailoverClock(func() time.Time { return time.Now().Add(time.Minute) })
+		now = now.Add(time.Minute)
 		// Acquire remotely without letting the reconciler see the response.
 		leaseCtx := cloudflare.WithScope(ctx, exposureScope(exposure, tunnel.Status.TunnelId))
 		acquired, err := fakeCF.Failover().Decide(leaseCtx, cloudflare.FailoverInput{
