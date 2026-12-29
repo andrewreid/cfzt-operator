@@ -1,8 +1,10 @@
 import { accessChallengesReady, validAccessDecision } from "./access-propagation.js";
 import { api, list } from "./api.js";
+import { authenticationBody, authenticationFromApp, authenticationInput, defaultAuthentication, matchesAuthentication } from "./application-authentication.js";
 import { conditionalBypassRules, sharedBypassPolicyPrefix } from "./bypass-policy.js";
 import { validIngressLiteral } from "./configurations.js";
 import { Fault } from "./fault.js";
+import { resolveIdentityProviders } from "./identity-providers.js";
 import { policies } from "./policies.js";
 import { readRouteBypass, routeAccessKey, routeBypassKey, routeBypassStateKey, validAccessAud, validAccessTeam } from "./route-access.js";
 import { requireTunnel } from "./tunnels.js";
@@ -81,9 +83,12 @@ async function knownOwnerMatches(storage, owner, kind, id) {
   return !known || sameOwner(known.owner, owner);
 }
 
-async function rememberResource(storage, owner, kind, id, zoneID) {
+async function rememberResource(storage, owner, kind, id, zoneID, authenticationManaged = false) {
+  const previous = kind === "app" ? await storage.get(resourceKey(kind, id)) : undefined;
   const binding = { owner, kind, id, zoneID };
+  if (authenticationManaged || previous?.authenticationManaged && sameOwner(previous.owner, owner)) binding.authenticationManaged = true;
   await storage.put({ [resourceKey(kind, id)]: binding, [hostKey(owner.hostname, kind, id)]: binding });
+  return binding;
 }
 
 async function forgetResource(storage, owner, kind, id) {
@@ -181,17 +186,33 @@ function isStagedDNS(record) {
   return lookupHostname(record?.content) === stagedContent;
 }
 
+function dnsAuthenticationInput(input, appIDs) {
+  const entries = input.AccessAppAuthentication;
+  if (!Array.isArray(entries) || !entries.length || entries.length > appIDs.length) throw new Fault("Invalid");
+  const expected = new Map();
+  for (const entry of entries) {
+    if (!isObject(entry) || Object.keys(entry).length !== 2 || !appIDs.includes(entry.ID) || expected.has(entry.ID)) {
+      throw new Fault("Invalid");
+    }
+    expected.set(entry.ID, authenticationInput(entry.Authentication, true));
+  }
+  return expected;
+}
+
 async function dns(storage, env, req, site, beforeWrite) {
   const owner = ownedScope(req.Scope, site);
   const isList = req.Op === "DNSRecords.List";
   const isDelete = req.Op === "DNSRecords.Delete";
-  const isCreate = req.Op === "DNSRecords.Create" || req.Op === "DNSRecords.CreateProtected";
-  const isProtected = req.Op === "DNSRecords.CreateProtected" || req.Op === "DNSRecords.UpdateProtected";
+  const isCreate = ["DNSRecords.Create", "DNSRecords.CreateProtected", "DNSRecords.CreateAuthenticated"].includes(req.Op);
+  const isAuthenticated = req.Op === "DNSRecords.CreateAuthenticated" || req.Op === "DNSRecords.UpdateAuthenticated";
+  const isProtected = isAuthenticated || req.Op === "DNSRecords.CreateProtected" || req.Op === "DNSRecords.UpdateProtected";
   const input = isList || isDelete ? req : req.Input;
   if (!isObject(input)) throw new Fault("Invalid");
   const appIDs = input.AccessAppIDs;
   if (isProtected && (!Array.isArray(appIDs) || !appIDs.length || !appIDs.every(isID)
     || new Set(appIDs).size !== appIDs.length)) throw new Fault("Invalid");
+  if (!isAuthenticated && Object.hasOwn(input, "AccessAppAuthentication")) throw new Fault("Invalid");
+  const auth = isAuthenticated ? dnsAuthenticationInput(input, appIDs) : new Map();
   const zoneID = requireID(input.ZoneID);
   const id = isList || isCreate ? undefined : requireID(req.ID);
   if (!isDelete && (canonicalHostname(input.Name) !== owner.hostname || input.Type !== dnsType)) {
@@ -238,19 +259,21 @@ async function dns(storage, env, req, site, beforeWrite) {
     if (isProtected) {
       const createdOn = listed.created_on === live.created_on ? live.created_on : undefined;
       const authorizeProbe = () => zone.paused === false && isAuthoritative(env, zone, next, owner.hostname);
-      await verifyStagedAccess(storage, env, owner, appIDs, createdOn, authorizeProbe);
+      await verifyStagedAccess(storage, env, owner, appIDs, createdOn, authorizeProbe, auth);
     } else {
       if ((await appsAt(env, owner.hostname, true)).length) throw new Fault("Conflict");
       await assertKnownPublicReleased(storage, env, owner, false, true);
     }
   } else if (isCreate && listed) {
     if (listed.content !== content || listed.proxied !== true || listed.comment !== input.Comment) throw new Fault("Conflict");
+    if (isAuthenticated) await verifyDNSAuthentication(storage, env, owner, appIDs, auth, true);
     await beforeWrite();
     await rememberResource(storage, owner, "dns", listed.id, zoneID);
     return dnsResult(listed, zoneID);
-  } else if (isProtected && isCreate) {
-    await protectedApps(storage, env, owner, appIDs);
-    body.content = stagedContent;
+  } else {
+    if (isAuthenticated) await verifyDNSAuthentication(storage, env, owner, appIDs, auth, !isCreate);
+    else if (isProtected && isCreate) await protectedApps(storage, env, owner, appIDs);
+    if (isProtected && isCreate) body.content = stagedContent;
   }
   await beforeWrite();
   if (writeID) await rememberResource(storage, owner, "dns", writeID, zoneID);
@@ -346,14 +369,20 @@ function ownsApp(app, owner) {
     && ownsTags(app.tags, owner);
 }
 
-function appResult(app, hostname, owned = true, publicPolicyID) {
-  const domains = domainsFrom(app).filter((domain) => domainAt(hostname, domain));
-  const domain = domainAt(hostname, app.domain) ? app.domain : domains[0] || "";
-  const policies = owned && Array.isArray(app.policies)
+function appPolicyIDs(app) {
+  return Array.isArray(app.policies)
     ? [...app.policies].sort((left, right) => (left?.precedence ?? 0) - (right?.precedence ?? 0)).flatMap((policy) => isID(policy?.id) ? [policy.id] : [])
     : [];
+}
+
+function appResult(app, hostname, owned = true, publicPolicyID, authenticationManaged = false) {
+  const domains = domainsFrom(app).filter((domain) => domainAt(hostname, domain));
+  const domain = domainAt(hostname, app.domain) ? app.domain : domains[0] || "";
+  const policies = owned ? appPolicyIDs(app) : [];
+  const auth = owned ? authenticationFromApp(app) : undefined;
   return { ID: app.id, Name: owned ? app.name ?? "" : "", Domain: domain, Domains: domains, PolicyUUIDs: policies,
-    Tags: owned ? tagsFrom(app) : [], ...(policies.length === 1 && policies[0] === publicPolicyID ? { Public: true } : {}) };
+    Tags: owned ? tagsFrom(app) : [], ...(policies.length === 1 && policies[0] === publicPolicyID ? { Public: true } : {}),
+    ...(auth && {Authentication: auth}), ...(owned && authenticationManaged ? {AuthenticationManaged: true} : {}) };
 }
 
 async function appsAt(env, hostname, includeInvalidIDs = false) {
@@ -367,14 +396,20 @@ function validProtectedApp(app, owner) {
     && app.policies.every((policy) => isID(policy?.id));
 }
 
-async function protectedApps(storage, env, owner, appIDs, missingCode = "AccessPending") {
-  const apps = await appsAt(env, owner.hostname, true);
+async function protectedApps(storage, env, owner, appIDs, missingCode = "AccessPending", allowUnrelated = false) {
+  const listed = await appsAt(env, owner.hostname, true);
+  const apps = allowUnrelated ? listed.filter((app) => appIDs.includes(app.id)) : listed;
   const remaining = new Set(appIDs);
   for (const app of apps) {
     if (!remaining.delete(app.id) || !validProtectedApp(app, owner)
       || !await knownOwnerMatches(storage, owner, "app", app.id)) throw new Fault("Conflict");
   }
   if (remaining.size) throw new Fault(missingCode);
+  if (allowUnrelated) {
+    const covered = new Set(apps.flatMap(allDomains).map((domain) => coverage(domain, owner.hostname)));
+    if (listed.some((app) => !appIDs.includes(app.id) && allDomains(app).some((domain) =>
+      domainAt(owner.hostname, domain) && covered.has(coverage(domain, owner.hostname))))) throw new Fault("Conflict");
+  }
   return apps;
 }
 
@@ -389,13 +424,27 @@ function settled(value) {
   return time !== false && time <= Date.now() - accessSettleMs;
 }
 
-async function verifyStagedAccess(storage, env, owner, appIDs, createdOn, authorizeProbe) {
+async function verifyDNSAuthentication(storage, env, owner, appIDs, auth, active) {
+  const apps = await protectedApps(storage, env, owner, appIDs, "AccessPending", active);
+  await Promise.all(apps.filter((app) => active || auth.has(app.id)).map(async (app) => {
+    const expected = auth.get(app.id);
+    if (!matchesAuthentication(app, expected)) throw new Fault("Conflict");
+    const current = await readOrMissing(env, `${appPath(env)}/${app.id}`);
+    if (!current) throw new Fault("AccessPending");
+    if (current.id !== app.id || !validProtectedApp(current, owner) || !matchesAuthentication(current, expected) ||
+        !sameArray(allDomains(app).sort(), allDomains(current).sort())) throw new Fault("Conflict");
+  }));
+}
+
+async function verifyStagedAccess(storage, env, owner, appIDs, createdOn, authorizeProbe, auth) {
   const apps = await protectedApps(storage, env, owner, appIDs);
   if (!settled(createdOn) || !apps.every((app) => settled(app.updated_at))) throw new Fault("AccessPending");
   const currentApps = await Promise.all(apps.map(async (app) => {
+    const expected = auth.get(app.id);
+    if (!matchesAuthentication(app, expected)) throw new Fault("Conflict");
     const current = await readOrMissing(env, `${appPath(env)}/${app.id}`);
     if (!current || current.updated_at !== app.updated_at) throw new Fault("AccessPending");
-    if (current.id !== app.id || !validProtectedApp(current, owner)) throw new Fault("Conflict");
+    if (current.id !== app.id || !validProtectedApp(current, owner) || !matchesAuthentication(current, expected)) throw new Fault("Conflict");
     return { ...current, domains: allDomains(current) };
   }));
   if (owner.hostname.startsWith("*.")) {
@@ -429,15 +478,17 @@ function applicationPolicies(input, publicPolicyID) {
   return input.PolicyUUIDs;
 }
 
-function verifyApplicationInput(input, owner, publicPolicyID) {
+function verifyApplicationInput(input, owner, publicPolicyID, verifyAuthentication) {
   if (!isObject(input) || Object.keys(input).some((field) => !["Applications", "RecheckBypass"].includes(field)) ||
       (Object.hasOwn(input, "RecheckBypass") && input.RecheckBypass !== true) ||
       !Array.isArray(input.Applications) || !input.Applications.length || input.Applications.length > 9 ||
       owner.hostname.startsWith("*.")) throw new Fault("Invalid");
   const expected = new Map();
   const destinations = new Set();
+  const appFields = ["ID", "Domains", "PolicyUUIDs", "Public", "BypassPolicyUUIDs"];
+  if (verifyAuthentication) appFields.push("Authentication");
   for (const app of input.Applications) {
-    if (!isObject(app) || Object.keys(app).some((field) => !["ID", "Domains", "PolicyUUIDs", "Public", "BypassPolicyUUIDs"].includes(field)) ||
+    if (!isObject(app) || Object.keys(app).some((field) => !appFields.includes(field)) ||
         !isID(app.ID) || expected.has(app.ID) || !Array.isArray(app.Domains) || !app.Domains.length || app.Domains.length > 3) {
       throw new Fault("Invalid");
     }
@@ -456,22 +507,23 @@ function verifyApplicationInput(input, owner, publicPolicyID) {
         bypass.some((id) => !policyIDs.includes(id)) || (Object.hasOwn(app, "BypassPolicyUUIDs") && (!bypass.length || app.Public === true))) {
       throw new Fault("Invalid");
     }
-    expected.set(app.ID, {domains: app.Domains, policyIDs, public: app.Public === true, bypass});
+    const auth = Object.hasOwn(app, "Authentication") ? authenticationInput(app.Authentication, true) : undefined;
+    if (auth?.AllowedIdPs.length && app.Public === true) throw new Fault("Invalid");
+    expected.set(app.ID, {domains: app.Domains, policyIDs, public: app.Public === true, bypass, auth});
   }
   if (input.RecheckBypass && ![...expected.values()].some((app) => app.bypass.length)) throw new Fault("Invalid");
   return expected;
 }
 
 function matchesVerifiedApplication(app, expected, owner) {
-  if (!validProtectedApp(app, owner)) return false;
+  if (!validProtectedApp(app, owner) || !matchesAuthentication(app, expected.auth)) return false;
   if (expected.bypass.length && app.policies.length > 1) {
     const order = app.policies.map((policy) => policy.precedence);
     if (order.some((value) => !Number.isSafeInteger(value) || value < 0) || new Set(order).size !== order.length) return false;
   }
-  const actual = appResult(app, owner.hostname);
   const domains = allDomains(app);
   return domains.length === expected.domains.length &&
-    domains.every((domain) => expected.domains.includes(domain)) && sameArray(actual.PolicyUUIDs, expected.policyIDs);
+    domains.every((domain) => expected.domains.includes(domain)) && sameArray(appPolicyIDs(app), expected.policyIDs);
 }
 
 async function requiredRead(env, path) {
@@ -525,9 +577,10 @@ async function verifyActiveBypass(storage, env, owner, tunnelID, expected) {
   await Promise.all(apps.map(async (app) => {
     const wanted = expected.get(app.id);
     if (!matchesVerifiedApplication(app, wanted, owner)) throw new Fault("Conflict");
-    if (!wanted.bypass.length) return;
+    if (!wanted.bypass.length && !wanted.auth) return;
     const live = await requiredRead(env, `${appPath(env)}/${app.id}`);
     if (live.id !== app.id || !matchesVerifiedApplication(live, wanted, owner)) throw new Fault("Conflict");
+    if (!wanted.bypass.length) return;
     const {signature} = await verifiedBypassPolicies(env, reads, live, wanted, true);
     const proof = await readRouteBypass(storage, tunnelID, owner.hostname, app.id);
     if (!matchingBypassSnapshot(proof, bypassSnapshot(owner, live, expected, signature))) throw new Fault("Conflict");
@@ -552,7 +605,7 @@ async function verifyPublishedRecord(storage, env, owner, tunnelID) {
 
 async function verifyPublishedAccess(storage, env, req, site, beforeWrite) {
   const owner = ownedScope(req.Scope, site);
-  const expected = verifyApplicationInput(req.Input, owner, env.PUBLIC_BYPASS_POLICY_ID);
+  const expected = verifyApplicationInput(req.Input, owner, env.PUBLIC_BYPASS_POLICY_ID, req.Op === "AccessApplications.VerifyAuthentication");
   const tunnel = await requireTunnel(storage, env, requireID(req.Scope.TunnelID), site);
   const scopedEnv = {...env, cfDeadline: Math.min(env.cfDeadline ?? Infinity, env.cfPublicationDeadline ?? Infinity)};
   if (req.Input.RecheckBypass) {
@@ -682,21 +735,41 @@ function sameArray(left, right) {
 async function accessApplications(storage, env, req, site, beforeWrite) {
   const owner = ownedScope(req.Scope, site);
   const isList = req.Op === "AccessApplications.List";
-  const isCreate = req.Op === "AccessApplications.Create";
+  const isCreate = req.Op === "AccessApplications.Create" || req.Op === "AccessApplications.CreateAuthenticated";
+  const isAuthenticated = req.Op === "AccessApplications.CreateAuthenticated" || req.Op === "AccessApplications.UpdateAuthenticated";
   const isDelete = req.Op === "AccessApplications.Delete";
   if (isList && canonicalHostname(req.Hostname) !== owner.hostname) throw new Fault("Forbidden");
   const id = isList || isCreate ? undefined : requireID(req.ID);
   const publicPolicyID = env.PUBLIC_BYPASS_POLICY_ID;
   const body = isList || isDelete ? null : applicationBody(req.Input, owner, publicPolicyID);
+  let auth;
+  if (body) {
+    const supplied = Object.hasOwn(req.Input, "Authentication");
+    if (supplied && !isAuthenticated) throw new Fault("Invalid");
+    if (isAuthenticated) {
+      if (supplied) auth = authenticationInput(req.Input.Authentication);
+      else if (isCreate) throw new Fault("Invalid");
+      else auth = defaultAuthentication;
+      if (req.Input.Public === true && auth.AllowedIdPs.length) throw new Fault("Invalid");
+    }
+  }
   if (body && req.Input.Public === true) await verifiedPublicPolicy(env);
   const apps = await appsAt(env, owner.hostname);
-  const owns = async (app) => ownsApp(app, owner) && knownOwnerMatches(storage, owner, "app", app.id);
-  if (isList) return Promise.all(apps.map(async (app) => appResult(app, owner.hostname, await owns(app), publicPolicyID)));
+  const appBinding = async (app) => {
+    if (!ownsApp(app, owner)) return;
+    const binding = await storage.get(resourceKey("app", app.id));
+    if (!binding || sameOwner(binding.owner, owner)) return binding ?? {};
+  };
+  if (isList) return Promise.all(apps.map(async (app) => {
+    const binding = await appBinding(app);
+    return appResult(app, owner.hostname, Boolean(binding), publicPolicyID, binding?.authenticationManaged);
+  }));
   const path = appPath(env);
   if (!isCreate) {
     if (!apps.some((app) => app.id === id)) throw new Fault("NotFound");
     const live = await api(env, `${path}/${id}`);
-    if (live?.id !== id || !await owns(live)) throw new Fault("Conflict");
+    const binding = live?.id === id ? await appBinding(live) : undefined;
+    if (!binding) throw new Fault("Conflict");
     if (isDelete) {
       await beforeWrite();
       await rememberResource(storage, owner, "app", id);
@@ -705,6 +778,9 @@ async function accessApplications(storage, env, req, site, beforeWrite) {
       await forgetResource(storage, owner, "app", id);
       return null;
     }
+    // Legacy publishers do not manage login methods. Preserve them through the
+    // upstream PUT, which also handles writes made by an older operator.
+    if (!isAuthenticated) auth = authenticationFromApp(live);
   }
   const wantedDomains = body.destinations.map((dest) => dest.uri);
   const wantedCoverage = new Set(wantedDomains.map((domain) => coverage(domain, owner.hostname)));
@@ -712,12 +788,14 @@ async function accessApplications(storage, env, req, site, beforeWrite) {
     && wantedCoverage.has(coverage(domain, owner.hostname))));
   if (overlaps.length) {
     const [app] = overlaps;
-    const result = appResult(app, owner.hostname, true, publicPolicyID);
-    if (!isCreate || overlaps.length !== 1 || !await owns(app) || result.Name !== body.name
-      || !sameArray(result.Domains, wantedDomains) || !sameArray(result.PolicyUUIDs, body.policies.map(({id}) => id))) throw new Fault("Conflict");
+    if (!isCreate || overlaps.length !== 1 || !await appBinding(app)) throw new Fault("Conflict");
+    const live = auth ? await requiredRead(env, `${path}/${app.id}`) : app;
+    const binding = live.id === app.id ? await appBinding(live) : undefined;
+    if (!binding || !matchesAuthentication(live, auth) || live.name !== body.name || !sameArray(domainsFrom(live), wantedDomains) ||
+        !sameArray(appPolicyIDs(live), body.policies.map(({id}) => id))) throw new Fault("Conflict");
     await beforeWrite();
-    await rememberResource(storage, owner, "app", app.id);
-    return result;
+    const saved = await rememberResource(storage, owner, "app", app.id, undefined, isAuthenticated);
+    return appResult(live, owner.hostname, true, publicPolicyID, saved.authenticationManaged);
   }
   await checkWildcardOverlap(env, owner.hostname);
   for (const tag of body.tags) await ensureTag(storage, env, tag, owner, beforeWrite);
@@ -726,11 +804,21 @@ async function accessApplications(storage, env, req, site, beforeWrite) {
     await rememberResource(storage, owner, "app", id);
     await storage.delete(routeBypassStateKey(owner.hostname, id));
   }
-  const result = await api(env, isCreate ? path : `${path}/${id}`, isCreate ? "POST" : "PUT", body);
+  const result = await api(env, isCreate ? path : `${path}/${id}`, isCreate ? "POST" : "PUT", {...body, ...authenticationBody(auth)});
   if (!isID(result?.id) || id && result.id !== id) throw new Fault("Unavailable");
-  await rememberResource(storage, owner, "app", result.id);
+  if (!await knownOwnerMatches(storage, owner, "app", result.id)) throw new Fault("Conflict");
+  let saved = await rememberResource(storage, owner, "app", result.id);
   if (!ownsApp(result, owner)) throw new Fault("Unavailable");
-  return appResult(result, owner.hostname, true, publicPolicyID);
+  // Keep confirmed authentication ownership even if the separate GET fails.
+  if (isAuthenticated && matchesAuthentication(result, auth)) {
+    saved = await rememberResource(storage, owner, "app", result.id, undefined, true);
+  }
+  const live = auth ? await readOrMissing(env, `${path}/${result.id}`) : result;
+  if (!live || live.id !== result.id || !await appBinding(live) || !matchesAuthentication(live, auth)) throw new Fault("AccessPending");
+  if (isAuthenticated && !saved.authenticationManaged) {
+    saved = await rememberResource(storage, owner, "app", result.id, undefined, true);
+  }
+  return appResult(live, owner.hostname, true, publicPolicyID, saved.authenticationManaged);
 }
 
 export async function assertPublicReleased(storage, env, req, site, { dns = true, access = true } = {}) {
@@ -772,14 +860,19 @@ export async function publish(storage, env, req, site, beforeWrite = async () =>
     case "DNSRecords.Update":
     case "DNSRecords.CreateProtected":
     case "DNSRecords.UpdateProtected":
+    case "DNSRecords.CreateAuthenticated":
+    case "DNSRecords.UpdateAuthenticated":
     case "DNSRecords.Delete":
       return dns(storage, env, req, site, beforeWrite);
     case "AccessApplications.List":
     case "AccessApplications.Create":
     case "AccessApplications.Update":
+    case "AccessApplications.CreateAuthenticated":
+    case "AccessApplications.UpdateAuthenticated":
     case "AccessApplications.Delete":
       return accessApplications(storage, env, req, site, beforeWrite);
     case "AccessApplications.Verify":
+    case "AccessApplications.VerifyAuthentication":
       return verifyPublishedAccess(storage, env, req, site, beforeWrite);
     case "AccessTags.Ensure":
     case "AccessTags.Delete":
@@ -789,9 +882,13 @@ export async function publish(storage, env, req, site, beforeWrite = async () =>
     case "AccessPolicies.GetMetadata":
     case "AccessPolicies.Create":
     case "AccessPolicies.Update":
+    case "AccessPolicies.CreateWithIdentity":
+    case "AccessPolicies.UpdateWithIdentity":
     case "AccessPolicies.Delete":
     case "AccessPolicies.CleanupPending":
       return policies(storage, env, req, site);
+    case "IdentityProviders.Resolve":
+      return resolveIdentityProviders(env, req.Input);
     default:
       throw new Fault("Invalid");
   }

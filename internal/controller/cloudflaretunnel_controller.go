@@ -424,6 +424,7 @@ var tunnelExposureChanges = predicate.Or(exposureDependencyChanges, predicate.Fu
 		}
 		old, current := before.Status.Cloudflare, after.Status.Cloudflare
 		return old.RoutesAccessHash != current.RoutesAccessHash || old.RoutesAccessReady != current.RoutesAccessReady ||
+			old.RoutesAccessObservedGeneration != current.RoutesAccessObservedGeneration || old.RoutesAccessRouteHash != current.RoutesAccessRouteHash ||
 			old.RoutesAccessTunnelID != current.RoutesAccessTunnelID || old.RoutesAccessLeaseGeneration != current.RoutesAccessLeaseGeneration ||
 			!equality.Semantic.DeepEqual(old.AccessApplications, current.AccessApplications)
 	},

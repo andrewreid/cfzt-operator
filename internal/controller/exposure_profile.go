@@ -52,8 +52,16 @@ func applyExposureProfile(ctx context.Context, reader client.Reader, exposure *c
 	} else if err := applySingleOriginProfile(ctx, reader, exposure, profile); err != nil {
 		return "", err
 	}
+	exposure.Spec.Access.Authentication = profileAccessAuthentication(exposure, profile)
 	revision := fmt.Sprintf("exposure-profile %q %q %d", sourceHash, profile.UID, profile.Generation)
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(revision))), nil
+}
+
+func profileAccessAuthentication(exposure *cfztv1alpha1.CloudflareExposure, profile *cfztv1alpha1.CloudflareExposureProfile) *cfztv1alpha1.AccessAuthentication {
+	if exposure.Spec.Access.Enabled && exposure.Spec.Access.Authentication == nil && profile.Spec.Access != nil {
+		return profile.Spec.Access.Authentication.DeepCopy()
+	}
+	return exposure.Spec.Access.Authentication
 }
 
 func applySingleOriginProfile(ctx context.Context, reader client.Reader, exposure *cfztv1alpha1.CloudflareExposure, profile *cfztv1alpha1.CloudflareExposureProfile) error {
@@ -142,8 +150,16 @@ func loadExposureProfile(ctx context.Context, reader client.Reader, exposure *cf
 
 func validateExposureProfile(profile *cfztv1alpha1.CloudflareExposureProfile) error {
 	spec := &profile.Spec
-	if spec.Origin == nil && spec.HealthCheck == nil && !spec.RequireAccess {
+	if spec.Origin == nil && spec.HealthCheck == nil && spec.Access == nil && !spec.RequireAccess {
 		return profileValidationError(errors.New("profile must configure at least one setting"))
+	}
+	if spec.Access != nil {
+		if spec.Access.Authentication == nil {
+			return profileValidationError(errors.New("profile access must configure authentication"))
+		}
+		if err := validateAccessAuthentication(spec.Access.Authentication); err != nil {
+			return profileValidationError(err)
+		}
 	}
 	if settings := spec.Origin; settings != nil {
 		if settings.TLS == nil && settings.Timeouts == nil {
@@ -264,7 +280,7 @@ func validateRequiredProfileAccess(ctx context.Context, reader client.Reader, ex
 
 	// Resolve the same domains and policy references used for publication.
 	resolver := &CloudflareExposureReconciler{APIReader: reader}
-	_, err := resolver.desiredAccessApplications(ctx, exposure)
+	_, err := resolver.desiredAccessPolicyApplications(ctx, exposure)
 	if errors.Is(err, errHostnameConflict) || errors.Is(err, errAccessApplicationsUnsupported) ||
 		errors.Is(err, errPolicyNotFound) || errors.Is(err, errPolicyNotReady) {
 		return profileValidationError(err)

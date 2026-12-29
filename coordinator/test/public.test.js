@@ -14,6 +14,9 @@ const comment = "managed-by=cfzt-operator source-uid=exposure-owner";
 const tags = ["managed-by=cfzt-operator", "source-uid-0=exposure-owner"];
 const timestamp = "2025-01-01T00:00:00Z";
 const stagedTarget = "00000000-0000-0000-0000-000000000000.cfargotunnel.com";
+const oidc = "983c8087-f9ba-46fa-85aa-de1416c79ed6";
+const saml = "4d69fa80-b87a-416f-9ccc-5bea8908145d";
+const instantAuth = {AllowedIdPs: [oidc], InstantAuth: true};
 
 function fakeStorage() {
   const data = new Map([["tunnel:tunnel-one", { site: site.id, uid: "tunnel-owner", name: "managed-tunnel" }]]);
@@ -53,6 +56,7 @@ function fixture(t) {
   const challenges = new Map();
   const appReadbacks = new Map();
   const policyReadbacks = new Map();
+  const policyWrites = new Map();
   const reply = (result, status = 200) => Response.json({ success: status === 200, result }, { status });
   const faults = new Map();
 
@@ -64,7 +68,8 @@ function fixture(t) {
     }
     const newID = id || `${path.split("/").at(-1)}-${data.size + 1}`;
     if (method === "PUT" && !data.has(id)) return reply(null, 404);
-    const row = { ...body, id: newID };
+    const override = policyWrites.get(`${method} ${path}`);
+    const row = { ...body, id: newID, ...override };
     if (path.includes("/dns_records")) row.created_on = data.get(newID)?.created_on ?? new Date(Date.now()).toISOString();
     if (path.startsWith("/access/apps")) row.updated_at = new Date(Date.now()).toISOString();
     data.set(newID, row);
@@ -133,7 +138,7 @@ function fixture(t) {
   });
 
   const call = (Op, request = {}, caller = site) => publish(storage, env, { Op, Scope: exposure, ...request }, caller);
-  return { storage, env, zones, records, apps, policies, tagRows, requests, faults, probes, challenges, appReadbacks, policyReadbacks, call };
+  return { storage, env, zones, records, apps, policies, tagRows, requests, faults, probes, challenges, appReadbacks, policyReadbacks, policyWrites, call };
 }
 
 const dnsInput = {
@@ -157,6 +162,222 @@ const policyInput = {
   Require: [{ IP: "192.0.2.0/24" }, { GeoCountryCode: "US" }], SessionDuration: "24h",
   PurposeJustificationRequired: true, PurposeJustificationPrompt: "Why do you need access?",
 };
+
+test("authenticated apps validate, write, read back, preserve unmanaged settings and explicitly reset", async (t) => {
+  const {call, env, requests, apps, appReadbacks} = fixture(t);
+  const create = (Authentication) => call("AccessApplications.CreateAuthenticated", {Input: {...appInput, Authentication}});
+  for (const auth of [null, {AllowedIdPs: []}, {AllowedIdPs: ["invalid"], InstantAuth: false},
+    {AllowedIdPs: [oidc, oidc.toUpperCase()], InstantAuth: false}, {AllowedIdPs: [oidc, saml], InstantAuth: true}]) {
+    await assert.rejects(create(auth), {code: "Invalid"});
+  }
+  await assert.rejects(call("AccessApplications.Create", {Input: {...appInput, Authentication: instantAuth}}), {code: "Invalid"});
+  env.PUBLIC_BYPASS_POLICY_ID = "public-policy";
+  await assert.rejects(call("AccessApplications.CreateAuthenticated", {Input: {...appInput, PolicyUUIDs: [], Public: true,
+    Authentication: instantAuth}}), {code: "Invalid"});
+  assert.equal(requests.length, 0);
+
+  const created = await create({AllowedIdPs: [oidc.toUpperCase()], InstantAuth: true});
+  assert.deepEqual(created.Authentication, instantAuth);
+  assert.equal(created.AuthenticationManaged, true);
+  const writes = () => requests.filter(({method, path}) => (method === "POST" || method === "PUT") && path.startsWith("/access/apps"));
+  assert.deepEqual(writes()[0].body.allowed_idps, [oidc]);
+  assert.equal(writes()[0].body.auto_redirect_to_identity, true);
+  assert.equal((await create(instantAuth)).ID, created.ID);
+  assert.equal(writes().length, 1);
+  await assert.rejects(create({AllowedIdPs: [saml], InstantAuth: false}), {code: "Conflict"});
+
+  const {ID} = created;
+  assert.deepEqual((await call("AccessApplications.Update", {ID, Input: appInput})).Authentication, instantAuth);
+  assert.deepEqual(writes()[1].body.allowed_idps, [oidc]);
+  appReadbacks.set(ID, apps.get(ID));
+  await assert.rejects(call("AccessApplications.UpdateAuthenticated", {ID, Input: appInput}), {code: "AccessPending"});
+  appReadbacks.delete(ID);
+  const cleared = await call("AccessApplications.UpdateAuthenticated", {ID, Input: appInput});
+  assert.equal(Object.hasOwn(cleared, "Authentication"), false);
+  assert.equal(cleared.AuthenticationManaged, true);
+  assert.deepEqual(writes().at(-1).body.allowed_idps, []);
+  assert.equal(writes().at(-1).body.auto_redirect_to_identity, false);
+  assert.equal(Object.hasOwn((await call("AccessApplications.List", {Hostname: hostname}))[0], "Authentication"), false);
+  apps.set("foreign-auth-app", protectedApp("foreign-auth-app", `${hostname}/other`, {tags: [], allowed_idps: [saml]}));
+  const foreign = (await call("AccessApplications.List", {Hostname: hostname})).find(({ID}) => ID === "foreign-auth-app");
+  assert.equal(Object.hasOwn(foreign, "Authentication"), false);
+});
+
+test("only confirmed authentication ownership follows a group app across sites and survives reset", async (t) => {
+  const {call, apps, faults, appReadbacks} = fixture(t);
+  const Scope = {...exposure, Group: "shared-group"};
+  const groupTags = ["managed-by=cfzt-operator", "source-uid-0=shared-group"];
+  const peer = {...site, id: "peer"};
+  const app = protectedApp("group-app", hostname, {tags: groupTags, allowed_idps: [oidc], auto_redirect_to_identity: true});
+  apps.set(app.id, app);
+  const Input = {...appInput, Domains: [hostname], Tags: groupTags};
+  const update = (Op, input, caller = site) => call(Op, {Scope, ID: app.id, Input: input}, caller);
+  const list = async (caller = site) => (await call("AccessApplications.List", {Scope, Hostname: hostname}, caller))[0];
+
+  // An unconfirmed write cannot claim a manually configured matching value.
+  faults.set(`PUT /access/apps/${app.id}`, true);
+  await assert.rejects(update("AccessApplications.UpdateAuthenticated", {...Input, Authentication: instantAuth}), {code: "Unavailable"});
+  assert.equal((await list()).AuthenticationManaged, undefined);
+  assert.equal((await list(peer)).AuthenticationManaged, undefined);
+  assert.equal((await update("AccessApplications.Update", Input)).AuthenticationManaged, undefined);
+
+  // The write confirms the setting even when the extra GET is stale.
+  appReadbacks.set(app.id, {...apps.get(app.id), auto_redirect_to_identity: false});
+  await assert.rejects(update("AccessApplications.UpdateAuthenticated", {...Input, Authentication: instantAuth}), {code: "AccessPending"});
+  appReadbacks.clear();
+  assert.equal((await list(peer)).AuthenticationManaged, true);
+  const cleared = await update("AccessApplications.UpdateAuthenticated", Input, peer);
+  assert.equal(cleared.Authentication, undefined);
+  assert.equal(cleared.AuthenticationManaged, true);
+  assert.equal((await update("AccessApplications.Update", Input, peer)).AuthenticationManaged, true);
+  assert.equal((await list()).AuthenticationManaged, true);
+
+  apps.get(app.id).tags = [];
+  assert.equal((await list(peer)).AuthenticationManaged, undefined);
+});
+
+test("authenticated create recovers a matching committed app after a lost response", async (t) => {
+  const {call, faults} = fixture(t);
+  const create = () => call("AccessApplications.CreateAuthenticated", {Input: {...appInput, Authentication: instantAuth}});
+  faults.set("POST /access/apps", true);
+  await assert.rejects(create(), {code: "Unavailable"});
+  const [app] = await call("AccessApplications.List", {Hostname: hostname});
+  assert.equal(app.AuthenticationManaged, undefined);
+  const recovered = await create();
+  assert.equal(recovered.ID, app.ID);
+  assert.equal(recovered.AuthenticationManaged, true);
+});
+
+test("authenticated DNS uses live application settings before staging and activation", async (t) => {
+  const {call, storage, apps, records, probes, challenges, appReadbacks} = fixture(t);
+  const app = protectedApp("root-app", hostname, {allowed_idps: [oidc], auto_redirect_to_identity: true});
+  apps.set(app.id, app);
+  const Input = {...dnsInput, AccessAppIDs: [app.id], AccessAppAuthentication: [{ID: app.id, Authentication: instantAuth}]};
+  const create = () => call("DNSRecords.CreateAuthenticated", {Input});
+  await assert.rejects(call("DNSRecords.CreateProtected", {Input}), {code: "Invalid"});
+  await assert.rejects(call("DNSRecords.CreateAuthenticated", {Input: {...Input,
+    AccessAppAuthentication: [{ID: "other-app", Authentication: instantAuth}]}}), {code: "Invalid"});
+  appReadbacks.set(app.id, {...app, allowed_idps: [saml]});
+  await assert.rejects(create(), {code: "Conflict"});
+  assert.equal(records.size, 0);
+  appReadbacks.clear();
+  await assert.rejects(create(), {code: "AccessPending"});
+  const [record] = records.values();
+  assert.equal(record.content, stagedTarget);
+  record.created_on = timestamp;
+  appReadbacks.set(app.id, {...app, auto_redirect_to_identity: false});
+  await assert.rejects(create(), {code: "Conflict"});
+  assert.equal(probes.length, 0);
+  appReadbacks.clear();
+  const unrelated = protectedApp("foreign-app", `${hostname}/webhook`, {tags: []});
+  apps.set(unrelated.id, unrelated);
+  await assert.rejects(create(), {code: "Conflict"});
+  apps.delete(unrelated.id);
+  await assert.rejects(create(), {code: "AccessPending"});
+  challenges.set("/", app.aud);
+  assert.equal((await create()).Content, dnsInput.Content);
+  apps.set(unrelated.id, unrelated);
+  const Scope = {...exposure, TunnelID: "tunnel-two"};
+  await storage.put("tunnel:tunnel-two", {site: site.id, uid: "tunnel-owner", name: "managed-tunnel"});
+  const reroute = () => call("DNSRecords.UpdateAuthenticated", {Scope, ID: record.id, Input: {...Input, Content: "tunnel-two.cfargotunnel.com"}});
+  assert.equal((await reroute()).Content, "tunnel-two.cfargotunnel.com");
+  unrelated.domain = `${hostname}/*`;
+  await assert.rejects(reroute(), {code: "Conflict"});
+  unrelated.domain = `${hostname}/webhook`;
+  appReadbacks.set(app.id, {...app, domain: `${hostname}/moved`});
+  await assert.rejects(reroute(), {code: "Conflict"});
+  appReadbacks.clear();
+  app.allowed_idps = [saml];
+  await assert.rejects(reroute(), {code: "Conflict"});
+});
+
+test("routed authentication verification checks live allowlists even when conditional Bypass exempts a challenge", async (t) => {
+  const {call, records, apps, challenges, policies, probes, appReadbacks} = fixture(t);
+  records.set("current", stagedRecord({content: dnsInput.Content}));
+  const browser = protectedApp("browser-app", hostname, {allowed_idps: [saml, oidc]});
+  const bypass = protectedApp("bypass-app", `${hostname}/au`, {allowed_idps: [oidc], auto_redirect_to_identity: true,
+    policies: [{id: "geo", precedence: 0}, {id: "external-policy", precedence: 1}]});
+  apps.set(browser.id, browser);
+  apps.set(bypass.id, bypass);
+  policies.set("external-policy", {id: "external-policy", decision: "allow"});
+  policies.set("geo", {id: "geo", decision: "bypass", updated_at: timestamp, include: [{geo: {country_code: "AU"}}]});
+  challenges.set("/", browser.aud);
+  const Applications = [
+    {ID: browser.id, Domains: [browser.domain], PolicyUUIDs: ["external-policy"], Authentication: {AllowedIdPs: [oidc, saml], InstantAuth: false}},
+    {ID: bypass.id, Domains: [bypass.domain], PolicyUUIDs: ["geo", "external-policy"], BypassPolicyUUIDs: ["geo"], Authentication: instantAuth},
+  ];
+  const verify = (recheck = false) => call("AccessApplications.VerifyAuthentication", {Input: {Applications, ...(recheck && {RecheckBypass: true})}});
+  await assert.rejects(call("AccessApplications.Verify", {Input: {Applications}}), {code: "Invalid"});
+  await verify();
+  assert.deepEqual(probes.map(({path}) => path), ["/"]);
+  await verify(true);
+  appReadbacks.set(browser.id, {...browser, allowed_idps: []});
+  await assert.rejects(verify(true), {code: "Conflict"});
+  appReadbacks.clear();
+  appReadbacks.set(bypass.id, {...bypass, auto_redirect_to_identity: false});
+  await assert.rejects(verify(), {code: "Conflict"});
+  await assert.rejects(verify(true), {code: "Conflict"});
+});
+
+test("managed policies round trip login and authentication methods and require explicit identity updates", async (t) => {
+  const {call, requests} = fixture(t);
+  const Input = {...policyInput, Decision: "allow", Include: [{LoginMethod: oidc.toUpperCase()}],
+    Exclude: [{AuthenticationMethod: "pwd"}], Require: [{AuthenticationMethod: "mfa"}]};
+  const create = (changes = {}) => call("AccessPolicies.CreateWithIdentity", {Scope: accessPolicy, Input: {...Input, ...changes}});
+  await assert.rejects(call("AccessPolicies.Create", {Scope: accessPolicy, Input}), {code: "Invalid"});
+  for (const invalid of [{Decision: "bypass"}, {Decision: "non_identity"}, {Include: [{LoginMethod: "malformed"}]},
+    {Require: [{AuthenticationMethod: "mfa\n"}]}, {Require: [{AuthenticationMethod: "mfa", Everyone: true}]}]) {
+    await assert.rejects(create(invalid), {code: "Invalid"});
+  }
+  assert.equal(requests.length, 0);
+
+  const result = await create();
+  const {ID} = result;
+  const policy = {Scope: accessPolicy, ID};
+  const post = requests.find(({method}) => method === "POST");
+  assert.deepEqual(post.body.include, [{login_method: {id: oidc}}]);
+  assert.deepEqual(post.body.exclude, [{auth_method: {auth_method: "pwd"}}]);
+  assert.deepEqual(post.body.require, [{auth_method: {auth_method: "mfa"}}]);
+  assert.deepEqual(result.Include, [{LoginMethod: oidc}]);
+  assert.deepEqual(result.Require, Input.Require);
+  assert.deepEqual(await call("AccessPolicies.Get", policy), result);
+  assert.equal((await call("AccessPolicies.GetMetadata", policy)).Require, null);
+
+  const ordinaryPolicy = {...policy, Input: {...policyInput, Decision: "deny"}};
+  await assert.rejects(call("AccessPolicies.Update", ordinaryPolicy), {code: "UnsupportedAccessRule"});
+  const updated = await call("AccessPolicies.UpdateWithIdentity", ordinaryPolicy);
+  assert.deepEqual(updated.Include, policyInput.Include);
+  assert.deepEqual(updated.Require, policyInput.Require);
+});
+
+test("identity policy writes return owned observed rules for retries and reject malformed readback", async (t) => {
+  const {call, policyWrites} = fixture(t);
+  const Input = {...policyInput, Decision: "allow", Include: [{LoginMethod: oidc}], Require: [{AuthenticationMethod: "mfa"}]};
+  const write = "PUT /access/policies/policies-1";
+  const config = {client_secret: "private"};
+  policyWrites.set(write, {include: [{everyone: {}}], require: [], config});
+  const created = await call("AccessPolicies.CreateWithIdentity", {Scope: accessPolicy, Input});
+  assert.equal(created.ID, "policies-1");
+  assert.deepEqual(created.Include, [{Everyone: true}]);
+  assert.deepEqual(created.Require, []);
+  assert.equal(Object.hasOwn(created, "config"), false);
+  const request = {Scope: accessPolicy, ID: created.ID};
+  assert.deepEqual(await call("AccessPolicies.Get", request), created);
+
+  const update = () => call("AccessPolicies.UpdateWithIdentity", {...request, Input});
+  policyWrites.set(write, {require: [{auth_method: {auth_method: "pwd"}}], config});
+  const observed = await update();
+  assert.equal(observed.ID, created.ID);
+  assert.deepEqual(observed.Require, [{AuthenticationMethod: "pwd"}]);
+  assert.equal(Object.hasOwn(observed, "config"), false);
+  const metadata = await call("AccessPolicies.GetMetadata", request);
+  assert.equal(metadata.Include, null);
+  assert.equal(metadata.Require, null);
+  assert.equal(Object.hasOwn(metadata, "config"), false);
+
+  policyWrites.set(write, {include: [{login_method: {id: oidc, config}}]});
+  await assert.rejects(update(), {code: "UnsupportedAccessRule"});
+});
 
 test("published routed Access verifies the exact scope, live app set, and base and child audiences", async (t) => {
   const {call, records, apps, probes, challenges, appReadbacks, storage, requests} = fixture(t);

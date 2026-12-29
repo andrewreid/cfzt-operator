@@ -138,7 +138,157 @@ var _ = Describe("Routed tunnel Access recovery", func() {
 		Expect(tunnelRouteForExposure(fetchTunnel(ctx, tunnel.Name), transient)).To(Equal(accepted))
 		Expect(fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)).To(Equal(calls))
 	})
+
+	It("publishes sibling changes while approved path applications cannot be read", func() {
+		const name = "tunnel-path-app-read"
+		tunnel := readyTunnel(ctx, tunnels, name, name)
+		exposure := nativePathExposure(name, tunnel.Name)
+		exposure.Spec.Access = cfztv1alpha1.AccessSpec{
+			Enabled: true, Policies: pathBindings(testUUID1),
+			Authentication: testAuthentication(cfztv1alpha1.IdentityProviderRef{UUID: testUUID1}, true),
+		}
+		fakeCF.AddIdentityProvider(testUUID1, testKanidmName)
+		Expect(k8sClient.Create(ctx, exposure)).To(Succeed())
+		waitForIndexedTunnelExposures(ctx, tunnels, tunnel.Name, exposure)
+		reconcileTunnel(ctx, tunnels, tunnel.Name)
+		reconcileExposure(ctx, exposures, exposure)
+		Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare.RoutesAccessReady).To(BeTrue())
+		accepted := tunnelRouteForExposure(fetchTunnel(ctx, tunnel.Name), exposure)
+		Expect(accepted).To(HaveField("AccessBlocked", true))
+
+		sibling := createExposure(ctx, name+"-sibling", tunnel.Name, "path-app-read-sibling.example.com", false)
+		waitForIndexedTunnelExposures(ctx, tunnels, tunnel.Name, sibling)
+		factory := tunnels.NewCloudflareClient
+		failAtPublicationOnly := false
+		tunnels.NewCloudflareClient = func(ctx context.Context, ref CredentialsRef) (cloudflare.Client, error) {
+			cfClient, err := factory(ctx, ref)
+			return pathApplicationReadHook{Client: cfClient, err: func(hostname string) error {
+				if hostname == exposure.Spec.Hostname && (!failAtPublicationOnly || fetchTunnel(ctx, tunnel.Name).Status.PendingIngressDocHash != "") {
+					return cloudflare.ErrUnavailable
+				}
+				return nil
+			}}, err
+		}
+		reconcileDuringOutage := func(expectedUpdates int) {
+			calls := fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)
+			result, err := tunnels.Reconcile(ctx, reconcile.Request{Name: tunnel.Name})
+			Expect(err).To(MatchError(cloudflare.ErrUnavailable))
+			Expect(result.RequeueAfter).To(BeZero())
+			latest := fetchTunnel(ctx, tunnel.Name)
+			Expect(latest.Status.PendingIngressDocHash).To(BeEmpty())
+			Expect(tunnelRouteForExposure(latest, exposure)).To(Equal(accepted))
+			Expect(tunnelRouteForExposure(latest, sibling)).To(HaveField("LastAppliedOrigin", sibling.Spec.Origin))
+			Expect(fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)).To(Equal(calls + expectedUpdates))
+			document, err := fakeCF.Configuration(tunnel.Status.TunnelId)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(document.Ingress).To(ContainElement(cloudflare.IngressRule{Hostname: exposure.Spec.Hostname, Service: cloudflare.UnavailableService}))
+		}
+		reconcileDuringOutage(1)
+		reconcileDuringOutage(0)
+
+		failAtPublicationOnly = true
+		sibling.Spec.Origin.Port++
+		Expect(k8sClient.Update(ctx, sibling)).To(Succeed())
+		waitForIndexedTunnelExposures(ctx, tunnels, tunnel.Name, sibling)
+		reconcileDuringOutage(1)
+		reconcileDuringOutage(0)
+
+		tunnels.NewCloudflareClient = factory
+		reconcileTunnel(ctx, tunnels, tunnel.Name)
+		Expect(tunnelRouteForExposure(fetchTunnel(ctx, tunnel.Name), exposure)).To(HaveField("AccessBlocked", false))
+	})
+
+	It("blocks revoked and stale approvals while identity provider lookups are denied", func() {
+		const name = "tunnel-path-approval-outage"
+		tunnel := readyTunnel(ctx, tunnels, name, name)
+		fakeCF.AddIdentityProvider(testUUID1, testKanidmName)
+		auth := testAuthentication(cfztv1alpha1.IdentityProviderRef{UUID: testUUID1}, false)
+		profile := &cfztv1alpha1.CloudflareExposureProfile{
+			Name: name, Namespace: exposureTestNamespace,
+			Spec: cfztv1alpha1.CloudflareExposureProfileSpec{Access: &cfztv1alpha1.ExposureProfileAccess{Authentication: auth.DeepCopy()}},
+		}
+		Expect(k8sClient.Create(ctx, profile)).To(Succeed())
+		createProtected := func(suffix string, ref *cfztv1alpha1.ExposureProfileRef) *cfztv1alpha1.CloudflareExposure {
+			exposure := nativePathExposure(name+suffix, tunnel.Name)
+			exposure.Spec.Access = cfztv1alpha1.AccessSpec{Enabled: true, Policies: pathBindings(testUUID1)}
+			if ref == nil {
+				exposure.Spec.Access.Authentication = auth.DeepCopy()
+			}
+			exposure.Spec.ProfileRef = ref
+			exposure.Spec.Routes[0].Access = &cfztv1alpha1.RouteAccessSpec{Public: true}
+			Expect(k8sClient.Create(ctx, exposure)).To(Succeed())
+			return exposure
+		}
+		revoked := createProtected("-revoked", nil)
+		tightened := createProtected("-tightened", nil)
+		profiled := createProtected("-profiled", &cfztv1alpha1.ExposureProfileRef{Name: profile.Name})
+		unchanged := createProtected("-unchanged", nil)
+		waitForIndexedTunnelExposures(ctx, tunnels, tunnel.Name, revoked, tightened, profiled, unchanged)
+		reconcileTunnel(ctx, tunnels, tunnel.Name)
+		for _, exposure := range []*cfztv1alpha1.CloudflareExposure{revoked, tightened, profiled, unchanged} {
+			reconcileExposure(ctx, exposures, exposure)
+			Expect(fetchExposure(ctx, exposure.Name).Status.Cloudflare.RoutesAccessReady).To(BeTrue())
+		}
+		reconcileTunnel(ctx, tunnels, tunnel.Name)
+		latest := fetchTunnel(ctx, tunnel.Name)
+		for _, exposure := range []*cfztv1alpha1.CloudflareExposure{revoked, tightened, profiled, unchanged} {
+			Expect(tunnelRouteForExposure(latest, exposure)).To(HaveField("AccessBlocked", false))
+		}
+		accepted := tunnelRouteForExposure(latest, unchanged)
+
+		revoked = fetchExposure(ctx, revoked.Name)
+		invalidateRoutedAccess(&revoked.Status.Cloudflare)
+		Expect(k8sClient.Status().Update(ctx, revoked)).To(Succeed())
+		tightened = fetchExposure(ctx, tightened.Name)
+		tightened.Spec.Routes[0].Access = &cfztv1alpha1.RouteAccessSpec{Policies: pathBindings(testUUID1)}
+		Expect(k8sClient.Update(ctx, tightened)).To(Succeed())
+		profile.Spec.Access.Authentication.InstantAuth = true
+		Expect(k8sClient.Update(ctx, profile)).To(Succeed())
+		waitForIndexedTunnelExposures(ctx, tunnels, tunnel.Name, revoked, tightened)
+
+		factory := tunnels.NewCloudflareClient
+		tunnels.NewCloudflareClient = func(ctx context.Context, ref CredentialsRef) (cloudflare.Client, error) {
+			cfClient, err := factory(ctx, ref)
+			return failingIdentityProviderClient{Client: cfClient, err: cloudflare.ErrForbidden}, err
+		}
+		calls := fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)
+		for range 2 {
+			_, err := tunnels.Reconcile(ctx, reconcile.Request{Name: tunnel.Name})
+			Expect(err).To(MatchError(cloudflare.ErrForbidden))
+			latest = fetchTunnel(ctx, tunnel.Name)
+			Expect(latest.Status.PendingIngressDocHash).To(BeEmpty())
+			Expect(tunnelRouteForExposure(latest, unchanged)).To(Equal(accepted))
+			document, err := fakeCF.Configuration(tunnel.Status.TunnelId)
+			Expect(err).NotTo(HaveOccurred())
+			for _, exposure := range []*cfztv1alpha1.CloudflareExposure{revoked, tightened, profiled} {
+				Expect(tunnelRouteForExposure(latest, exposure)).To(HaveField("AccessBlocked", true))
+				Expect(document.Ingress).To(ContainElement(cloudflare.IngressRule{Hostname: exposure.Spec.Hostname, Service: cloudflare.UnavailableService}))
+			}
+			Expect(fakeCF.ConfigurationUpdateCalls(tunnel.Status.TunnelId)).To(Equal(calls + 1))
+		}
+	})
 })
+
+type pathApplicationReadHook struct {
+	cloudflare.Client
+	err func(string) error
+}
+
+func (c pathApplicationReadHook) AccessApplications() cloudflare.AccessApplications {
+	return pathApplicationReader{AccessApplications: c.Client.AccessApplications(), err: c.err}
+}
+
+type pathApplicationReader struct {
+	cloudflare.AccessApplications
+	err func(string) error
+}
+
+func (r pathApplicationReader) List(ctx context.Context, hostname string) ([]cloudflare.AccessApplication, error) {
+	if err := r.err(hostname); err != nil {
+		return nil, err
+	}
+	return r.AccessApplications.List(ctx, hostname)
+}
 
 type pathPolicyReadHook struct {
 	client.Reader

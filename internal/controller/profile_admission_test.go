@@ -40,7 +40,7 @@ var _ = Describe("Exposure profile admission", func() {
 		timeoutsField = "timeouts"
 		accessField   = "requireAccess"
 		healthField   = "healthCheck"
-		mustConfigure = "spec must configure origin, healthCheck, or requireAccess"
+		mustConfigure = "spec must configure origin, healthCheck, access, or requireAccess"
 		originTimeout = "must be a whole number of seconds between 1 and 3600"
 		bundleName    = "profile-admission-ca"
 	)

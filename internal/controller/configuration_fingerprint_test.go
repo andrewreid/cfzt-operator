@@ -174,7 +174,7 @@ func TestConfigurationFingerprintHealthAwareChanges(t *testing.T) {
 	}
 
 	exposure.Spec.HealthCheck = nil
-	if got, err := r.configurationFingerprint(t.Context(), exposure); got != "" || err == nil {
+	if got, err := r.configurationFingerprint(t.Context(), nil, exposure); got != "" || err == nil {
 		t.Fatalf("HealthAware fingerprint without a probe = %q, %v", got, err)
 	}
 }
@@ -251,7 +251,7 @@ func TestConfigurationFingerprintRejectsDuplicateCoverage(t *testing.T) {
 	r := &CloudflareExposureReconciler{}
 	exposure := fingerprintExposure()
 	exposure.Spec.Access.Applications[1].Domains[0] = testFooHostname + "/*"
-	got, err := r.configurationFingerprint(t.Context(), exposure)
+	got, err := r.configurationFingerprint(t.Context(), nil, exposure)
 	if got != "" || !errors.Is(err, errHostnameConflict) {
 		t.Fatalf("fingerprint for duplicate coverage = %q, %v", got, err)
 	}
@@ -271,7 +271,7 @@ func TestConfigurationFingerprintResolvesCurrentNamedPolicy(t *testing.T) {
 	exposure := fingerprintExposure()
 	want := mustConfigurationFingerprint(t, r, exposure)
 	exposure.Spec.Access.Applications[0].Policies[0].PolicyRef = cfztv1alpha1.AccessPolicyRef{Name: policyName}
-	if got, err := r.configurationFingerprint(t.Context(), exposure); got != "" || !errors.Is(err, errPolicyNotReady) {
+	if got, err := r.configurationFingerprint(t.Context(), nil, exposure); got != "" || !errors.Is(err, errPolicyNotReady) {
 		t.Fatalf("fingerprint for stale named policy = %q, %v", got, err)
 	}
 	policy.Status.Conditions[0].ObservedGeneration = policy.Generation
@@ -316,7 +316,7 @@ func fingerprintExposure() *cfztv1alpha1.CloudflareExposure {
 
 func mustConfigurationFingerprint(t *testing.T, r *CloudflareExposureReconciler, exposure *cfztv1alpha1.CloudflareExposure) string {
 	t.Helper()
-	fingerprint, err := r.configurationFingerprint(t.Context(), exposure)
+	fingerprint, err := r.configurationFingerprint(t.Context(), nil, exposure)
 	if err != nil {
 		t.Fatal(err)
 	}

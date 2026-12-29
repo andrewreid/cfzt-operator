@@ -244,6 +244,10 @@ func (c *coordinatorClient) AccessPolicies() AccessPolicies {
 	return coordinatorAccessPolicies{c}
 }
 
+func (c *coordinatorClient) IdentityProviders() IdentityProviders {
+	return coordinatorIdentityProviders{c}
+}
+
 func (c *coordinatorClient) Failover() Failover {
 	return coordinatorFailover{c}
 }
@@ -344,11 +348,13 @@ func (d coordinatorDNSRecords) Update(ctx context.Context, id string, in DNSReco
 }
 
 func (d coordinatorDNSRecords) write(ctx context.Context, op, id string, in DNSRecordInput) (*DNSRecord, error) {
-	if in.Type != dnsTypeCNAME || !in.Proxied {
+	if in.Type != dnsTypeCNAME || !in.Proxied || !validDNSAccessAppAuthentication(in) {
 		return nil, ErrInvalid
 	}
 	protected := len(in.AccessAppIDs) > 0
-	if protected {
+	if len(in.AccessAppAuthentication) > 0 {
+		op += "Authenticated"
+	} else if protected {
 		op += "Protected"
 	}
 	record, err := coordinatorValue[DNSRecord](ctx, d.client, coordinatorRequest{Op: op, ID: id, Input: in})
@@ -378,16 +384,39 @@ func (z coordinatorZones) Resolve(ctx context.Context, hostname string) (*Zone, 
 
 type coordinatorAccessApplications struct{ client *coordinatorClient }
 
+func (coordinatorAccessApplications) TracksAuthenticationOwnership() bool { return true }
+
 func (a coordinatorAccessApplications) List(ctx context.Context, hostname string) ([]AccessApplication, error) {
 	return coordinatorList[AccessApplication](ctx, a.client, coordinatorRequest{Op: "AccessApplications.List", Hostname: hostname})
 }
 
 func (a coordinatorAccessApplications) Create(ctx context.Context, in AccessApplicationInput) (*AccessApplication, error) {
-	return coordinatorValue[AccessApplication](ctx, a.client, coordinatorRequest{Op: "AccessApplications.Create", Input: in})
+	return a.write(ctx, "AccessApplications.Create", "", in)
 }
 
 func (a coordinatorAccessApplications) Update(ctx context.Context, id string, in AccessApplicationInput) (*AccessApplication, error) {
-	return coordinatorValue[AccessApplication](ctx, a.client, coordinatorRequest{Op: "AccessApplications.Update", ID: id, Input: in})
+	return a.write(ctx, "AccessApplications.Update", id, in)
+}
+
+func (a coordinatorAccessApplications) write(ctx context.Context, op, id string, in AccessApplicationInput) (*AccessApplication, error) {
+	wanted := in.Authentication
+	if wanted != nil && (in.Public || !validAccessAuthentication(wanted, false)) {
+		return nil, ErrInvalid
+	}
+	if in.UpdateAuthentication && wanted == nil {
+		wanted = defaultAccessAuthentication()
+	}
+	if wanted != nil {
+		op += "Authenticated"
+	}
+	app, err := coordinatorValue[AccessApplication](ctx, a.client, coordinatorRequest{Op: op, ID: id, Input: in})
+	if err != nil {
+		return nil, err
+	}
+	if !matchesAccessAuthentication(app.Authentication, wanted) {
+		return nil, ErrAccessPending
+	}
+	return app, nil
 }
 
 func (a coordinatorAccessApplications) Delete(ctx context.Context, id string) error {
@@ -395,7 +424,17 @@ func (a coordinatorAccessApplications) Delete(ctx context.Context, id string) er
 }
 
 func (a coordinatorAccessApplications) Verify(ctx context.Context, in AccessApplicationVerification) error {
-	return a.client.execute(ctx, coordinatorRequest{Op: "AccessApplications.Verify", Input: in}, nil)
+	op := "AccessApplications.Verify"
+	for _, app := range in.Applications {
+		if app.Authentication == nil {
+			continue
+		}
+		if !validAccessAuthentication(app.Authentication, true) {
+			return ErrInvalid
+		}
+		op = "AccessApplications.VerifyAuthentication"
+	}
+	return a.client.execute(ctx, coordinatorRequest{Op: op, Input: in}, nil)
 }
 
 type coordinatorAccessTags struct{ client *coordinatorClient }
@@ -423,11 +462,21 @@ func (p coordinatorAccessPolicies) Get(ctx context.Context, id string) (*AccessP
 }
 
 func (p coordinatorAccessPolicies) Create(ctx context.Context, in AccessPolicyInput) (*AccessPolicy, error) {
-	return coordinatorValue[AccessPolicy](ctx, p.client, coordinatorRequest{Op: "AccessPolicies.Create", Input: in})
+	return p.write(ctx, "AccessPolicies.Create", "", in)
 }
 
 func (p coordinatorAccessPolicies) Update(ctx context.Context, id string, in AccessPolicyInput) (*AccessPolicy, error) {
-	return coordinatorValue[AccessPolicy](ctx, p.client, coordinatorRequest{Op: "AccessPolicies.Update", ID: id, Input: in})
+	return p.write(ctx, "AccessPolicies.Update", id, in)
+}
+
+func (p coordinatorAccessPolicies) write(ctx context.Context, op, id string, in AccessPolicyInput) (*AccessPolicy, error) {
+	if !validIdentitySelectors(in) {
+		return nil, ErrInvalid
+	}
+	if in.UpdateIdentity || HasIdentitySelectors(in.Include, in.Exclude, in.Require) {
+		op += "WithIdentity"
+	}
+	return coordinatorValue[AccessPolicy](ctx, p.client, coordinatorRequest{Op: op, ID: id, Input: in})
 }
 
 func (p coordinatorAccessPolicies) Delete(ctx context.Context, id string) error {
@@ -543,6 +592,13 @@ func (f coordinatorFailover) evidence(ctx context.Context, op string, input any)
 	default:
 		return nil, ErrUnavailable
 	}
+}
+
+func (f coordinatorFailover) Renew(ctx context.Context, in FailoverRenewalInput) (*FailoverState, error) {
+	if !in.valid(scopeFromContext(ctx)) {
+		return nil, ErrInvalid
+	}
+	return coordinatorValue[FailoverState](ctx, f.client, coordinatorRequest{Op: "Failover.Renew", Input: in})
 }
 
 func (f coordinatorFailover) Inspect(ctx context.Context, _ FailoverInput) (*FailoverState, error) {

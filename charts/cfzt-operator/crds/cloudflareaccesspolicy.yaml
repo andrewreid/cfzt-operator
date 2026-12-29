@@ -130,6 +130,12 @@ spec:
                       description: AccessRule is a discriminated union; exactly one
                         field must be set per item.
                       properties:
+                        authenticationMethod:
+                          description: AuthenticationMethod matches an Authentication
+                            Methods Reference (AMR) value.
+                          maxLength: 128
+                          pattern: ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$
+                          type: string
                         email:
                           maxLength: 320
                           type: string
@@ -144,16 +150,39 @@ spec:
                         ip:
                           maxLength: 43
                           type: string
+                        loginMethod:
+                          description: LoginMethod matches logins through an existing
+                            Cloudflare identity provider.
+                          properties:
+                            name:
+                              description: Name is the exact display name of an identity
+                                provider in Cloudflare.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            uuid:
+                              description: UUID is the canonical Cloudflare identity
+                                provider ID.
+                              pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                              type: string
+                          type: object
+                          x-kubernetes-map-type: atomic
+                          x-kubernetes-validations:
+                          - message: identity provider reference requires exactly
+                              one of name or uuid
+                            rule: has(self.name) != has(self.uuid)
                         serviceToken:
                           maxLength: 36
                           type: string
                       type: object
                       x-kubernetes-validations:
                       - message: each rule item must set exactly one of email, emailDomain,
-                          ip, everyone, serviceToken, geoCountryCode
+                          ip, everyone, serviceToken, geoCountryCode, loginMethod,
+                          authenticationMethod
                         rule: '[has(self.email), has(self.emailDomain), has(self.ip),
                           has(self.everyone) && self.everyone, has(self.serviceToken),
-                          has(self.geoCountryCode)].filter(b, b).size() == 1'
+                          has(self.geoCountryCode), has(self.loginMethod), has(self.authenticationMethod)].filter(b,
+                          b).size() == 1'
                     maxItems: 64
                     type: array
                   include:
@@ -162,6 +191,12 @@ spec:
                       description: AccessRule is a discriminated union; exactly one
                         field must be set per item.
                       properties:
+                        authenticationMethod:
+                          description: AuthenticationMethod matches an Authentication
+                            Methods Reference (AMR) value.
+                          maxLength: 128
+                          pattern: ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$
+                          type: string
                         email:
                           maxLength: 320
                           type: string
@@ -176,16 +211,39 @@ spec:
                         ip:
                           maxLength: 43
                           type: string
+                        loginMethod:
+                          description: LoginMethod matches logins through an existing
+                            Cloudflare identity provider.
+                          properties:
+                            name:
+                              description: Name is the exact display name of an identity
+                                provider in Cloudflare.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            uuid:
+                              description: UUID is the canonical Cloudflare identity
+                                provider ID.
+                              pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                              type: string
+                          type: object
+                          x-kubernetes-map-type: atomic
+                          x-kubernetes-validations:
+                          - message: identity provider reference requires exactly
+                              one of name or uuid
+                            rule: has(self.name) != has(self.uuid)
                         serviceToken:
                           maxLength: 36
                           type: string
                       type: object
                       x-kubernetes-validations:
                       - message: each rule item must set exactly one of email, emailDomain,
-                          ip, everyone, serviceToken, geoCountryCode
+                          ip, everyone, serviceToken, geoCountryCode, loginMethod,
+                          authenticationMethod
                         rule: '[has(self.email), has(self.emailDomain), has(self.ip),
                           has(self.everyone) && self.everyone, has(self.serviceToken),
-                          has(self.geoCountryCode)].filter(b, b).size() == 1'
+                          has(self.geoCountryCode), has(self.loginMethod), has(self.authenticationMethod)].filter(b,
+                          b).size() == 1'
                     maxItems: 64
                     type: array
                   require:
@@ -194,6 +252,12 @@ spec:
                       description: AccessRule is a discriminated union; exactly one
                         field must be set per item.
                       properties:
+                        authenticationMethod:
+                          description: AuthenticationMethod matches an Authentication
+                            Methods Reference (AMR) value.
+                          maxLength: 128
+                          pattern: ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$
+                          type: string
                         email:
                           maxLength: 320
                           type: string
@@ -208,16 +272,39 @@ spec:
                         ip:
                           maxLength: 43
                           type: string
+                        loginMethod:
+                          description: LoginMethod matches logins through an existing
+                            Cloudflare identity provider.
+                          properties:
+                            name:
+                              description: Name is the exact display name of an identity
+                                provider in Cloudflare.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            uuid:
+                              description: UUID is the canonical Cloudflare identity
+                                provider ID.
+                              pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                              type: string
+                          type: object
+                          x-kubernetes-map-type: atomic
+                          x-kubernetes-validations:
+                          - message: identity provider reference requires exactly
+                              one of name or uuid
+                            rule: has(self.name) != has(self.uuid)
                         serviceToken:
                           maxLength: 36
                           type: string
                       type: object
                       x-kubernetes-validations:
                       - message: each rule item must set exactly one of email, emailDomain,
-                          ip, everyone, serviceToken, geoCountryCode
+                          ip, everyone, serviceToken, geoCountryCode, loginMethod,
+                          authenticationMethod
                         rule: '[has(self.email), has(self.emailDomain), has(self.ip),
                           has(self.everyone) && self.everyone, has(self.serviceToken),
-                          has(self.geoCountryCode)].filter(b, b).size() == 1'
+                          has(self.geoCountryCode), has(self.loginMethod), has(self.authenticationMethod)].filter(b,
+                          b).size() == 1'
                     maxItems: 64
                     type: array
                 type: object
@@ -237,6 +324,12 @@ spec:
             - message: policyName is immutable
               rule: has(self.policyName) == has(oldSelf.policyName) && (!has(self.policyName)
                 || self.policyName == oldSelf.policyName)
+            - message: loginMethod and authenticationMethod require an allow or deny
+                decision
+              rule: self.decision in ['allow', 'deny'] || (!self.rules.include.exists(r,
+                has(r.loginMethod) || has(r.authenticationMethod)) && !self.rules.exclude.exists(r,
+                has(r.loginMethod) || has(r.authenticationMethod)) && !self.rules.require.exists(r,
+                has(r.loginMethod) || has(r.authenticationMethod)))
           status:
             description: CloudflareAccessPolicyStatus defines the observed state of
               CloudflareAccessPolicy.

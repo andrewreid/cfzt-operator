@@ -27,8 +27,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -50,6 +52,10 @@ type CloudflareAccessPolicyReconciler struct {
 
 const reasonPolicyCleanupPending = "PolicyCleanupPending"
 const reasonConditionalBypassReference = "ConditionalBypassReference"
+const reasonPolicyIdentityProviderResolutionFailed = "IdentityProviderResolutionFailed"
+const reasonPolicyIdentitySelectorsPending = "IdentitySelectorsPending"
+const policyIdentitySelectorsPendingMessage = "Cloudflare could not confirm the policy's identity selectors. Verify that the coordinator supports identity selectors and the requested rules are valid."
+const identityPolicyRefresh = 5 * time.Minute
 
 // +kubebuilder:rbac:groups=cfzt.reid.ee,resources=cloudflareaccesspolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cfzt.reid.ee,resources=cloudflareaccesspolicies/status,verbs=get;update;patch
@@ -59,8 +65,6 @@ const reasonConditionalBypassReference = "ConditionalBypassReference"
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 func (r *CloudflareAccessPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	var policy cfztv1alpha1.CloudflareAccessPolicy
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -90,66 +94,113 @@ func (r *CloudflareAccessPolicyReconciler) Reconcile(ctx context.Context, req ct
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
-	policyName := desiredPolicyName(&policy)
-	desiredHash, err := accessPolicyRulesHash(&policy)
+	desired, err := resolveAccessPolicyInput(ctx, &policy, cfClient)
+	if err != nil {
+		requeue := ctrl.Result{RequeueAfter: 30 * time.Second}
+		ready := meta.FindStatusCondition(policy.Status.Conditions, ConditionReady)
+		// Losing permission to look up a provider does not invalidate a confirmed policy.
+		if !invalidPolicyIdentityProviderReference(err) && policy.Status.PolicyId != "" &&
+			ready != nil && ready.Status == metav1.ConditionTrue && ready.ObservedGeneration == policy.Generation {
+			return requeue, nil
+		}
+		return requeue, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false,
+			reasonPolicyIdentityProviderResolutionFailed, policyIdentityProviderResolutionMessage(err))
+	}
+	desiredHash, err := accessPolicyRulesHash(desired)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.protectCoordinatorCleanup(ctx, &policy); err != nil {
 		return ctrl.Result{}, err
 	}
-
-	if policy.Status.PolicyId == "" {
-		return ctrl.Result{}, r.reconcileUntrackedPolicy(ctx, &policy, cfClient.AccessPolicies(), policyName, desiredHash, references)
+	var refresh ctrl.Result
+	hasIdentity := cloudflare.HasIdentitySelectors(desired.Include, desired.Exclude, desired.Require)
+	if hasIdentity {
+		refresh.RequeueAfter = identityPolicyRefresh
 	}
 
-	cfPolicy, err := cfClient.AccessPolicies().Get(ctx, policy.Status.PolicyId)
+	if policy.Status.PolicyId == "" {
+		return refresh, r.reconcileUntrackedPolicy(ctx, &policy, cfClient.AccessPolicies(), desired, desiredHash, references)
+	}
+
+	return r.reconcileTrackedPolicy(ctx, &policy, cfClient.AccessPolicies(), desired, desiredHash, references, refresh)
+}
+
+func (r *CloudflareAccessPolicyReconciler) reconcileTrackedPolicy(ctx context.Context, policy *cfztv1alpha1.CloudflareAccessPolicy, policies cloudflare.AccessPolicies, desired cloudflare.AccessPolicyInput, desiredHash string, references []cfztv1alpha1.ReferencedExposure, refresh ctrl.Result) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	cfPolicy, err := policies.Get(ctx, policy.Status.PolicyId)
 	if errors.Is(err, cloudflare.ErrNotFound) {
 		// Status ID points at a deleted CF policy; clear and requeue.
-		if statusErr := r.setPolicyStatus(ctx, &policy, "", "", references, false, ReasonReconciled, "tracked Cloudflare Access policy no longer exists, recreating"); statusErr != nil {
+		if statusErr := r.setPolicyStatus(ctx, policy, "", "", references, false, ReasonReconciled, "tracked Cloudflare Access policy no longer exists, recreating"); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
 		return ctrl.Result{RequeueAfter: immediateRequeueDelay}, nil
 	}
 	if err != nil {
 		if errors.Is(err, cloudflare.ErrConflict) {
-			return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonForeignPolicy, err.Error())
+			return ctrl.Result{}, r.setPolicyStatus(ctx, policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonForeignPolicy, err.Error())
 		}
 		if errors.Is(err, cloudflare.ErrUnsupportedAccessRule) {
-			return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonUnsupportedDrift, err.Error())
+			return ctrl.Result{}, r.setPolicyStatus(ctx, policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonUnsupportedDrift, err.Error())
 		}
 		return ctrl.Result{}, err
 	}
-	if cfPolicy.Name != policyName {
-		return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonForeignPolicy, fmt.Sprintf("tracked Cloudflare Access policy %s has name %q, want %q", cfPolicy.ID, cfPolicy.Name, policyName))
+	if cfPolicy.Name != desired.Name {
+		return ctrl.Result{}, r.setPolicyStatus(ctx, policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonForeignPolicy, fmt.Sprintf("tracked Cloudflare Access policy %s has name %q, want %q", cfPolicy.ID, cfPolicy.Name, desired.Name))
 	}
 
-	if policy.Status.ObservedRulesHash != desiredHash || !accessPolicyMatches(cfPolicy, &policy, policyName) {
-		message, err := r.unsafeManagedBypassUpdate(ctx, &policy, cfPolicy.Decision)
+	if policy.Status.ObservedRulesHash != desiredHash || !accessPolicyMatches(cfPolicy, desired) {
+		message, err := r.unsafeManagedBypassUpdate(ctx, policy, cfPolicy.Decision)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		if message != "" {
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, reasonConditionalBypassReference, message)
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setPolicyStatus(ctx, policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, reasonConditionalBypassReference, message)
 		}
-		updated, err := cfClient.AccessPolicies().Update(ctx, policy.Status.PolicyId, buildAccessPolicyInput(&policy, policyName))
+		hasIdentity := cloudflare.HasIdentitySelectors(desired.Include, desired.Exclude, desired.Require)
+		desired.UpdateIdentity = cloudflare.HasIdentitySelectors(cfPolicy.Include, cfPolicy.Exclude, cfPolicy.Require)
+		updated, err := policies.Update(ctx, policy.Status.PolicyId, desired)
 		if errors.Is(err, cloudflare.ErrAccessPending) {
 			message := "Waiting for the policy to be detached from shared conditional Bypass applications. Remove or replace the binding across sites and wait for the primary to detach the policy"
-			return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, reasonConditionalBypassReference, message)
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setPolicyStatus(ctx, policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, reasonConditionalBypassReference, message)
 		}
 		if errors.Is(err, cloudflare.ErrConflict) {
-			return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonForeignPolicy, err.Error())
+			return ctrl.Result{}, r.setPolicyStatus(ctx, policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false, ReasonForeignPolicy, err.Error())
+		}
+		if (hasIdentity || desired.UpdateIdentity) && (errors.Is(err, cloudflare.ErrInvalid) || err == nil && !accessPolicyRulesMatch(updated, desired)) {
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setPolicyStatus(ctx, policy, policy.Status.PolicyId, policy.Status.ObservedRulesHash, references, false,
+				reasonPolicyIdentitySelectorsPending, policyIdentitySelectorsPendingMessage)
 		}
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		r.Recorder.Eventf(&policy, corev1.EventTypeNormal, EventUpdatedAccessPolicy, "Updated Cloudflare Access policy %s", updated.ID)
+		r.Recorder.Eventf(policy, corev1.EventTypeNormal, EventUpdatedAccessPolicy, "Updated Cloudflare Access policy %s", updated.ID)
 		log.V(1).Info("CloudflareAccessPolicy updated", "policyID", updated.ID)
-		return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, desiredHash, references, true, ReasonReconciled, "Cloudflare Access policy reconciled")
+		return refresh, r.setPolicyStatus(ctx, policy, policy.Status.PolicyId, desiredHash, references, true, ReasonReconciled, "Cloudflare Access policy reconciled")
 	}
 
 	log.V(1).Info("CloudflareAccessPolicy reconciled", "policyID", policy.Status.PolicyId)
-	return ctrl.Result{}, r.setPolicyStatus(ctx, &policy, policy.Status.PolicyId, desiredHash, references, true, ReasonReconciled, "Cloudflare Access policy reconciled")
+	return refresh, r.setPolicyStatus(ctx, policy, policy.Status.PolicyId, desiredHash, references, true, ReasonReconciled, "Cloudflare Access policy reconciled")
+}
+
+func invalidPolicyIdentityProviderReference(err error) bool {
+	return errors.Is(err, cloudflare.ErrNotFound) || errors.Is(err, cloudflare.ErrConflict) || errors.Is(err, cloudflare.ErrInvalid)
+}
+
+func policyIdentityProviderResolutionMessage(err error) string {
+	switch {
+	case errors.Is(err, cloudflare.ErrNotFound):
+		return "A loginMethod identity provider could not be found in the Cloudflare account."
+	case errors.Is(err, cloudflare.ErrConflict):
+		return "A loginMethod name matches more than one Cloudflare identity provider. Select the provider by UUID."
+	case errors.Is(err, cloudflare.ErrForbidden):
+		return "The coordinator could not read Cloudflare identity providers. Check the site's authorization and the coordinator token's permissions."
+	case errors.Is(err, cloudflare.ErrInvalid):
+		return "The coordinator rejected the loginMethod identity provider lookup. Verify that it supports identity provider references."
+	default:
+		return "Cloudflare identity providers could not be resolved. The operator will retry."
+	}
 }
 
 func (r *CloudflareAccessPolicyReconciler) unsafeManagedBypassUpdate(ctx context.Context, policy *cfztv1alpha1.CloudflareAccessPolicy, liveDecision string) (string, error) {
@@ -327,7 +378,8 @@ func currentBypassBinding(exposure *cfztv1alpha1.CloudflareExposure, app cloudfl
 	return false
 }
 
-func (r *CloudflareAccessPolicyReconciler) reconcileUntrackedPolicy(ctx context.Context, policy *cfztv1alpha1.CloudflareAccessPolicy, policies cloudflare.AccessPolicies, name, desiredHash string, references []cfztv1alpha1.ReferencedExposure) error {
+func (r *CloudflareAccessPolicyReconciler) reconcileUntrackedPolicy(ctx context.Context, policy *cfztv1alpha1.CloudflareAccessPolicy, policies cloudflare.AccessPolicies, desired cloudflare.AccessPolicyInput, desiredHash string, references []cfztv1alpha1.ReferencedExposure) error {
+	name := desired.Name
 	existing, err := policies.List(ctx)
 	if err != nil {
 		return err
@@ -346,7 +398,7 @@ func (r *CloudflareAccessPolicyReconciler) reconcileUntrackedPolicy(ctx context.
 			}
 			return err
 		}
-		if accessPolicyMatches(cfPolicy, policy, name) {
+		if accessPolicyMatches(cfPolicy, desired) {
 			if err := r.setPolicyStatus(ctx, policy, cfPolicy.ID, desiredHash, references, true, ReasonReconciled, "Cloudflare Access policy identity recovered"); err != nil {
 				return err
 			}
@@ -355,9 +407,16 @@ func (r *CloudflareAccessPolicyReconciler) reconcileUntrackedPolicy(ctx context.
 		}
 		return r.setPolicyStatus(ctx, policy, "", "", references, false, ReasonForeignPolicy, fmt.Sprintf("Cloudflare Access policy %q already exists without local ownership record", name))
 	}
-	created, err := policies.Create(ctx, buildAccessPolicyInput(policy, name))
+	created, err := policies.Create(ctx, desired)
 	if errors.Is(err, cloudflare.ErrConflict) {
 		return r.setPolicyStatus(ctx, policy, "", "", references, false, ReasonForeignPolicy, err.Error())
+	}
+	if cloudflare.HasIdentitySelectors(desired.Include, desired.Exclude, desired.Require) && (errors.Is(err, cloudflare.ErrInvalid) || err == nil && !accessPolicyRulesMatch(created, desired)) {
+		var id string
+		if created != nil {
+			id = created.ID
+		}
+		return r.setPolicyStatus(ctx, policy, id, "", references, false, reasonPolicyIdentitySelectorsPending, policyIdentitySelectorsPendingMessage)
 	}
 	if err != nil {
 		return err
@@ -438,17 +497,34 @@ func (r *CloudflareAccessPolicyReconciler) deleteTrackedPolicy(ctx context.Conte
 }
 
 func (r *CloudflareAccessPolicyReconciler) setPolicyStatus(ctx context.Context, policy *cfztv1alpha1.CloudflareAccessPolicy, policyID, observedRulesHash string, referencedBy []cfztv1alpha1.ReferencedExposure, ready bool, reason, message string) error {
-	latest := &cfztv1alpha1.CloudflareAccessPolicy{}
-	if err := r.Get(ctx, types.NamespacedName{Name: policy.Name}, latest); err != nil {
-		return err
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
 	}
-	return r.setReady(ctx, latest, &latest.Status.Conditions, latest.Generation, ready, reason, message, func() {
-		latest.Status.PolicyId = policyID
-		latest.Status.ObservedRulesHash = observedRulesHash
-		if referencedBy != nil {
-			latest.Status.ReferencedBy = referencedBy
-			latest.Status.ReferencedByCount = int32(len(referencedBy))
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &cfztv1alpha1.CloudflareAccessPolicy{}
+		if err := reader.Get(ctx, types.NamespacedName{Name: policy.Name}, latest); err != nil {
+			return err
 		}
+		if latest.UID != policy.UID {
+			return nil
+		}
+		if latest.Generation != policy.Generation {
+			// Keep the ID of a newly created or recovered policy for the next reconcile.
+			if policyID != "" && policy.Status.PolicyId == "" && latest.Status.PolicyId == "" {
+				latest.Status.PolicyId = policyID
+				return r.Status().Update(ctx, latest)
+			}
+			return nil
+		}
+		return r.setReady(ctx, latest, &latest.Status.Conditions, latest.Generation, ready, reason, message, func() {
+			latest.Status.PolicyId = policyID
+			latest.Status.ObservedRulesHash = observedRulesHash
+			if referencedBy != nil {
+				latest.Status.ReferencedBy = referencedBy
+				latest.Status.ReferencedByCount = int32(len(referencedBy))
+			}
+		})
 	})
 }
 
@@ -491,17 +567,68 @@ func buildAccessPolicyInput(policy *cfztv1alpha1.CloudflareAccessPolicy, name st
 	}
 }
 
-func accessPolicyMatches(cfPolicy *cloudflare.AccessPolicy, policy *cfztv1alpha1.CloudflareAccessPolicy, name string) bool {
-	if cfPolicy.Name != name ||
-		cfPolicy.Decision != policy.Spec.Decision ||
-		cfPolicy.SessionDuration != policy.Spec.SessionDuration ||
-		cfPolicy.PurposeJustificationRequired != policy.Spec.PurposeJustification.Required ||
-		cfPolicy.PurposeJustificationPrompt != policy.Spec.PurposeJustification.Prompt {
+func accessPolicyHasIdentitySelectors(rules cfztv1alpha1.AccessRules) bool {
+	hasIdentity := func(rule cfztv1alpha1.AccessRule) bool {
+		return rule.LoginMethod != nil || rule.AuthenticationMethod != ""
+	}
+	return slices.ContainsFunc(rules.Include, hasIdentity) || slices.ContainsFunc(rules.Exclude, hasIdentity) || slices.ContainsFunc(rules.Require, hasIdentity)
+}
+
+func resolveAccessPolicyInput(ctx context.Context, policy *cfztv1alpha1.CloudflareAccessPolicy, cfClient cloudflare.Client) (cloudflare.AccessPolicyInput, error) {
+	input := buildAccessPolicyInput(policy, desiredPolicyName(policy))
+	if accessPolicyHasIdentitySelectors(policy.Spec.Rules) && input.Decision != "allow" && input.Decision != "deny" {
+		return input, cloudflare.ErrInvalid
+	}
+	var refs []cloudflare.IdentityProviderRef
+	var targets []*string
+	rules := policy.Spec.Rules
+	for _, list := range []struct {
+		source []cfztv1alpha1.AccessRule
+		target []cloudflare.AccessRule
+	}{{rules.Include, input.Include}, {rules.Exclude, input.Exclude}, {rules.Require, input.Require}} {
+		for i, rule := range list.source {
+			if rule.LoginMethod != nil {
+				ref := rule.LoginMethod
+				refs = append(refs, cloudflare.IdentityProviderRef{Name: ref.Name, UUID: ref.UUID})
+				targets = append(targets, &list.target[i].LoginMethod)
+			}
+		}
+	}
+	if len(refs) == 0 {
+		return input, nil
+	}
+	ids, err := cfClient.IdentityProviders().Resolve(ctx, refs)
+	if err != nil {
+		return input, err
+	}
+	if len(ids) != len(targets) {
+		return input, cloudflare.ErrUnavailable
+	}
+	for i, id := range ids {
+		if !canonicalIdentityProviderID(id) || (refs[i].UUID != "" && refs[i].UUID != id) {
+			return input, cloudflare.ErrUnavailable
+		}
+		*targets[i] = id
+	}
+	return input, nil
+}
+
+func accessPolicyMatches(cfPolicy *cloudflare.AccessPolicy, desired cloudflare.AccessPolicyInput) bool {
+	if cfPolicy.Name != desired.Name ||
+		cfPolicy.Decision != desired.Decision ||
+		cfPolicy.SessionDuration != desired.SessionDuration ||
+		cfPolicy.PurposeJustificationRequired != desired.PurposeJustificationRequired ||
+		cfPolicy.PurposeJustificationPrompt != desired.PurposeJustificationPrompt {
 		return false
 	}
-	return cloudflareRulesEqual(cfPolicy.Include, translateRules(policy.Spec.Rules.Include)) &&
-		cloudflareRulesEqual(cfPolicy.Exclude, translateRules(policy.Spec.Rules.Exclude)) &&
-		cloudflareRulesEqual(cfPolicy.Require, translateRules(policy.Spec.Rules.Require))
+	return accessPolicyRulesMatch(cfPolicy, desired)
+}
+
+func accessPolicyRulesMatch(cfPolicy *cloudflare.AccessPolicy, desired cloudflare.AccessPolicyInput) bool {
+	return cfPolicy != nil &&
+		cloudflareRulesEqual(cfPolicy.Include, desired.Include) &&
+		cloudflareRulesEqual(cfPolicy.Exclude, desired.Exclude) &&
+		cloudflareRulesEqual(cfPolicy.Require, desired.Require)
 }
 
 func cloudflareRulesEqual(a, b []cloudflare.AccessRule) bool {

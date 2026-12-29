@@ -77,6 +77,79 @@ function cloud(result, status = 200) {
   return Response.json({ success: status < 400, result }, { status });
 }
 
+test("published owner renewal preserves a legacy lease through repeated lookup failures", async (t) => {
+  const { storage, invoke, confirm, advance } = fixture(t);
+  const Input = { LeaseSeconds: 30, ConfigurationFingerprint: fingerprint };
+  const owner = await invoke("home", "Failover.DecideV2", { Input: { ...Input, Policy: "Manual", ForceToken: "bootstrap", RequireMatch: true } });
+  assert.equal(owner.Action, "Acquire");
+  const scope = { Generation: owner.Generation };
+  const renew = (id = "home", options = {}) => invoke(id, "Failover.Renew", { scope, Input, ...options });
+  await assert.rejects(renew(), { code: "Conflict" });
+  await confirm("home", owner.Generation);
+  const original = await storage.get(groupKey);
+  const writes = t.mock.method(storage, "put");
+
+  const hold = await renew();
+  assert.equal(hold.Action, "Hold");
+  assert.equal(hold.ExpiresAt, owner.ExpiresAt);
+  assert.equal(writes.mock.callCount(), 0);
+  for (const [options, code] of [
+    [{ scope: { ...scope, Cleanup: true } }, "Invalid"],
+    [{ scope: { ...scope, ConfigurationFingerprint: fingerprint } }, "Invalid"],
+    [{ scope: { ...scope, Group: "" } }, "Invalid"],
+    [{ scope: { Generation: owner.Generation + 1 } }, "Conflict"],
+    [{ scope: { ...scope, UID: "another-uid" } }, "Conflict"],
+    [{ scope: { ...scope, Hostname: "another.example.com" } }, "Conflict"],
+    [{ scope: { ...scope, TunnelID: "backup-tunnel" } }, "Forbidden"],
+    [{ Input: { LeaseSeconds: 30 } }, "Invalid"],
+    [{ Input: { ...Input, LeaseSeconds: 29 } }, "Invalid"],
+    [{ Input: { ...Input, ForceToken: "try-acquiring" } }, "Invalid"],
+    [{ Input: { ...Input, ConfigurationFingerprint: changedFingerprint } }, "Conflict"],
+  ]) await assert.rejects(renew("home", options), { code });
+  await assert.rejects(renew("backup"), { code: "Conflict" });
+  assert.equal(writes.mock.callCount(), 0);
+
+  advance(16_000);
+  assert.equal((await renew()).Action, "Renew");
+  advance(16_000);
+  const renewed = await renew();
+  assert.equal(renewed.Action, "Renew");
+  assert.equal(renewed.AcquisitionGeneration, owner.AcquisitionGeneration);
+  assert.equal(renewed.Generation, owner.Generation);
+  assert.equal(renewed.PublicationAllowed, undefined);
+  assert.equal(writes.mock.callCount(), 2);
+  assert.deepEqual(await storage.get(groupKey), { ...original, renewedAt: renewed.RenewedAt, expiresAt: renewed.ExpiresAt });
+  for (const Policy of ["Automatic", "Manual"]) {
+    const decision = await invoke("backup", "Failover.DecideV2", { Input: { ...Input, Policy, RequireMatch: true } });
+    assert.equal(decision.Action, "Wait");
+    assert.equal(decision.Owner, "home");
+  }
+});
+
+test("published owner renewal preserves HealthAware evidence and rejects an unsafe lease", async (t) => {
+  const { storage, invoke, bootstrap, advance } = fixture(t);
+  const owner = await bootstrap({ HealthExpiresAtMillis: Date.now() + 90_000 });
+  const original = {...await storage.get(groupKey), cooldowns: [{siteID: "backup", until: 140}]};
+  const renew = () => invoke("home", "Failover.Renew", {
+    scope: { Generation: owner.Generation }, Input: { LeaseSeconds: 30, ConfigurationFingerprint: fingerprint },
+  });
+  const writes = t.mock.method(storage, "put");
+  advance(16_000);
+  for (const unsafe of [
+    { draining: true }, { publicationSuspended: true }, { proposalPending: true }, { cutoverPending: true },
+    { proposedFingerprint: changedFingerprint }, { dns: false }, { expiresAt: Math.floor(Date.now() / 1000) },
+    { healthExpiresAtMillis: Date.now() }, { switchover: { deadline: Date.now() + 1000, generation: owner.Generation } },
+  ]) {
+    storage.data.set(groupKey, {...original, ...unsafe});
+    await assert.rejects(renew(), { code: "Conflict" });
+  }
+  assert.equal(writes.mock.callCount(), 0);
+  storage.data.set(groupKey, original);
+  const renewed = await renew();
+  assert.equal(renewed.Action, "Renew");
+  assert.deepEqual(await storage.get(groupKey), { ...original, renewedAt: renewed.RenewedAt, expiresAt: renewed.ExpiresAt });
+});
+
 test("strict bootstrap rejects stale or malformed evidence without reserving or consuming force", async (t) => {
   const { storage, invoke, decide, confirm } = fixture(t);
   const writes = t.mock.method(storage, "put");

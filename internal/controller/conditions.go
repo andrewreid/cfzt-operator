@@ -35,6 +35,7 @@ const (
 	ReasonAccessAppPending              = "AccessAppPending"
 	ReasonAccessPending                 = "AccessPending"
 	ReasonAccessApplicationsUnsupported = "AccessApplicationsUnsupported"
+	ReasonIdentityProvidersUnresolved   = "IdentityProvidersUnresolved"
 	ReasonPolicyNotFound                = "PolicyNotFound"
 	ReasonPolicyNotReady                = "PolicyNotReady"
 	ReasonDNSWriteFailed                = "DNSWriteFailed"

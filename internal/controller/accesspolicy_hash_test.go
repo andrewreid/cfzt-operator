@@ -24,11 +24,11 @@ var _ = Describe("CloudflareAccessPolicy rules hash", func() {
 			{EmailDomain: testZoneName},
 		})
 
-		firstHash, err := accessPolicyRulesHash(first)
+		firstHash, err := accessPolicyRulesHash(buildAccessPolicyInput(first, desiredPolicyName(first)))
 		Expect(err).NotTo(HaveOccurred())
-		secondHash, err := accessPolicyRulesHash(second)
+		secondHash, err := accessPolicyRulesHash(buildAccessPolicyInput(second, desiredPolicyName(second)))
 		Expect(err).NotTo(HaveOccurred())
-		thirdHash, err := accessPolicyRulesHash(third)
+		thirdHash, err := accessPolicyRulesHash(buildAccessPolicyInput(third, desiredPolicyName(third)))
 		Expect(err).NotTo(HaveOccurred())
 
 		Expect(firstHash).To(HavePrefix("sha256:"))

@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,6 +33,7 @@ type FakeClient struct {
 	accessTags                map[string]bool
 	accessPolicies            map[string]*AccessPolicy
 	unsupportedAccessPolicies map[string]bool
+	identityProviders         map[string]string
 	tunnelRoutes              map[string]*TunnelRoute
 	dnsRecords                map[string]*DNSRecord
 	zones                     map[string]*Zone
@@ -63,6 +65,7 @@ func NewFake() *FakeClient {
 		accessTags:                make(map[string]bool),
 		accessPolicies:            make(map[string]*AccessPolicy),
 		unsupportedAccessPolicies: make(map[string]bool),
+		identityProviders:         make(map[string]string),
 		tunnelRoutes:              make(map[string]*TunnelRoute),
 		dnsRecords:                make(map[string]*DNSRecord),
 		zones:                     make(map[string]*Zone),
@@ -121,6 +124,21 @@ func (f *FakeClient) SetAccessApplicationPolicyUUIDs(id string, policyUUIDs []st
 	return nil
 }
 
+// SetAccessApplicationAuthentication injects a live change for drift tests.
+func (f *FakeClient) SetAccessApplicationAuthentication(id string, authentication *AccessAuthentication) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	app, ok := f.accessApps[id]
+	if !ok {
+		return ErrNotFound
+	}
+	app.Authentication = nil
+	if authentication != nil {
+		app.Authentication = observedAccessAuthentication(authentication.AllowedIdPs, authentication.InstantAuth)
+	}
+	return nil
+}
+
 // SetPublicBypassPolicyID changes the configured reusable policy for public path overrides.
 func (f *FakeClient) SetPublicBypassPolicyID(id string) {
 	f.mu.Lock()
@@ -146,6 +164,22 @@ func (f *FakeClient) AccessTags() AccessTags {
 
 func (f *FakeClient) AccessPolicies() AccessPolicies {
 	return &fakeAccessPolicies{fc: f}
+}
+
+func (f *FakeClient) IdentityProviders() IdentityProviders {
+	return fakeIdentityProviders{client: f}
+}
+
+func (f *FakeClient) AddIdentityProvider(id, name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.identityProviders[strings.ToLower(id)] = name
+}
+
+func (f *FakeClient) RemoveIdentityProvider(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.identityProviders, strings.ToLower(id))
 }
 
 func (f *FakeClient) TunnelRoutes() TunnelRoutes {
@@ -282,6 +316,8 @@ type fakeAccessApplications struct {
 	fc *FakeClient
 }
 
+func (*fakeAccessApplications) TracksAuthenticationOwnership() bool { return true }
+
 type fakeAccessTags struct {
 	fc *FakeClient
 }
@@ -355,7 +391,8 @@ func (a *fakeAccessApplications) Verify(ctx context.Context, in AccessApplicatio
 			continue
 		}
 		app, present := expected[id]
-		if !present || !owner.MatchesTags(live.Tags) || !slices.Equal(live.Domains, app.Domains) {
+		if !present || !owner.MatchesTags(live.Tags) || !slices.Equal(live.Domains, app.Domains) ||
+			!matchesAccessAuthentication(live.Authentication, app.Authentication) {
 			return ErrConflict
 		}
 		if len(app.BypassPolicyUUIDs) > 0 {
@@ -402,7 +439,7 @@ func fakeRoutedAccessExpectations(in AccessApplicationVerification) (map[string]
 	hasBypass := false
 	for _, app := range in.Applications {
 		if _, exists := expected[app.ID]; app.ID == "" || exists || len(app.Domains) == 0 || app.Public == (len(app.PolicyUUIDs) > 0) ||
-			!validExpectedBypassPolicies(app) {
+			!validExpectedBypassPolicies(app) || !validAccessAuthentication(app.Authentication, true) {
 			return nil, ErrInvalid
 		}
 		hasBypass = hasBypass || len(app.BypassPolicyUUIDs) != 0
@@ -627,6 +664,9 @@ func (d *fakeDNSRecords) Create(ctx context.Context, in DNSRecordInput) (*DNSRec
 	if err := d.fc.checkExposureWriteLocked(ctx, fakeDNS, false); err != nil {
 		return nil, err
 	}
+	if err := d.fc.verifyDNSAccessAppAuthentication(ctx, in); err != nil {
+		return nil, err
+	}
 	id := uuid.New().String()
 	record := &DNSRecord{ID: id}
 	applyDNSRecord(record, in)
@@ -643,6 +683,9 @@ func (d *fakeDNSRecords) Update(ctx context.Context, id string, in DNSRecordInpu
 		return nil, ErrInvalid
 	}
 	if err := d.fc.checkExposureWriteLocked(ctx, fakeDNS, false); err != nil {
+		return nil, err
+	}
+	if err := d.fc.verifyDNSAccessAppAuthentication(ctx, in); err != nil {
 		return nil, err
 	}
 	record, ok := d.fc.dnsRecords[id]
@@ -722,7 +765,35 @@ func copyConfiguration(config TunnelConfiguration) *TunnelConfiguration {
 	return &out
 }
 
+func (f *FakeClient) verifyDNSAccessAppAuthentication(ctx context.Context, in DNSRecordInput) error {
+	if len(in.AccessAppAuthentication) == 0 {
+		return nil
+	}
+	if !validDNSAccessAppAuthentication(in) {
+		return ErrInvalid
+	}
+	scope := scopeFromContext(ctx)
+	owner := ownership.From(types.UID(scope.UID))
+	if scope.Group != "" {
+		owner = ownership.FromFailoverGroup(scope.Group)
+	}
+	for _, expected := range in.AccessAppAuthentication {
+		app, found := f.accessApps[expected.ID]
+		if !found {
+			return ErrAccessPending
+		}
+		if !owner.MatchesTags(app.Tags) || !accessApplicationMatchesHostname(*app, scope.Hostname) ||
+			!matchesAccessAuthentication(app.Authentication, expected.Authentication) {
+			return ErrConflict
+		}
+	}
+	return nil
+}
+
 func (f *FakeClient) applyAccessApplication(app *AccessApplication, in AccessApplicationInput) error {
+	if in.Authentication != nil && (in.Public || !validAccessAuthentication(in.Authentication, false)) {
+		return ErrInvalid
+	}
 	domains := accessApplicationInputDomains(in)
 	policyUUIDs := accessApplicationInputPolicyUUIDs(in)
 	if in.Public {
@@ -737,6 +808,13 @@ func (f *FakeClient) applyAccessApplication(app *AccessApplication, in AccessApp
 	app.Domain = accessApplicationPrimaryDomain(domains)
 	app.PolicyUUIDs = append([]string(nil), policyUUIDs...)
 	app.Tags = append([]string(nil), in.Tags...)
+	if in.Authentication != nil {
+		app.Authentication = observedAccessAuthentication(in.Authentication.AllowedIdPs, in.Authentication.InstantAuth)
+		app.AuthenticationManaged = true
+	} else if in.UpdateAuthentication {
+		app.Authentication = nil
+		app.AuthenticationManaged = true
+	}
 	return nil
 }
 
@@ -756,6 +834,9 @@ func (f *FakeClient) copyAccessApplication(app *AccessApplication) AccessApplica
 	copy.Domains = append([]string(nil), app.Domains...)
 	copy.PolicyUUIDs = append([]string(nil), app.PolicyUUIDs...)
 	copy.Tags = append([]string(nil), app.Tags...)
+	if app.Authentication != nil {
+		copy.Authentication = observedAccessAuthentication(app.Authentication.AllowedIdPs, app.Authentication.InstantAuth)
+	}
 	return copy
 }
 
@@ -809,6 +890,9 @@ func (p *fakeAccessPolicies) Get(_ context.Context, id string) (*AccessPolicy, e
 }
 
 func (p *fakeAccessPolicies) Create(ctx context.Context, in AccessPolicyInput) (*AccessPolicy, error) {
+	if !validIdentitySelectors(in) {
+		return nil, ErrInvalid
+	}
 	p.fc.mu.Lock()
 	defer p.fc.mu.Unlock()
 	id := uuid.New().String()
@@ -821,6 +905,9 @@ func (p *fakeAccessPolicies) Create(ctx context.Context, in AccessPolicyInput) (
 }
 
 func (p *fakeAccessPolicies) Update(_ context.Context, id string, in AccessPolicyInput) (*AccessPolicy, error) {
+	if !validIdentitySelectors(in) {
+		return nil, ErrInvalid
+	}
 	p.fc.mu.Lock()
 	defer p.fc.mu.Unlock()
 	pol, ok := p.fc.accessPolicies[id]

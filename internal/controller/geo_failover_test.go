@@ -74,8 +74,8 @@ func TestGeographicDecisionReadsCurrentExposure(t *testing.T) {
 				tc.changeCurrent(current, tunnel)
 			}
 			r := &CloudflareExposureReconciler{SiteID: "home", APIReader: geographicTestReader(t, current, tunnel), geoClock: func() time.Time { return now }}
-			promotion := r.evaluatePromotion(t.Context(), snapshot, cachedTunnel, true)
-			input, err := r.failoverDecisionInput(t.Context(), snapshot, cachedTunnel, &promotion)
+			promotion := r.evaluatePromotion(t.Context(), nil, snapshot, cachedTunnel, true, nil)
+			input, err := r.failoverDecisionInput(t.Context(), nil, snapshot, cachedTunnel, &promotion)
 			if tc.wantInputsError {
 				if !errors.Is(err, errPromotionInputsChanged) {
 					t.Fatalf("expected stale inputs error, got %v", err)
@@ -104,18 +104,18 @@ func TestGeographicPublicationRechecksPendingCutover(t *testing.T) {
 	exposure, tunnel := geographicTestInputs(t, now)
 	exposure.Spec.Failover.ReadinessGates = []cfztv1alpha1.ReadinessGate{{Name: "require-current-replication"}}
 	r := &CloudflareExposureReconciler{APIReader: geographicTestReader(t, exposure, tunnel), geoClock: func() time.Time { return now }}
-	promotion := r.evaluatePromotion(t.Context(), exposure, tunnel, true)
+	promotion := r.evaluatePromotion(t.Context(), nil, exposure, tunnel, true, nil)
 	promotion.geoHealthExpiry = now.Add(time.Second)
 	state := &cloudflare.FailoverState{Action: cloudflare.FailoverHold, CutoverPending: true}
-	if err := r.verifyPromotionConfirmation(t.Context(), exposure, tunnel, &promotion, state); !errors.Is(err, errGeographicCutoverBlocked) {
+	if err := r.verifyPromotionConfirmation(t.Context(), nil, exposure, tunnel, &promotion, state); !errors.Is(err, errGeographicCutoverBlocked) {
 		t.Errorf("pending cutover with unresolved gate returned %v", err)
 	}
 	state.CutoverPending = false
-	if err := r.verifyPromotionConfirmation(t.Context(), exposure, tunnel, &promotion, state); err != nil {
+	if err := r.verifyPromotionConfirmation(t.Context(), nil, exposure, tunnel, &promotion, state); err != nil {
 		t.Errorf("existing publication was blocked by acquisition gates: %v", err)
 	}
 	now = promotion.geoHealthExpiry
-	if err := r.verifyPromotionConfirmation(t.Context(), exposure, tunnel, &promotion, state); !errors.Is(err, errGeographicHealthChanged) {
+	if err := r.verifyPromotionConfirmation(t.Context(), nil, exposure, tunnel, &promotion, state); !errors.Is(err, errGeographicHealthChanged) {
 		t.Errorf("expired coordinator health deadline returned %v", err)
 	}
 }

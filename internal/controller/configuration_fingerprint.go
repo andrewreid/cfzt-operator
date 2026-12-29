@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	cfztv1alpha1 "github.com/andrewreid/cfzt-operator/api/v1alpha1"
+	"github.com/andrewreid/cfzt-operator/internal/cloudflare"
 	"github.com/andrewreid/cfzt-operator/internal/origin"
 )
 
@@ -37,8 +38,9 @@ type fingerprintAccessApplication struct {
 	PrimaryDomain     string
 	CoverageDomains   []string
 	PolicyUUIDs       []string
-	Public            bool     `json:",omitempty"`
-	BypassPolicyUUIDs []string `json:",omitempty"`
+	Public            bool                             `json:",omitempty"`
+	BypassPolicyUUIDs []string                         `json:",omitempty"`
+	Authentication    *cloudflare.AccessAuthentication `json:",omitempty"`
 }
 
 type fingerprintOriginTLS struct {
@@ -102,8 +104,8 @@ type fingerprintHealthPolicy struct {
 	FailbackPolicy string
 }
 
-func (r *CloudflareExposureReconciler) configurationFingerprint(ctx context.Context, exposure *cfztv1alpha1.CloudflareExposure) (string, error) {
-	apps, err := r.desiredAccessApplications(ctx, exposure)
+func (r *CloudflareExposureReconciler) configurationFingerprint(ctx context.Context, cfClient cloudflare.Client, exposure *cfztv1alpha1.CloudflareExposure) (string, error) {
+	apps, err := r.desiredAccessApplications(ctx, cfClient, exposure)
 	if err != nil {
 		return "", err
 	}
@@ -262,6 +264,7 @@ func fingerprintApplications(enabled bool, apps []desiredAccessApplication) ([]f
 			PolicyUUIDs:       app.input.PolicyUUIDs,
 			Public:            app.input.Public,
 			BypassPolicyUUIDs: app.bypassPolicyUUIDs,
+			Authentication:    app.input.Authentication,
 		})
 	}
 	// Validated applications cannot share coverage, so the primary domains

@@ -2,6 +2,7 @@ package cloudflare
 
 import (
 	"context"
+	"regexp"
 	"slices"
 )
 
@@ -33,25 +34,59 @@ type AccessPolicyInput struct {
 	SessionDuration              string
 	PurposeJustificationRequired bool
 	PurposeJustificationPrompt   string
+	// UpdateIdentity selects the identity-aware operation when removing the last identity selector.
+	UpdateIdentity bool `json:"-"`
 }
 
 // AccessRule mirrors the discriminated-union shape of
 // api/v1alpha1.AccessRule. Exactly one field must be set per value. This is
 // NOT the same Go type as v1alpha1.AccessRule; controllers translate.
 type AccessRule struct {
-	Email          string
-	EmailDomain    string
-	IP             string
-	Everyone       bool
-	ServiceToken   string
-	GeoCountryCode string
+	Email                string
+	EmailDomain          string
+	IP                   string
+	Everyone             bool
+	ServiceToken         string
+	GeoCountryCode       string
+	LoginMethod          string `json:",omitempty"`
+	AuthenticationMethod string `json:",omitempty"`
+}
+
+var authenticationMethod = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$`)
+
+// HasIdentitySelectors reports whether any rule uses a login or authentication method.
+func HasIdentitySelectors(include, exclude, require []AccessRule) bool {
+	hasIdentity := func(rule AccessRule) bool { return rule.LoginMethod != "" || rule.AuthenticationMethod != "" }
+	return slices.ContainsFunc(include, hasIdentity) || slices.ContainsFunc(exclude, hasIdentity) || slices.ContainsFunc(require, hasIdentity)
+}
+
+func validIdentitySelectors(in AccessPolicyInput) bool {
+	for _, rules := range [][]AccessRule{in.Include, in.Exclude, in.Require} {
+		for _, rule := range rules {
+			if rule.LoginMethod == "" && rule.AuthenticationMethod == "" {
+				continue
+			}
+			if in.Decision != "allow" && in.Decision != "deny" ||
+				rule.Email != "" || rule.EmailDomain != "" || rule.IP != "" || rule.Everyone || rule.ServiceToken != "" || rule.GeoCountryCode != "" {
+				return false
+			}
+			if rule.LoginMethod != "" {
+				if rule.AuthenticationMethod != "" || !identityProviderID.MatchString(rule.LoginMethod) {
+					return false
+				}
+			} else if !authenticationMethod.MatchString(rule.AuthenticationMethod) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ConditionalBypassRules checks the supported non-identity rules in a typed
 // reusable policy. The coordinator also validates the full live rule shape.
 func ConditionalBypassRules(include, exclude, require []AccessRule) bool {
 	invalid := func(rule AccessRule) bool {
-		if rule.Email != "" || rule.EmailDomain != "" || rule.ServiceToken != "" {
+		if rule.Email != "" || rule.EmailDomain != "" || rule.ServiceToken != "" || rule.LoginMethod != "" || rule.AuthenticationMethod != "" {
 			return true
 		}
 		return (rule.IP != "" && (rule.GeoCountryCode != "" || rule.Everyone)) ||

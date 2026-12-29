@@ -27,7 +27,7 @@ type ExposureProfileRef struct {
 }
 
 // CloudflareExposureProfileSpec configures shared defaults and requirements.
-// +kubebuilder:validation:XValidation:rule="has(self.origin) || has(self.healthCheck) || (has(self.requireAccess) && self.requireAccess)",message="spec must configure origin, healthCheck, or requireAccess: true"
+// +kubebuilder:validation:XValidation:rule="has(self.origin) || has(self.healthCheck) || has(self.access) || (has(self.requireAccess) && self.requireAccess)",message="spec must configure origin, healthCheck, access, or requireAccess: true"
 type CloudflareExposureProfileSpec struct {
 	// Origin configures defaults and TLS requirements for the resolved origin.
 	// +optional
@@ -41,6 +41,17 @@ type CloudflareExposureProfileSpec struct {
 	// application covering the bare hostname with at least one policy.
 	// +optional
 	RequireAccess bool `json:"requireAccess,omitempty"`
+
+	// Access provides defaults for Exposures that enable Access.
+	// +optional
+	Access *ExposureProfileAccess `json:"access,omitempty"`
+}
+
+// ExposureProfileAccess sets defaults for Cloudflare Access applications.
+type ExposureProfileAccess struct {
+	// Authentication configures the default identity providers for Access applications.
+	// +required
+	Authentication *AccessAuthentication `json:"authentication"`
 }
 
 // ExposureProfileOrigin configures shared origin settings.

@@ -33,8 +33,8 @@ func TestProfileRevisionRevalidatesEveryPromotionPolicy(t *testing.T) {
 			}
 			kube := geographicTestReader(t, raw, tunnel, profile)
 			r := &CloudflareExposureReconciler{Client: kube, APIReader: kube, SiteID: evidenceTestSite, geoClock: func() time.Time { return now }}
-			promotion := r.evaluatePromotion(t.Context(), effective, tunnel, true)
-			input, err := r.failoverDecisionInput(t.Context(), effective, tunnel, &promotion)
+			promotion := r.evaluatePromotion(t.Context(), nil, effective, tunnel, true, nil)
+			input, err := r.failoverDecisionInput(t.Context(), nil, effective, tunnel, &promotion)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -43,15 +43,15 @@ func TestProfileRevisionRevalidatesEveryPromotionPolicy(t *testing.T) {
 			}
 
 			updateEvidenceProfile(t, kube, profile)
-			promotion = r.evaluatePromotion(t.Context(), effective, tunnel, true)
-			if _, err := r.failoverDecisionInput(t.Context(), effective, tunnel, &promotion); !errors.Is(err, errPromotionInputsChanged) {
+			promotion = r.evaluatePromotion(t.Context(), nil, effective, tunnel, true, nil)
+			if _, err := r.failoverDecisionInput(t.Context(), nil, effective, tunnel, &promotion); !errors.Is(err, errPromotionInputsChanged) {
 				t.Fatalf("old profile revision authorized a lease decision: %v", err)
 			}
 			if err := kube.Delete(t.Context(), profile); err != nil {
 				t.Fatal(err)
 			}
-			promotion = r.evaluatePromotion(t.Context(), effective, tunnel, true)
-			if _, err := r.failoverDecisionInput(t.Context(), effective, tunnel, &promotion); !errors.Is(err, errInvalidProfile) {
+			promotion = r.evaluatePromotion(t.Context(), nil, effective, tunnel, true, nil)
+			if _, err := r.failoverDecisionInput(t.Context(), nil, effective, tunnel, &promotion); !errors.Is(err, errInvalidProfile) {
 				t.Fatalf("missing profile authorized a lease decision: %v", err)
 			}
 		})

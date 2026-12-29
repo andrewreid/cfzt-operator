@@ -65,6 +65,7 @@ type Client interface {
 	AccessApplications() AccessApplications
 	AccessTags() AccessTags
 	AccessPolicies() AccessPolicies
+	IdentityProviders() IdentityProviders
 	TunnelRoutes() TunnelRoutes
 	DNSRecords() DNSRecords
 	Zones() Zones
